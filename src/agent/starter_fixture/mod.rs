@@ -157,9 +157,9 @@ mod tests {
         ),
         (
             "lukateric",
-            "5ebdac6cb61323ad4d58f29700c93521b4016e1e70eca13d12bf8d01a7d064a0",
-            "3d45e41ca16a6d1163bbc79432a45f4fe2312bafd84a206d6a3cf8134407095d",
-            "c0b5dc0686f6e71b36279e96130eea05dd6e097baad88697b69c8f18ff35193b",
+            "56a52f5d1fddf36a0f559cb910f57e8afb640d0f18c797f1a1d84d76dd8e2d48",
+            "cac590a36575f75f053d28b47f94c2b5df799f47d1acfdecad15936d0646cedb",
+            "8ba57818298e93849b9402d2258cf1126d83900aec48bcb498603c6459f662ce",
         ),
     ];
 
