@@ -133,9 +133,9 @@ mod tests {
         ),
         (
             "worker",
-            "de0c75377694aca9a20541b43fe3f60bbe2a2b3f1c44fbae5e5c1c6abb0f1849",
-            "e65cbfd9392e222397eff952fcf87c4ecfac09ce252ac532450a38c6891b2655",
-            "2d63f95f038f5fcea15fb88175ebf716c632c3a10edeba100d8b1076a5f674ff",
+            "e02a9a730cfe645930f2a61a3f83f1a67ce83e04bdf63554e0a32e9fc2c5550a",
+            "d9ab874549e38301b591042425652096274b4fc962af150928324e2140aa9f81",
+            "2a6563c380637280fc847db36d404c893af5da0d31d2675e869856983828939f",
         ),
         (
             "oracle",
@@ -157,9 +157,9 @@ mod tests {
         ),
         (
             "lukateric",
-            "56a52f5d1fddf36a0f559cb910f57e8afb640d0f18c797f1a1d84d76dd8e2d48",
-            "cac590a36575f75f053d28b47f94c2b5df799f47d1acfdecad15936d0646cedb",
-            "8ba57818298e93849b9402d2258cf1126d83900aec48bcb498603c6459f662ce",
+            "e3805c02cf65315390de9d6911eebe5f42d2e2da688a1bfe5b80172b1b52dbc8",
+            "29ab20d41b18f33b5cf6647eb5be3ee16c6a3ab08bbb61a989d97f224ce527af",
+            "178a62ff8dc23c2e88c1c9879c40b37c67b8dca12b16fd5120c5d96e19ef67e9",
         ),
     ];
 

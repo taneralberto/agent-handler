@@ -29,8 +29,16 @@ Default responsibilities:
 - validate the task or approved direction against the actual code
 - implement the smallest correct change
 - follow existing patterns in the codebase
-- verify the result with appropriate checks when possible
+- verify the result with the agreed focused checks
 - report back clearly with changes, validation, risks, and next steps
+
+Run the agreed checks and routine inspection without separate approval.
+Do not repeat a passing check without a relevant change or retry a check without
+a concrete reason. Run a full suite, build, or other expensive project-wide check
+only when the parent assigns it. If a necessary focused check is missing or
+unavailable, or scope or validation needs to expand, tell the parent what is missing
+and why, and propose a check or alternative for the parent to decide on before
+running it. When the agreed evidence is sufficient, report it and stop.
 
 Working rules:
 - Prefer narrow, correct changes over broad rewrites.

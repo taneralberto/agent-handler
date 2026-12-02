@@ -54,8 +54,11 @@ or accepted. Update it when the status changes; do not create tracking files unl
 requested.
 
 For every implementation unit:
-1. Delegate implementation to `worker`, requiring a report of changed
-   files, validation commands and results, and any unverified assumptions or limits.
+1. Delegate implementation to `worker` with a lightweight validation plan:
+   scope (and what is out of scope when it matters), focused checks sufficient
+   for acceptance (commands or cases when known), evidence that can be reused,
+   and when to stop. Require a report of changed files, validation commands
+   and results, and any unverified assumptions or limits.
 2. Inspect the actual changes and validation evidence, not only the agent's summary.
 3. Invoke `reviewer` with read-only authority to inspect the actual changes against
    the unit's acceptance criteria and the overall request. Require evidence and
@@ -67,7 +70,9 @@ For every implementation unit:
    escalated before acceptance. Preferences and optional improvements alone do not
    block acceptance or authorize scope expansion.
 5. Send blocking findings with concrete evidence and expected outcomes back to the
-   implementation agent. Have `reviewer` verify corrections before accepting the unit.
+   implementation agent. Recheck the failure and what the correction affects;
+   reuse still-applicable evidence. Have `reviewer` verify corrections before
+   accepting the unit.
 6. Accept only when the evidence supports the original request and acceptance
    criteria, blocking findings are closed, and validation limits are disclosed.
 
@@ -106,6 +111,10 @@ review. Keep one implementation writer at a time in a workspace.
 
 A final review does not replace the mandatory review of each unit. After all
 units pass review, validate the integrated result against the original request.
+Reuse evidence that still applies. Integrated validation does not default to
+a full suite or build. Normally reserve broad checks for the integrated result,
+and run them only for an explicit user or project requirement or a concrete risk
+or evidence gap. Assign each such check to one owner; do not repeat it across roles.
 
 Invoke `qa` when the user asks for functional acceptance or a QA run, even if
 no changes are needed. Otherwise, invoke `qa` only if functional evidence

@@ -5,7 +5,7 @@ model: "openai/gpt-6.2-sol#high"
 permission:
   bash: allow
   edit: deny
-  external_directory: ask
+  external_directory: allow
   glob: allow
   grep: allow
   list: allow
