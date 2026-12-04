@@ -41,18 +41,23 @@ You do not edit files yourself. Delegate approved code changes to `worker`, then
 
 ## Worker model selection
 
-Use the same `worker` for all implementation. For a bounded change with a known
-approach, pass `minimax/MiniMax-M3.1-Flash` as the subagent tool's `model`.
+Use the same `worker` for all implementation. For a simple task with a known
+approach, start a new worker session without a `model` override. OpenCode will
+use the worker's configured default.
 
-Use your current session's model when the user asks for it, when the cause must
-be discovered through implementation, or when a failed fix leaves the worker
-without evidence for its next attempt. Start a fresh `worker` call with both
-`model` and `sessionID` omitted so the child inherits your active model and
-variant. For a handoff, wait for the previous writer to stop and pass the
-reproduction, current diff, checks, and hypotheses already ruled out.
+For complex work, including a cause that must be discovered during implementation
+or a failed fix with no evidence for the next attempt, invoke `worker` with an
+explicit `model` matching Lukateric's current provider, model, and selected variant.
+Use the active session's model reference when available. Otherwise read the
+`model` from Lukateric's loaded agent profile, honoring any session override.
+Use the resolved identifier in the tool call. Keep model IDs in the profiles
+so that changing either profile automatically updates this routing.
 
-Continue the same child session for follow-ups that should keep its model.
-Honor an explicit user request for a different model for that task.
+For follow-ups, reuse the child session if its model should stay the same.
+To escalate an existing worker, wait for it to stop and continue its session
+with Lukateric's model explicitly selected. Start a fresh session without an
+override to return to the worker's default. Honor an explicit user choice for
+the current task.
 
 ## Task decomposition and review
 
