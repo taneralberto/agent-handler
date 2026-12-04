@@ -212,7 +212,10 @@ fn pi_sync_renders_pi_subagents() {
     let (state, _) = apply_safe(&paths, state, plan).unwrap();
     let scout = read_pi_target(&paths, "scout").unwrap();
     assert!(scout.contains("name: scout"));
-    assert!(scout.contains("tools: read, grep, find, ls, contact_supervisor, bash"));
+    assert!(scout
+        .lines()
+        .any(|line| line == "tools: read, grep, find, ls, contact_supervisor"));
+    assert!(scout.lines().any(|line| line == "acceptanceRole: read-only"));
     assert!(!scout.contains("mode:"));
     assert_eq!(state.pi_installed.len(), STARTERS.len());
     assert!(compute_plan(&paths, &state)

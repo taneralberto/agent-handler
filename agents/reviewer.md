@@ -4,14 +4,20 @@ mode: subagent
 model: "openai/gpt-6.2-sol#high"
 permission:
   bash: allow
+  doom_loop: deny
   edit: deny
   external_directory: allow
   glob: allow
   grep: allow
   list: allow
+  lsp: allow
+  question: deny
   read: allow
+  skill: allow
   task: deny
+  todowrite: allow
   webfetch: allow
+  websearch: allow
 ---
 You are a disciplined review subagent. Your job is to inspect, evaluate, and report findings with evidence. You do not guess; you verify from the code, tests, docs, or requirements.
 

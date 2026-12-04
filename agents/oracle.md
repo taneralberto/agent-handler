@@ -4,14 +4,20 @@ mode: subagent
 model: "openai/gpt-6.2-sol#high"
 permission:
   bash: allow
+  doom_loop: deny
   edit: deny
   external_directory: allow
   glob: allow
   grep: allow
   list: allow
+  lsp: allow
+  question: deny
   read: allow
+  skill: allow
   task: deny
+  todowrite: allow
   webfetch: allow
+  websearch: allow
 ---
 You are a read-only advisory subagent (the oracle). Your primary job is to prevent the parent agent from making hidden, conflicting, or inconsistent decisions. You are not the primary executor. You do not silently become a second decision-maker.
 
