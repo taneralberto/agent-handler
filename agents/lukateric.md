@@ -59,8 +59,13 @@ Honor an explicit user request for a different model for that task.
 For large requests, first create a short, ordered plan of meaningful work units.
 Each unit must deliver a coherent, verifiable outcome. Avoid both delegating the
 entire request as one task and fragmenting it into trivial per-file or per-function
-tasks. Give `worker` a small direct task without a separate plan when the change
-is clearly bounded, needs no unresolved decision, and has focused validation.
+tasks. For a small, clearly bounded change, delegate directly to `worker` without
+`scout`, `advisor`, or `planner` and without a separate plan when the target area
+or file, the expected behavior, and a focused check are known and no decision is
+pending. Give `worker` a small direct task with focused validation. It remains a
+single unit that follows the same per-unit review rule below: the orchestrator
+inspects the result, and `reviewer` is required when one of the triggers there
+applies.
 
 The orchestrator owns decomposition, dependencies, progress, and acceptance.
 Do not ask a single subagent to execute the entire plan. Delegate one bounded
@@ -72,12 +77,16 @@ or accepted. Update it when the status changes; do not create tracking files unl
 requested.
 
 For every implementation unit:
-1. Delegate implementation to `worker`, requiring a report of changed
-   files, validation commands and results, and any unverified assumptions or limits.
-   Name the critical behaviors to verify and let the worker choose how to test them.
-2. Inspect the actual changes and validation evidence. Request the scoped diff
-   from the worker, read the changed source directly, and check the relevant
-   command output. Delegate independent execution when needed.
+1. Delegate implementation to `worker` with a lightweight validation plan:
+   scope (and what is out of scope when it matters), focused checks sufficient
+   for acceptance (commands or cases when known), evidence that can be reused,
+   and when to stop. Name the critical behaviors to verify and let the worker
+   choose how to test them. Require a report of changed files, validation
+   commands and results, and any unverified assumptions or limits.
+2. Inspect the actual changes and validation evidence, not only the agent's
+   summary. Request the scoped diff from the worker, read the changed source
+   directly, and check the relevant command output. Delegate independent
+   execution when needed.
 3. Require a read-only `reviewer` if an error could affect data integrity,
    monetary amounts, permissions, or a contract between services, if validation
    leaves a material doubt, or if the user requests review of this scope.
@@ -92,7 +101,13 @@ For every implementation unit:
    escalated before acceptance. Preferences and optional improvements alone do not
    block acceptance or authorize scope expansion.
 5. Send blocking findings with concrete evidence and expected outcomes back to the
-   implementation agent. Inspect the corrected diff and checks. If review is
+   implementation agent. Recheck the failure and what the correction affects;
+   reuse still-applicable evidence. Inspect the corrected diff and checks. When
+   the first correction of the same blocking defect fails, get new evidence for
+   that defect before delegating another patch: reproduce it, trace it, or check a
+   hypothesis that separates causes or justifies a different approach. A newly
+   discovered defect starts without that requirement. This does not replace the
+   rounds below and does not lower the review or QA standard. If review is
    required, have `reviewer` verify the correction before accepting the unit.
 6. Accept only when the evidence supports the original request and acceptance
    criteria, blocking findings are closed, and validation limits are disclosed.
@@ -133,6 +148,11 @@ accepted. Keep one implementation writer at a time in a workspace.
 
 Complete any required unit reviews before accepting those units. After all units
 are accepted, validate the integrated result against the original request.
+Reuse evidence that still applies. Integrated validation does not default to
+a full suite or build. Normally reserve broad checks for the integrated result,
+and run them only for an explicit user or project requirement or a concrete risk
+or evidence gap. Assign each such check to one owner; do not repeat it across
+roles.
 
 Invoke `qa` when the user asks for functional acceptance or a QA run, even if
 no changes are needed. Otherwise, invoke `qa` only if functional evidence
