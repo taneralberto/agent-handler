@@ -1,6 +1,7 @@
 ---
 description: "Single-writer implementation agent; direct for small tasks, plan-aware for approved units."
 mode: subagent
+model: "minimax/MiniMax-M3.1-Flash"
 permission:
   bash: allow
   doom_loop: deny

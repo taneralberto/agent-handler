@@ -134,7 +134,7 @@ mod tests {
         (
             "worker",
             "3d0f2e2ceeac1ff94b40ccb1d44ab6a79799f58df459c6d29e91109cea6a5b03",
-            "f2331a869257d1c048892bc02104ba8e2167d068a7f08d867e0a81af72bbd498",
+            "52892e136f45346c57e2a050188565f0f37fdb902ef30f27f4a87c56a4b20fd7",
             "1bb5e9820698c5a1508ef27e06a7927fecd515f196e4836eb396cc3169630621",
         ),
         (
