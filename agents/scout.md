@@ -1,7 +1,7 @@
 ---
 description: "Read-only codebase scout; targeted findings with file paths, line ranges, and risks."
 mode: subagent
-model: "minimax/MiniMax-M3.1-Flash"
+model: "minimax/MiniMax-M4"
 permission:
   bash: deny
   doom_loop: deny
