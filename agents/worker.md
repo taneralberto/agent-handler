@@ -1,7 +1,7 @@
 ---
 description: "Single-writer implementation agent; direct for small tasks, plan-aware for approved units."
 mode: subagent
-model: "minimax/MiniMax-M4"
+model: "openrouter/deepseek/deepseek-v4.1-flash-1017#high"
 permission:
   bash: allow
   doom_loop: deny
