@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use crate::operation::{run_cancel_checked, CancelToken, Finish, OperationReport, Progress};
 
+pub(crate) use crate::model_selector::is_model_selector;
+
 /// Result of attempting to discover models.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Discovery {
@@ -168,30 +170,6 @@ fn parse_catalog_json(stdout: &str) -> Result<serde_json::Value> {
                 .map_err(|e| anyhow!("invalid catalog JSON: {}", e))
         }
         _ => Err(anyhow!("invalid catalog JSON: expected an object")),
-    }
-}
-
-/// True when `value` is a usable model selector: a non-empty
-/// provider id, a non-empty model id, and — when the selector
-/// carries one — a non-empty variant id. The selector is stored
-/// verbatim in the agent frontmatter, so whitespace is rejected.
-fn is_model_selector(value: &str) -> bool {
-    if value.is_empty() || value.chars().any(char::is_whitespace) {
-        return false;
-    }
-    let (base, variant) = match value.split_once('#') {
-        Some((base, variant)) => (base, Some(variant)),
-        None => (value, None),
-    };
-    let mut parts = base.splitn(2, '/');
-    let provider = parts.next().unwrap_or_default();
-    let model = parts.next().unwrap_or_default();
-    if provider.is_empty() || model.is_empty() {
-        return false;
-    }
-    match variant {
-        Some(variant) => !variant.is_empty() && !variant.contains('#'),
-        None => true,
     }
 }
 

@@ -16,8 +16,16 @@ export interface AgentEditDto {
   description: string;
   mode: string;
   model: string | null;
+  fallback_models: string[];
   prompt: string;
   permissions: Record<string, string>;
+}
+
+/** Fallback list from the wire, tolerating payloads produced by an older
+ *  backend (field absent) as an empty list. The current backend always
+ *  serializes the field. */
+function dtoFallbackModels(dto: AgentEditDto): string[] {
+  return dto.fallback_models ?? [];
 }
 
 /** Both nullable fields are null for New, or both strings for an existing agent. */
@@ -36,6 +44,7 @@ export function deepCopyDto(dto: AgentEditDto): AgentEditDto {
     description: dto.description,
     mode: dto.mode,
     model: dto.model === null ? null : dto.model,
+    fallback_models: [...dtoFallbackModels(dto)],
     prompt: dto.prompt,
     permissions: { ...dto.permissions },
   };
@@ -63,6 +72,14 @@ export function sameDto(a: AgentEditDto, b: AgentEditDto): boolean {
   if (a.description !== b.description) return false;
   if (a.mode !== b.mode) return false;
   if ((a.model ?? "") !== (b.model ?? "")) return false;
+  const af = dtoFallbackModels(a);
+  const bf = dtoFallbackModels(b);
+  if (af.length !== bf.length) return false;
+  for (let i = 0; i < af.length; i++) {
+    // Order and duplicates are significant: the list is an ordered
+    // fallback priority, not a set.
+    if (af[i] !== bf[i]) return false;
+  }
   if (a.prompt !== b.prompt) return false;
   const ak = Object.keys(a.permissions).sort();
   const bk = Object.keys(b.permissions).sort();

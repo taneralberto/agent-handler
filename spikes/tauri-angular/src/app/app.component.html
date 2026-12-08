@@ -435,26 +435,60 @@
               Run <code>discover_models_controlled</code>.
               The result is advisory only; the editor's typed
               <code>model</code> is never overwritten. Apply
-              an entry by clicking it from the list.
+              one base row or a specific variant explicitly.
             </p>
             @if (discoveredModelList().length > 0) {
               <p class="meta-text">
                 {{ discoveredModelSummary() }}
-                Click to apply to the open editor.
+                Each row is one base model; pick a variant when needed
+                and click Apply.
               </p>
-              <ul class="discovered">
-                @for (m of discoveredModelList(); track m) {
-                  <li>
-                    <button
-                      type="button"
-                      class="discovered-item secondary"
-                      (click)="applyDiscoveredModel(m)"
-                      [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() === null"
-                      [title]="editing() === null ? 'Open an agent to apply' : 'Apply to the editor draft'"
-                    >{{ modelSelectorLabel(m) }}</button>
-                  </li>
-                }
-              </ul>
+              <div class="discovery-search">
+                <label for="discovery-model-search">Search models</label>
+                <input
+                  id="discovery-model-search"
+                  type="text"
+                  [value]="discoverySearchTerm()"
+                  (input)="onDiscoverySearchInput($any($event.target).value)"
+                  placeholder="filter (provider / model base)"
+                  aria-label="Filter discovered models"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+              </div>
+              @if (filteredDiscoveryGroups().length > 0) {
+                <ul class="discovered">
+                  @for (g of filteredDiscoveryGroups(); track g.base) {
+                    <li class="discovered-group">
+                      @let variantValue = discoveryVariantSelectionForGroup(g);
+                      <span class="discovered-name">{{ g.base }}{{ g.variants.length > 0 ? ' (default)' : '' }}</span>
+                      @if (g.variants.length > 0) {
+                        <select
+                          class="discovered-variant"
+                          (change)="onDiscoveryVariantChange(g.base, $any($event.target).value)"
+                          [attr.aria-label]="'Variant for ' + g.base"
+                        >
+                          <option [value]="g.base" [selected]="variantValue === g.base">Default ({{ g.base }})</option>
+                          @for (v of g.variants; track v) {
+                            <option [value]="v" [selected]="variantValue === v">{{ v }}</option>
+                          }
+                        </select>
+                      }
+                      <button
+                        type="button"
+                        class="discovered-item secondary"
+                        (click)="applyDiscoveryGroup(g.base)"
+                        [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() === null"
+                        [title]="editing() === null ? 'Open an agent to apply' : 'Apply the selected value to the editor draft'"
+                      >Apply</button>
+                    </li>
+                  }
+                </ul>
+              } @else {
+                <p class="meta-text" role="status">
+                  No models match the filter. Clear it to see the catalog.
+                </p>
+              }
             } @else if (discoveryError(); as err) {
               <p class="error" role="alert">{{ err }}</p>
             } @else {
@@ -467,7 +501,7 @@
               <code>permission_keys</code> catalogue is
               backend-authoritative, but the editor's
               <code>model</code> accepts any free-text value.
-              An entry ending in <code>#variant</code> selects a
+              A row ending in <code>#variant</code> selects a
               named variant of that model; the plain
               <code>provider/model</code> entry is the default
               choice for the model.
@@ -878,6 +912,18 @@
     >
       @if (editing() && editDraft(); as d) {
         <article class="card editor-card">
+          @let modelRows = filteredModelGroups();
+          @let modelKey = modelOptionKey();
+          @let modelBase = selectedModelBase();
+          @let modelVariants = modelVariantOptions();
+          @let fallbackRows = filteredFallbackGroups();
+          @let fallbackBase = selectedFallbackBase();
+          @let fallbackVariants = fallbackVariantOptions();
+          @let fallbackChoice = fallbackSelection();
+          @let fallbackVariantValue =
+            fallbackBase && fallbackChoice && fallbackChoice.startsWith(fallbackBase + "#") && fallbackVariants.includes(fallbackChoice)
+              ? fallbackChoice
+              : fallbackBase;
           <header class="card-header">
             <h3 id="editor-dialog-title">
               {{ editorTitle() }}
@@ -958,7 +1004,6 @@
                     type="text"
                     [value]="modelSearchTerm()"
                     (input)="onModelSearchInput($any($event.target).value)"
-                    (blur)="onModelSearchBlur()"
                     placeholder="filter (provider / model)"
                     aria-label="Filter model list"
                     aria-controls="edit-agent-model-select"
@@ -970,22 +1015,39 @@
                     id="edit-agent-model-select"
                     class="model-select"
                     size="6"
-                    [value]="modelOptionKey()"
                     (change)="onModelSelectChange($any($event.target).value)"
                     aria-label="Select a model"
                     [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
                   >
-                    <option value="__inherit__">Inherit (use the configured default)</option>
-                    <option value="__custom__">Custom model…</option>
-                    @for (m of filteredModelOptions(); track m) {
-                      <option [value]="m">{{ modelOptionLabel(m) }}</option>
+                    <option value="__inherit__" [selected]="modelKey === '__inherit__'">Inherit (use the configured default)</option>
+                    <option value="__custom__" [selected]="modelKey === '__custom__'">Custom model…</option>
+                    @for (g of modelRows; track g.base) {
+                      <option [value]="g.base" [selected]="modelKey === g.base">{{ g.base }}{{ g.variants.length > 0 ? ' (default)' : '' }}{{ d.model === g.base ? ' (selected)' : '' }}</option>
                     }
                   </select>
                 </div>
-                @if (modelOptionsEmpty()) {
+                @if (modelRows.length === 0) {
                   <p class="meta-text model-empty" role="status">
                     No models match the filter. Use Custom model… to enter a manual id.
                   </p>
+                }
+                @if (modelVariants.length > 0) {
+                  <div class="model-variant">
+                    <label for="edit-agent-model-variant">variant</label>
+                    <select
+                      id="edit-agent-model-variant"
+                      class="model-variant-select"
+                      (change)="onModelVariantChange($any($event.target).value)"
+                      aria-label="Select a variant for the selected model"
+                      [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                    >
+                      @let modelVariantValue = modelBase && d.model && modelVariants.includes(d.model) ? d.model : modelBase;
+                      <option [value]="modelBase" [selected]="modelVariantValue === modelBase">Default ({{ modelBase }})</option>
+                      @for (v of modelVariants; track v) {
+                        <option [value]="v" [selected]="modelVariantValue === v">{{ v }}</option>
+                      }
+                    </select>
+                  </div>
                 }
                 @if (isModelCustomActive()) {
                   <input
@@ -1002,13 +1064,13 @@
                   />
                 }
                 <p class="meta-text model-note">
-                  The list combines the latest discovery cache with the models used by
-                  loaded canonical agents. Discovery runs only on Load models — it does
-                  not run automatically when the editor opens. Unknown ids you type
-                  here are preserved verbatim and submitted as-is.
-                  An entry ending in <code>#variant</code> selects a named variant of
-                  that model; the plain <code>provider/model</code> entry is the
-                  default choice for the model.
+                  One row per base model. Search matches the provider/model base only;
+                  when the selected model exposes named variants, the variant selector
+                  sets the exact selector. The base entry is the default and remains
+                  selectable. The list combines the latest discovery cache with the
+                  models used by loaded canonical agents. Discovery runs only on Load
+                  models — it does not run automatically when the editor opens.
+                  Unknown ids you type here are preserved verbatim and submitted as-is.
                 </p>
                 <div class="model-actions">
                   <button
@@ -1017,6 +1079,105 @@
                     (click)="startDiscoverModels()"
                     [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editSaving()"
                   >Load models</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="row fallback-row">
+              <label for="edit-agent-fallback-search">fallback models</label>
+              <div class="fallback-controls">
+                <ul class="fallback-list" aria-label="Fallback models">
+                  @for (f of fallbackModels(); track $index) {
+                    <li class="fallback-item">
+                      <code>{{ f }}</code>
+                      <button
+                        type="button"
+                        class="ghost icon"
+                        (click)="removeFallback($index)"
+                        [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                        [attr.aria-label]="'Remove fallback ' + f"
+                        title="Remove fallback"
+                      >×</button>
+                    </li>
+                  } @empty {
+                    <li class="empty">No fallbacks. The primary model is used alone.</li>
+                  }
+                </ul>
+                <input
+                  id="edit-agent-fallback-search"
+                  class="fallback-search"
+                  type="text"
+                  [value]="fallbackSearchTerm()"
+                  (input)="onFallbackSearchInput($any($event.target).value)"
+                  placeholder="filter (provider / model base)"
+                  aria-label="Filter fallback model list"
+                  aria-controls="edit-agent-fallback-select"
+                  autocomplete="off"
+                  spellcheck="false"
+                  [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                />
+                <div class="fallback-row-top">
+                  <select
+                    id="edit-agent-fallback-select"
+                    class="fallback-select"
+                    size="4"
+                    (change)="onFallbackSelectChange($any($event.target).value)"
+                    aria-label="Select a fallback model"
+                    [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                  >
+                    <option value="" [selected]="fallbackBase === ''">Select model…</option>
+                    @for (g of fallbackRows; track g.base) {
+                      <option [value]="g.base" [selected]="fallbackBase === g.base">{{ g.base }}{{ g.variants.length > 0 ? ' (default)' : '' }}</option>
+                    }
+                  </select>
+                </div>
+                @if (fallbackRows.length === 0) {
+                  <p class="meta-text fallback-empty" role="status">
+                    No models match the filter. Use the manual field to enter a selector.
+                  </p>
+                }
+                @if (fallbackVariants.length > 0) {
+                  <div class="fallback-variant">
+                    <label for="edit-agent-fallback-variant">variant</label>
+                    <select
+                      id="edit-agent-fallback-variant"
+                      class="fallback-variant-select"
+                      (change)="onFallbackVariantChange($any($event.target).value)"
+                      aria-label="Select a variant for the fallback model"
+                      [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                    >
+                      <option [value]="fallbackBase" [selected]="fallbackVariantValue === fallbackBase">Default ({{ fallbackBase }})</option>
+                      @for (v of fallbackVariants; track v) {
+                        <option [value]="v" [selected]="fallbackVariantValue === v">{{ v }}</option>
+                      }
+                    </select>
+                  </div>
+                }
+                <button
+                  type="button"
+                  class="secondary"
+                  (click)="addSelectedFallback()"
+                  [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending() || !fallbackSelectionValid()"
+                >Add fallback</button>
+                <div class="fallback-manual">
+                  <label for="edit-agent-fallback-manual">manual</label>
+                  <input
+                    id="edit-agent-fallback-manual"
+                    type="text"
+                    [value]="fallbackCustomInput()"
+                    (input)="onFallbackCustomInput($any($event.target).value)"
+                    placeholder="provider/model[#variant]"
+                    aria-label="Manual fallback model"
+                    autocomplete="off"
+                    spellcheck="false"
+                    [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                  />
+                  <button
+                    type="button"
+                    class="secondary"
+                    (click)="addManualFallback()"
+                    [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending() || fallbackCustomInput().trim() === ''"
+                  >Add manual</button>
                 </div>
               </div>
             </div>

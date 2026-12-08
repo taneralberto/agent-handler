@@ -123,13 +123,26 @@ nuevos, un paquete actualizado y validación externa de la fase 6.
 ## UI actual y límites de su evidencia
 
 Agents vive en la sidebar; New y Edit abren el mismo editor modal. El modelo
-se puede buscar, introducir manualmente o heredar. Modelos discovered son
-advisory, no registro de proveedores. **New crea un agente**: el selector
-no crea providers/models; no hay tarea pendiente de registro de modelos.
-El selector de modelo ofrece el catálogo de OpenCode: cada modelo base
-(`provider/model`) y sus variantes nombradas (`provider/model#variant`). La
-variante es el valor exacto que se guarda; la entrada sin sufijo sigue siendo
-el valor predeterminado del modelo. El catálogo se lee desde
+se puede buscar, introducir manualmente o heredar; sus respaldos se eligen de
+la misma fuente. Modelos discovered son advisory, no registro de proveedores.
+**New crea un agente**: el selector no crea providers/models; no hay tarea
+pendiente de registro de modelos. El selector de modelo ofrece el catálogo de
+OpenCode agrupado: una fila por modelo base (`provider/model`); sus variantes
+nombradas (`provider/model#variant`) se eligen en un selector de variante
+separado y accesible por teclado. La variante es el valor exacto que se
+guarda; la entrada sin sufijo sigue siendo el valor predeterminado y volver a
+ella restablece el modelo base. La búsqueda filtra por provider/model base y
+nunca reescribe el draft ni elige otra fila sin resultados. El filtro del
+editor persiste al navegar con teclado; se limpia explícitamente en el campo
+o al cerrar el editor, no al perder el foco. Discover conserva el suyo hasta
+limpiarlo explícitamente.
+
+Los fallbacks usan el mismo catálogo agrupado, búsqueda, selector de variante e
+entrada manual. Se añaden varios en orden, se elimina uno por índice (incluido
+un valor no catalogado) y se permite una lista vacía. Abrir y guardar conserva
+ids, variantes, orden y duplicados ya existentes; editar otros campos no los
+normaliza. La vista Discover Models también agrupa una fila por base, con
+búsqueda y Apply explícito por fila/variante. El catálogo se lee desde
 `opencode api get /api/model` y cae a `opencode models` si no está disponible,
 de modo que los modelos base nunca se pierden.
 

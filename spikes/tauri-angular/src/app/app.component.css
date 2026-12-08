@@ -490,6 +490,17 @@ ul.plan-rows li {
   gap: 0.5rem;
 }
 
+.model-row .model-variant,.fallback-row .fallback-variant{display:flex;flex-direction:column;gap:.25rem}
+.model-row .model-variant-select,.fallback-row .fallback-variant-select,.fallback-row .fallback-search,.fallback-row .fallback-select,.fallback-row .fallback-manual input{width:100%}
+.model-row .model-variant-select,.fallback-row .fallback-variant-select,.fallback-row .fallback-select,.fallback-row .fallback-item,.discovered-group .discovered-name,.discovered-group .discovered-variant{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.fallback-row .fallback-controls{display:flex;flex-direction:column;gap:.5rem;min-width:0}
+.fallback-row .fallback-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:.25rem}
+.fallback-row .fallback-item{display:flex;align-items:center;gap:.5rem;font-size:.82rem}
+.fallback-row .fallback-select{min-height:6rem}
+.fallback-row .fallback-row-top,.fallback-row .fallback-manual{display:flex;gap:.5rem;align-items:flex-start}
+.discovery-search input{width:100%}
+.discovered-group{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}
+
 /* ---- In-modal ACTIVE activity (compact) ----
    The native <dialog> backdrop is `inert` so the
    persistent bottom panel is not interactive while

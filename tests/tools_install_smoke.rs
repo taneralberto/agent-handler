@@ -21,6 +21,8 @@
 
 #[path = "../src/agent.rs"]
 mod agent;
+#[path = "../src/model_selector.rs"]
+mod model_selector;
 #[path = "../src/operation.rs"]
 mod operation;
 #[path = "../src/store/mod.rs"]

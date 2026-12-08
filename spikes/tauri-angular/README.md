@@ -146,17 +146,37 @@ aprobados). Todos compuestos sobre el lib `agenthd`
    éxito del save.
 
 **Selector de modelo (catálogo de OpenCode)**: el `select`
-del editor ofrece los selectores de modelo que devuelve el
-catálogo de OpenCode: el modelo base (`provider/model`) y sus
-variantes nombradas (`provider/model#variant`). El valor que
-se guarda es el selector exacto; la entrada sin sufijo sigue
+del editor ofrece una fila por modelo base (`provider/model`)
+del catálogo de OpenCode; sus variantes nombradas
+(`provider/model#variant`) se eligen en un selector de
+variante separado y accesible por teclado. El valor que se
+guarda es el selector exacto; la entrada sin sufijo sigue
 siendo el valor predeterminado del modelo y se marca
-`(default)`, con sus variantes debajo. El backend lee el
-catálogo con `opencode api get /api/model` y cae a
-`opencode models` cuando el catálogo no está disponible, así
-que los modelos base nunca se pierden. La entrada manual
+`(default)`. Volver a la opción default escribe el modelo
+base. La búsqueda filtra solo por provider/model base, sin
+elegir otra fila cuando no hay resultados. La entrada manual
 sigue aceptando cualquier selector y el catálogo nunca es
 obligatorio para guardar.
+
+**Fallbacks**: el editor expone la lista ordenada
+`fallback_models` con el mismo catálogo agrupado, búsqueda,
+selector de variante y entrada manual. Se pueden añadir
+varios en orden, quitar uno por índice (también un selector
+no catalogado) y dejarla vacía. Editar otros campos u
+guardar conserva ids, variantes, orden y duplicados ya
+existentes; añadir un valor idéntico no duplica la fila.
+Add exige una base visible en el filtro y un selector
+exacto vigente, o la base elegida explícitamente; una
+variante retirada del catálogo invalida la selección sin
+convertirla en base. Los filtros no se limpian al perder
+el foco, así que se puede navegar base → variante con
+teclado sin perder la búsqueda.
+Discover Models agrupa igual (una fila por base), permite
+buscar y elegir variante, y mantiene su Apply explícito y
+sus guardas. El backend lee el catálogo con
+`opencode api get /api/model` y cae a `opencode models`
+cuando el catálogo no está disponible, así que los modelos
+base nunca se pierden.
 
 **Lo que NO hace el prototipo** (decisiones explícitas):
 

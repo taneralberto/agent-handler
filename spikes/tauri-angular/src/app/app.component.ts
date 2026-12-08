@@ -28,6 +28,14 @@ type ModelPick =
   | { kind: "custom" }
   | { kind: "known"; value: string };
 
+/** One catalog row. The base selector (`provider/model`) is the default
+ *  choice; named variants (`provider/model#variant`) stay nested so the
+ *  visible list has exactly one row per base. */
+interface ModelGroup {
+  base: string;
+  variants: string[];
+}
+
 /**
  * Wire shapes returned by the Rust commands in
  * spikes/tauri-angular/src-tauri/src/lib.rs. Mirrors the
@@ -611,6 +619,24 @@ export class AppComponent implements OnInit, OnDestroy {
    *  every input — same wire-shape contract as the
    *  old single `<input>`. */
   readonly modelCustomInput = signal("");
+
+  /** Search term for the fallback picker. Pure UI state, same contract
+   *  as the primary model search: it filters the base rows but never
+   *  mutates the draft. */
+  readonly fallbackSearchTerm = signal("");
+  /** Currently selected base or variant in the fallback picker. Empty
+   *  until the user selects a row; adding a fallback never changes the
+   *  list merely because the catalog refreshed. */
+  readonly fallbackSelection = signal("");
+  /** Manual fallback input. Separate from the primary Custom input so
+   *  typing a fallback does not disturb the primary model editor. */
+  readonly fallbackCustomInput = signal("");
+
+  /** Search term for the Discover models view. Pure UI state. */
+  readonly discoverySearchTerm = signal("");
+  /** Per-base variant choice in the Discover models view. Keys are base
+   *  selectors; absent means the base/default selector. */
+  readonly discoveryVariantChoice = signal<Record<string, string>>({});
 
   // Serialization flag for every public action (refresh + save).
   // Public so the template can bind `[disabled]` directly. The
@@ -1821,16 +1847,105 @@ export class AppComponent implements OnInit, OnDestroy {
     this.modelSearchTerm.set(value);
   }
 
-  /** Clear the search input on blur. The clear is
-   *  UI-only — it does NOT write to the draft. The
-   *  reason: a user who scrolls the list with the
-   *  filter active and then leaves the input should
-   *  not see the filtered view stick. The native
-   *  `<select size>` keeps its own value, so a re-
-   *  open of the modal starts from the unfiltered
-   *  list again. */
-  onModelSearchBlur(): void {
-    this.modelSearchTerm.set("");
+  /** Base selector of a model selector. Both `provider/model` and
+   *  `provider/model#variant` share the base; the catalog folds variants
+   *  under that base instead of rendering them as separate rows. */
+  modelBaseOf(selector: string): string {
+    const hash = selector.indexOf("#");
+    return hash < 0 ? selector : selector.slice(0, hash);
+  }
+
+  /** Fold a flat selector catalog into one row per base, preserving
+   *  first-seen order and deduplicating variants. A variant whose base is
+   *  absent from the catalog still creates its base row, so an already
+   *  saved variant is always shown under its base. */
+  private foldModelGroups(models: readonly string[]): ModelGroup[] {
+    const groups: ModelGroup[] = [];
+    const index = new Map<string, ModelGroup>();
+    for (const selector of models) {
+      if (!selector) continue;
+      const base = this.modelBaseOf(selector);
+      if (!base) continue;
+      let group = index.get(base);
+      if (!group) {
+        group = { base, variants: [] };
+        index.set(base, group);
+        groups.push(group);
+      }
+      if (selector !== base && !group.variants.includes(selector)) {
+        group.variants.push(selector);
+      }
+    }
+    return groups;
+  }
+
+  /** Filter groups by base selector only. Search never matches a variant
+   *  suffix, so typing `provider/model` keeps its variants reachable from
+   *  the one base row. An empty result stays empty: the draft is not
+   *  rewritten and no other row is auto-selected. */
+  private filterModelGroups(groups: readonly ModelGroup[], term: string): ModelGroup[] {
+    const needle = term.trim().toLowerCase();
+    if (!needle) return [...groups];
+    return groups.filter((group) => group.base.toLowerCase().includes(needle));
+  }
+
+  /** The primary model picker's catalog rows, derived from the same
+   *  `modelOptions()` union the editor has always used. */
+  modelGroups(): ModelGroup[] {
+    return this.foldModelGroups(this.modelOptions());
+  }
+
+  /** Base rows after applying the primary search term. */
+  filteredModelGroups(): ModelGroup[] {
+    return this.filterModelGroups(this.modelGroups(), this.modelSearchTerm());
+  }
+
+  /** Flat base view of the filtered rows. Kept as the narrow helper used
+   *  by callers that only need the visible base ids. */
+  filteredModelOptions(): string[] {
+    return this.filteredModelGroups().map((group) => group.base);
+  }
+
+  /** Base of the currently selected primary model. Empty for Inherit,
+   *  the Custom input, or an empty draft model. A saved variant keeps its
+   *  base selected; the draft itself is never rewritten by rendering. */
+  selectedModelBase(): string {
+    if (this.modelCustomActive) return "";
+    const model = this.editDraft()?.model;
+    if (!model) return "";
+    return this.modelBaseOf(model);
+  }
+
+  /** Variants available for the currently selected primary base only.
+   *  Unknown manual selectors still get their base row, but offer no
+   *  variants unless the catalog/draft carries them. */
+  modelVariantOptions(): string[] {
+    if (this.modelCustomActive) return [];
+    const base = this.selectedModelBase();
+    if (!base) return [];
+    const group = this.modelGroups().find((candidate) => candidate.base === base);
+    return group ? [...group.variants] : [];
+  }
+
+  /** Value of the variant selector. The base is the default choice; a
+   *  saved variant keeps its exact selector. */
+  modelVariantSelection(): string {
+    const base = this.selectedModelBase();
+    const current = this.editDraft()?.model;
+    if (!base || !current) return base;
+    return this.modelVariantOptions().includes(current) ? current : base;
+  }
+
+  /** Commit a variant for the selected base (or return to the base as
+   *  the default). Variants of any other model are refused: the picker
+   *  only offers the variants of the model currently selected. */
+  onModelVariantChange(value: string): void {
+    if (!this.editorMutationAllowed()) return;
+    const base = this.selectedModelBase();
+    if (!base) return;
+    const allowed = value === base || this.modelVariantOptions().includes(value);
+    if (!allowed) return;
+    this.chooseKnown(value);
   }
 
   /** Explicit "Inherit" handler. Resets the
@@ -1933,7 +2048,11 @@ export class AppComponent implements OnInit, OnDestroy {
     if (!draft) return MODEL_KEY_INHERIT;
     const m = draft.model;
     if (m === null || m === undefined || m === "") return MODEL_KEY_INHERIT;
-    if (this.isInOptionList(m)) return m;
+    // The select lists one option per base. A saved variant keeps its
+    // full selector in the draft while the select highlights the base;
+    // the separate variant selector shows the exact variant.
+    const base = this.modelBaseOf(m);
+    if (this.isInOptionList(base)) return base;
     // The draft carries a model that is NOT in the
     // option list (a manual entry the user typed
     // before a discovery refresh). We surface it via
@@ -1943,16 +2062,13 @@ export class AppComponent implements OnInit, OnDestroy {
     return MODEL_KEY_CUSTOM;
   }
 
-  /** True when `m` is in the option list (i.e. it
-   *  is a real wire model id the select knows
-   *  about). The helper reads the dedup-sorted
-   *  union of the cache + draft + agents' models.
-   *  Pure function over the public state — no
-   *  side effects. */
+  /** True when `m` is a base or variant selector the grouped option list
+   *  knows about. Pure function over the public state — no side effects. */
   private isInOptionList(m: string): boolean {
     if (!m) return false;
-    const list = this.modelOptions();
-    return list.includes(m);
+    return this.modelGroups().some((group) =>
+      group.base === m || group.variants.includes(m),
+    );
   }
 
   /** True when the user has explicitly picked the
@@ -2027,39 +2143,13 @@ export class AppComponent implements OnInit, OnDestroy {
     return out;
   }
 
-  /** Filtered view of `modelOptions()` against the
-   *  current search term. Case-insensitive
-   *  substring match on the model id. The current
-   *  draft's model is ALWAYS included even if the
-   *  filter would exclude it, so the selected
-   *  option is never silently dropped from the
-   *  visible list. A "(selected)" suffix is
-   *  appended to the option label so the user can
-   *  see at a glance which entry is the current
-   *  value (the browser would otherwise mark it
-   *  selected but the label would still help
-   *  visual scanning). */
-  filteredModelOptions(): string[] {
-    const list = this.modelOptions();
-    const term = this.modelSearchTerm().trim().toLowerCase();
-    if (!term) return list;
-    const matches = list.filter((m) => m.toLowerCase().includes(term));
-    // Always include the current draft model so
-    // the selected option is never silently
-    // dropped.
-    const current = this.editDraft()?.model;
-    if (current && !matches.includes(current)) {
-      matches.push(current);
-      matches.sort();
-    }
-    return matches;
-  }
-
   /** Display label for a model option in the editor's select.
    *  The selector itself is rendered verbatim — it is the value
    *  that gets saved — and the label adds the `(selected)`
    *  marker for the current draft model on top of
-   *  [`modelSelectorLabel`]. */
+   *  [`modelSelectorLabel`]. A selected variant keeps the base
+   *  option visible; the separate variant selector shows the exact
+   *  suffix. */
   modelOptionLabel(m: string): string {
     const label = this.modelSelectorLabel(m);
     const current = this.editDraft()?.model;
@@ -2086,13 +2176,141 @@ export class AppComponent implements OnInit, OnDestroy {
     return this.modelOptions().some((m) => m.startsWith(prefix));
   }
 
-  /** True when the filtered list is empty. The
+  /** True when the filtered base list is empty. The
    *  template renders a "no results" hint next to
    *  the select when this is `true`. The select
    *  itself is left enabled (the user can still
-   *  pick Inherit / Custom). */
+   *  pick Inherit / Custom), and the draft is not
+   *  auto-rewritten. */
   modelOptionsEmpty(): boolean {
-    return this.filteredModelOptions().length === 0;
+    return this.filteredModelGroups().length === 0;
+  }
+
+  /** Current fallback list. Missing/legacy `fallback_models` is treated
+   *  as empty without rewriting the draft; the order and any existing
+   *  duplicates are preserved verbatim. */
+  fallbackModels(): string[] {
+    return this.editDraft()?.fallback_models ?? [];
+  }
+
+  onFallbackSearchInput(value: string): void {
+    this.fallbackSearchTerm.set(value);
+  }
+
+  /** The fallback picker reads the same catalog rows as the primary
+   *  picker (no parallel catalog). */
+  filteredFallbackGroups(): ModelGroup[] {
+    return this.filterModelGroups(this.modelGroups(), this.fallbackSearchTerm());
+  }
+
+  fallbackOptionsEmpty(): boolean {
+    return this.filteredFallbackGroups().length === 0;
+  }
+
+  /** Base of the fallback picker's current selection. Empty when nothing
+   *  is selected, the base is gone, or a chosen variant is no longer in the
+   *  catalog. The last case must not fall back to the base: the stale
+   *  selector is invalid, not a new default choice. */
+  selectedFallbackBase(): string {
+    const selection = this.fallbackSelection();
+    if (!selection) return "";
+    const base = this.modelBaseOf(selection);
+    const group = this.modelGroups().find((candidate) => candidate.base === base);
+    if (!group) return "";
+    if (selection !== base && !group.variants.includes(selection)) return "";
+    return base;
+  }
+
+  fallbackVariantOptions(): string[] {
+    const base = this.selectedFallbackBase();
+    if (!base) return [];
+    const group = this.modelGroups().find((candidate) => candidate.base === base);
+    return group ? [...group.variants] : [];
+  }
+
+  /** Value of the fallback variant selector. A chosen variant keeps its
+   *  exact selector even if a catalog refresh removed it; the Add guard
+   *  then rejects it instead of silently degrading to the base. */
+  fallbackVariantSelection(): string {
+    const base = this.selectedFallbackBase();
+    if (!base) return "";
+    const selection = this.fallbackSelection();
+    if (!selection) return base;
+    if (selection === base || selection.startsWith(`${base}#`)) return selection;
+    return base;
+  }
+
+  /** Common Add condition for the template and the handler. The base
+   *  must be visible in the current filtered list, and the selection must
+   *  be either that base (the default chosen explicitly) or a variant the
+   *  current catalog still offers for it. A stale variant is invalid, not
+   *  a reason to write the base. */
+  fallbackSelectionValid(): boolean {
+    const base = this.selectedFallbackBase();
+    if (!base) return false;
+    if (!this.filteredFallbackGroups().some((group) => group.base === base)) return false;
+    const selection = this.fallbackSelection();
+    if (selection === base) return true;
+    const group = this.modelGroups().find((candidate) => candidate.base === base);
+    return Boolean(group?.variants.includes(selection));
+  }
+
+  onFallbackSelectChange(value: string): void {
+    this.fallbackSelection.set(value);
+  }
+
+  onFallbackVariantChange(value: string): void {
+    const base = this.selectedFallbackBase();
+    if (!base) return;
+    if (value === base || this.fallbackVariantOptions().includes(value)) {
+      this.fallbackSelection.set(value);
+    }
+  }
+
+  /** Append the selected base or variant to the fallback list. Appending
+   *  never reorders existing entries and never rewrites an existing value;
+   *  an exact duplicate of an entry already in the list is ignored. */
+  addSelectedFallback(): void {
+    if (!this.editorMutationAllowed()) return;
+    if (!this.fallbackSelectionValid()) return;
+    this.addFallbackValue(this.fallbackSelection());
+  }
+
+  onFallbackCustomInput(value: string): void {
+    this.fallbackCustomInput.set(value);
+  }
+
+  /** Append a manually typed fallback selector. Empty input is a no-op;
+   *  the value is otherwise preserved verbatim (the backend validates the
+   *  selector grammar at save time). */
+  addManualFallback(): void {
+    if (!this.editorMutationAllowed()) return;
+    const value = this.fallbackCustomInput().trim();
+    if (!value) return;
+    this.addFallbackValue(value);
+    this.fallbackCustomInput.set("");
+  }
+
+  private addFallbackValue(value: string): void {
+    const draft = this.editDraft();
+    if (!draft) return;
+    const current = draft.fallback_models ?? [];
+    if (current.includes(value)) return;
+    this.editDraft.set({ ...draft, fallback_models: [...current, value] });
+  }
+
+  /** Remove exactly one fallback row by index. Works for catalogued,
+   *  uncatalogued, variant, and duplicate entries alike; removing the last
+   *  row leaves an empty list (zero fallbacks is allowed). */
+  removeFallback(index: number): void {
+    if (!this.editorMutationAllowed()) return;
+    const draft = this.editDraft();
+    if (!draft) return;
+    const current = draft.fallback_models ?? [];
+    if (index < 0 || index >= current.length) return;
+    const next = current.slice();
+    next.splice(index, 1);
+    this.editDraft.set({ ...draft, fallback_models: next });
   }
 
   /** Editor title. The "New agent" arm fires when
@@ -2314,6 +2532,9 @@ export class AppComponent implements OnInit, OnDestroy {
     this.modelSearchTerm.set("");
     this.modelCustomInput.set("");
     this.modelCustomActive = false;
+    this.fallbackSearchTerm.set("");
+    this.fallbackSelection.set("");
+    this.fallbackCustomInput.set("");
   }
 
   /** Sync the editor <dialog> open/close state with the
@@ -3116,6 +3337,81 @@ export class AppComponent implements OnInit, OnDestroy {
     const d = this.editDraft();
     if (!d) return;
     this.editDraft.set({ ...d, model });
+  }
+
+  onDiscoverySearchInput(value: string): void {
+    this.discoverySearchTerm.set(value);
+  }
+
+  /** Grouping/filter cache keyed by the discovered array identity and the
+   *  search term. The template reads the same derived list several times
+   *  per render; folding a 1k catalog on every read was the measured hot
+   *  spot. A reducer update installs a fresh array, which invalidates the
+   *  cache without any extra bookkeeping. */
+  private discoveryGroupsCache: { source: readonly string[]; groups: ModelGroup[] } | null = null;
+  private discoveryFilteredCache:
+    | { source: readonly string[]; term: string; groups: ModelGroup[] }
+    | null = null;
+
+  /** The Discover models view groups the same way as the editor: one row
+   *  per base selector, variants nested under it. */
+  discoveryGroups(): ModelGroup[] {
+    const source = this.discoveredModelList();
+    const cached = this.discoveryGroupsCache;
+    if (cached && cached.source === source) return cached.groups;
+    const groups = this.foldModelGroups(source);
+    this.discoveryGroupsCache = { source, groups };
+    return groups;
+  }
+
+  filteredDiscoveryGroups(): ModelGroup[] {
+    const source = this.discoveredModelList();
+    const term = this.discoverySearchTerm();
+    const cached = this.discoveryFilteredCache;
+    if (cached && cached.source === source && cached.term === term) {
+      return cached.groups;
+    }
+    const groups = this.filterModelGroups(this.discoveryGroups(), term);
+    this.discoveryFilteredCache = { source, term, groups };
+    return groups;
+  }
+
+  discoveryOptionsEmpty(): boolean {
+    return this.filteredDiscoveryGroups().length === 0;
+  }
+
+  /** Exact value an Apply button would write for `base`: the chosen
+   *  variant, or the base/default selector. */
+  discoveryVariantSelection(base: string): string {
+    const group = this.discoveryGroups().find((candidate) => candidate.base === base);
+    const choice = this.discoveryVariantChoice()[base];
+    return group && choice && group.variants.includes(choice) ? choice : base;
+  }
+
+  /** Per-row variant display for Discover. Uses the already folded group
+   *  instead of searching the whole catalog for every option. */
+  discoveryVariantSelectionForGroup(group: ModelGroup): string {
+    const choice = this.discoveryVariantChoice()[group.base];
+    return choice && group.variants.includes(choice) ? choice : group.base;
+  }
+
+  onDiscoveryVariantChange(base: string, value: string): void {
+    const group = this.discoveryGroups().find((candidate) => candidate.base === base);
+    if (!group) return;
+    if (value !== base && !group.variants.includes(value)) return;
+    const next = { ...this.discoveryVariantChoice() };
+    if (value === base) {
+      delete next[base];
+    } else {
+      next[base] = value;
+    }
+    this.discoveryVariantChoice.set(next);
+  }
+
+  /** Explicit Apply for one grouped row. The guard is the same
+   *  `applyDiscoveredModel` gate the flat buttons used. */
+  applyDiscoveryGroup(base: string): void {
+    this.applyDiscoveredModel(this.discoveryVariantSelection(base));
   }
 
   /** Discovered models list. Empty when no discovery job

@@ -12,7 +12,10 @@ use crate::store::{
 use crate::tools::ToolItem;
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use editor::{picker_list_height, AgentDraft, EditorField, EditorMode, DEFAULT_PICKER_VIEWPORT};
+use editor::{
+    picker_list_height, AgentDraft, EditorField, EditorMode, ModelGroup, PickerPurpose,
+    DEFAULT_PICKER_VIEWPORT,
+};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -163,15 +166,29 @@ enum Screen {
         confirm_discard: bool,
     },
     ModelPicker {
+        /// Whether an applied value becomes the primary model or is
+        /// appended to the fallback list.
+        purpose: PickerPurpose,
         discovery: Discovery,
+        /// Catalog folded into one row per base model when the picker
+        /// opens and after a refresh. Rendering and key handling reuse
+        /// this instead of regrouping the flat catalog on every event.
+        groups: Vec<ModelGroup>,
         manual: String,
         selected: usize,
         /// First visible row of the model list. The catalog can
-        /// be far taller than the screen (a model plus its
-        /// variants), so the list scrolls and the offset keeps
-        /// the selected row inside the viewport.
+        /// be far taller than the screen, so the list scrolls and
+        /// the offset keeps the selected row inside the viewport.
         scroll: usize,
         manual_open: bool,
+        /// Case-insensitive filter typed after `/`.
+        search: String,
+        /// `true` while keystrokes edit `search` instead of acting as
+        /// picker shortcuts.
+        search_open: bool,
+        /// Base selector of the group whose variant list is open.
+        /// `None` means the grouped base list is visible.
+        variant_base: Option<String>,
         status: Option<String>,
     },
     InstallUpdate {
@@ -243,6 +260,13 @@ pub struct App {
     /// Remembered on `App` (not on the screen) because the
     /// height is only known once the screen has been laid out.
     picker_viewport: usize,
+    /// Index of the highlighted row inside the editor's fallback list.
+    /// `h`/`l` move it while the Fallbacks field is active.
+    editor_fallback_selected: usize,
+    /// Whether the picker's manual value row has at least one visible
+    /// row at the last layout. Manual apply waits for a resize when this
+    /// is `false`; list navigation uses `picker_viewport` separately.
+    picker_manual_visible: bool,
 }
 
 impl App {
@@ -258,6 +282,8 @@ impl App {
             editor_original_name: None,
             editor_prior_hash: None,
             picker_viewport: DEFAULT_PICKER_VIEWPORT,
+            editor_fallback_selected: 0,
+            picker_manual_visible: true,
         }
     }
 
@@ -300,6 +326,9 @@ impl App {
         // scrolls the model list.
         if matches!(&self.screen, Screen::ModelPicker { .. }) {
             self.picker_viewport = picker_list_height(body.height);
+            // At 60x6 the body is one row and the manual value row cannot
+            // be painted; manual apply is gated until a real row exists.
+            self.picker_manual_visible = body.height >= 3;
         }
         match &self.screen {
             Screen::Main { selected } => self.render_main(frame, body, *selected),
@@ -329,20 +358,30 @@ impl App {
                 );
             }
             Screen::ModelPicker {
+                purpose,
                 discovery,
+                groups,
                 manual,
                 selected,
                 scroll,
                 manual_open,
+                search,
+                search_open,
+                variant_base,
                 status,
             } => self.render_model_picker(
                 frame,
                 body,
+                *purpose,
                 discovery,
+                groups,
                 manual,
                 *selected,
                 *scroll,
                 *manual_open,
+                search,
+                *search_open,
+                variant_base.as_deref(),
                 status.as_deref(),
             ),
             Screen::InstallUpdate {
@@ -520,7 +559,7 @@ impl App {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        let text = self.footer_text();
+        let text = self.footer_text(area.width as usize);
         let truncated = truncate(&text, area.width as usize);
         let style = Style::default().fg(TEXT).bg(SURFACE_INSET);
         let para = Paragraph::new(truncated).style(style);
@@ -531,7 +570,7 @@ impl App {
     /// truth for the bottom footer. Includes the modal confirmation states
     /// so the footer always describes the keys that are actually available
     /// right now rather than the underlying screen's default keys.
-    fn footer_text(&self) -> String {
+    fn footer_text(&self, width: usize) -> String {
         match &self.screen {
             Screen::Main { .. } => "↑/↓ or j/k: select · Enter: open · q / Esc: quit".to_string(),
             Screen::Agents { .. } => {
@@ -562,8 +601,20 @@ impl App {
                                 .to_string()
                         }
                         EditorField::Model => {
-                            "Enter: choose model · ↑/↓: field · w / Ctrl+S: save · q / Esc: back"
-                                .to_string()
+                            if width < 80 {
+                                "Enter:choose · ↑↓:field · w:save · Esc:back".to_string()
+                            } else {
+                                "Enter: choose primary · ↑/↓: field · w / Ctrl+S: save · q / Esc: back"
+                                    .to_string()
+                            }
+                        }
+                        EditorField::Fallbacks => {
+                            if width < 100 {
+                                "a:add · h/l:sel · x:del · ↑↓:field · w:save · Esc".to_string()
+                            } else {
+                                "a / Enter: add fallback · h/l: select · x: remove · ↑/↓: field · w / Ctrl+S: save · q / Esc: back"
+                                    .to_string()
+                            }
                         }
                         EditorField::Name | EditorField::Description => {
                             "i: edit · ↑/↓: field · w / Ctrl+S: save · q / Esc: back".to_string()
@@ -574,11 +625,72 @@ impl App {
                     }
                 }
             }
-            Screen::ModelPicker { manual_open, .. } => {
+            Screen::ModelPicker {
+                purpose,
+                manual_open,
+                search_open,
+                variant_base,
+                ..
+            } => {
+                let compact = width < 110;
                 if *manual_open {
-                    "type: edit manual · Tab: apply · Esc: close".to_string()
+                    match (purpose, compact) {
+                        (PickerPurpose::Primary, true) => {
+                            "type:model · Tab/Enter:apply · Esc:close".to_string()
+                        }
+                        (PickerPurpose::Fallback, true) => {
+                            "type:model · Tab/Enter:add · Esc:close".to_string()
+                        }
+                        (PickerPurpose::Primary, false) => {
+                            "type: manual model · Tab / Enter: apply · Esc: close".to_string()
+                        }
+                        (PickerPurpose::Fallback, false) => {
+                            "type: manual fallback · Tab / Enter: add · Esc: close".to_string()
+                        }
+                    }
+                } else if variant_base.is_some() {
+                    match (purpose, compact) {
+                        (PickerPurpose::Primary, true) => {
+                            "↑↓:variant · Enter:apply · Esc:back".to_string()
+                        }
+                        (PickerPurpose::Fallback, true) => {
+                            "↑↓:variant · Enter:add · Esc:back".to_string()
+                        }
+                        (PickerPurpose::Primary, false) => {
+                            "↑/↓ or j/k: variant · Enter: apply · Esc: back".to_string()
+                        }
+                        (PickerPurpose::Fallback, false) => {
+                            "↑/↓ or j/k: variant · Enter: add fallback · Esc: back".to_string()
+                        }
+                    }
+                } else if *search_open {
+                    match (purpose, compact) {
+                        (PickerPurpose::Primary, true) => {
+                            "type:find · ↑↓:sel · →:var · Enter:apply · Esc".to_string()
+                        }
+                        (PickerPurpose::Fallback, true) => {
+                            "type:find · ↑↓:sel · →:var · Enter:add · Esc".to_string()
+                        }
+                        (PickerPurpose::Primary, false) => {
+                            "type: search · ↑/↓: select · →: variants · Enter: apply · Esc: cancel search"
+                                .to_string()
+                        }
+                        (PickerPurpose::Fallback, false) => {
+                            "type: search · ↑/↓: select · →: variants · Enter: add fallback · Esc: cancel search"
+                                .to_string()
+                        }
+                    }
+                } else if *purpose == PickerPurpose::Fallback {
+                    if compact {
+                        "↑↓:sel·Enter:add·→/v:var·/:find·m:man·r:refresh·Esc".to_string()
+                    } else {
+                        "↑/↓ or j/k: select · →/v: variants · /: search · Enter: add fallback · m: manual · r: refresh · Esc: back"
+                            .to_string()
+                    }
+                } else if compact {
+                    "↑↓:sel·Enter:use·→/v:var·/:find·m:man·r:refresh·Esc".to_string()
                 } else {
-                    "↑/↓ or j/k: select · Enter: apply · m: manual · r: refresh · Esc: cancel"
+                    "↑/↓ or j/k: select · →/v: variants · /: search · Enter: apply · m: manual · r: refresh · Esc: cancel"
                         .to_string()
                 }
             }
@@ -939,6 +1051,57 @@ mod tests {
     }
 
     #[test]
+    fn editor_save_preserves_fallback_models() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut seeded = starter_agent(&STARTERS[0]);
+        seeded.name = "fallback".into();
+        seeded.description = "fallback editor".into();
+        seeded.model = Some("prov/main#high".into());
+        seeded.fallback_models = vec!["minimax/MiniMax-M4".into(), "prov/main#high".into()];
+        seeded.prompt = "original body".into();
+        std::fs::write(paths.canonical_dir.join("fallback.md"), seeded.render()).unwrap();
+
+        let mut app = App::new(paths.clone(), State::default());
+        app.open_agents();
+        let summary = match &app.screen {
+            Screen::Agents { agents, .. } => agents
+                .iter()
+                .find(|a| a.name == "fallback")
+                .cloned()
+                .expect("fallback in agents list"),
+            _ => panic!("expected agents screen"),
+        };
+        app.open_editor_existing(&summary);
+        assert_eq!(
+            app.editor_draft
+                .as_ref()
+                .expect("draft present")
+                .agent
+                .fallback_models,
+            vec!["minimax/MiniMax-M4", "prov/main#high"]
+        );
+
+        let material = {
+            let draft = app.editor_draft.as_mut().expect("draft present");
+            draft.prompt = "edited body".to_string();
+            draft.materialize()
+        };
+        app.apply_editor_op(EditorOp::Save {
+            original_name: app.editor_original_name.clone(),
+            material,
+        });
+
+        let text = std::fs::read_to_string(paths.canonical_dir.join("fallback.md")).unwrap();
+        assert!(text.contains("edited body"));
+        let parsed = crate::agent::Agent::parse("fallback", &text).unwrap();
+        assert_eq!(
+            parsed.fallback_models,
+            vec!["minimax/MiniMax-M4", "prov/main#high"]
+        );
+    }
+
+    #[test]
     fn save_rejects_external_edit_during_editor_session() {
         let dir = TempDir::new().unwrap();
         let (paths, _checkout) = setup_paths_with_checkout(&dir);
@@ -1256,7 +1419,9 @@ mod tests {
                 "openai/gpt-5.2#low".to_string(),
             ]),
         );
-        // Step onto the `#high` variant and apply it.
+        // Open the variant list for the highlighted model (`v`), step onto
+        // `#high`, and apply it.
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::empty()));
         app.handle_model_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
         app.handle_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
         assert!(matches!(app.screen, Screen::Editor { .. }));
@@ -1349,7 +1514,8 @@ mod tests {
                     "openai/gpt-5.2#high".to_string(),
                 ]),
             );
-            // Step onto the `#high` variant and apply it.
+            // Open the variant list (`v`), step onto `#high`, and apply it.
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::empty()));
             app.handle_model_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
             app.handle_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
             let material = {
@@ -1540,6 +1706,960 @@ mod tests {
     }
 
     #[test]
+    fn picker_groups_catalog_by_base_model_without_expanding_variants() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut app = App::new(paths, State::default());
+        let mut draft = AgentDraft::from_agent(starter_agent(&STARTERS[0]));
+        draft.agent.model = None;
+        app.editor_draft = Some(draft);
+        app.editor_original_name = Some(STARTERS[0].name.to_string());
+        app.open_model_picker_with(
+            None,
+            Discovery::Found(vec![
+                "openai/gpt-5.2".to_string(),
+                "openai/gpt-5.2#high".to_string(),
+                "openai/gpt-5.2#low".to_string(),
+                "anthropic/claude-3".to_string(),
+            ]),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let rendered = render_to_string(&terminal);
+        let base_rows = rendered
+            .lines()
+            .filter(|line| line.contains("openai/gpt-5.2"))
+            .count();
+        assert_eq!(
+            base_rows, 1,
+            "one row per provider/model even with variants:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("openai/gpt-5.2  [v: 2 variants]"),
+            "the base row must advertise its collapsed variants:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("#high"),
+            "variants stay collapsed until `v`:\n{rendered}"
+        );
+        assert!(rendered.contains("anthropic/claude-3"), "{rendered}");
+
+        // One Down moves to the next model, not to a hidden variant.
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        match &app.screen {
+            Screen::ModelPicker { selected, .. } => assert_eq!(*selected, 1),
+            other => panic!("unexpected screen: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v_opens_variants_and_esc_returns_without_changing_the_model() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut app = App::new(paths, State::default());
+        let mut draft = AgentDraft::from_agent(starter_agent(&STARTERS[0]));
+        draft.agent.model = Some("existing/model".to_string());
+        app.editor_draft = Some(draft);
+        app.editor_original_name = Some(STARTERS[0].name.to_string());
+        app.open_model_picker_with(
+            Some("existing/model".to_string()),
+            Discovery::Found(vec![
+                "openai/gpt-5.2".to_string(),
+                "openai/gpt-5.2#high".to_string(),
+                "openai/gpt-5.2#low".to_string(),
+            ]),
+        );
+
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::empty()));
+        match &app.screen {
+            Screen::ModelPicker { variant_base, .. } => {
+                assert_eq!(variant_base.as_deref(), Some("openai/gpt-5.2"))
+            }
+            other => panic!("unexpected screen: {other:?}"),
+        }
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let rendered = render_to_string(&terminal);
+        assert!(
+            rendered.contains("openai/gpt-5.2 (default)"),
+            "the small list starts with the default selector:\n{rendered}"
+        );
+        assert!(rendered.contains("openai/gpt-5.2#high"), "{rendered}");
+
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        match &app.screen {
+            Screen::ModelPicker {
+                variant_base,
+                selected,
+                ..
+            } => {
+                assert!(variant_base.is_none(), "Esc closes the variant list");
+                assert_eq!(*selected, 0);
+            }
+            other => panic!("unexpected screen: {other:?}"),
+        }
+        assert_eq!(
+            app.editor_draft.as_ref().unwrap().agent.model.as_deref(),
+            Some("existing/model"),
+            "closing the variant list must not change the draft"
+        );
+    }
+
+    #[test]
+    fn search_is_case_insensitive_and_shortcut_letters_become_query_text() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut app = App::new(paths, State::default());
+        let mut draft = AgentDraft::from_agent(starter_agent(&STARTERS[0]));
+        draft.agent.model = Some("keep/model".to_string());
+        app.editor_draft = Some(draft);
+        app.editor_original_name = Some(STARTERS[0].name.to_string());
+        app.open_model_picker_with(
+            Some("keep/model".to_string()),
+            Discovery::Found(vec![
+                "openai/gpt-5.2".to_string(),
+                "openai/gpt-5.2#high".to_string(),
+                "anthropic/claude-3".to_string(),
+            ]),
+        );
+
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::empty()));
+        for c in "GPT".chars() {
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+        match &app.screen {
+            Screen::ModelPicker {
+                search,
+                search_open,
+                selected,
+                ..
+            } => {
+                assert!(search_open);
+                assert_eq!(
+                    search, "GPT",
+                    "the filter is kept verbatim, case-insensitively"
+                );
+                assert_eq!(*selected, 0);
+            }
+            other => panic!("unexpected screen: {other:?}"),
+        }
+
+        // `m`, `r`, and `v` are query characters while searching rather than
+        // manual/refresh/variant shortcuts.
+        for c in "mrv".chars() {
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+        match &app.screen {
+            Screen::ModelPicker {
+                search,
+                manual_open,
+                search_open,
+                variant_base,
+                ..
+            } => {
+                assert_eq!(search, "GPTmrv");
+                assert!(*search_open);
+                assert!(!*manual_open);
+                assert!(variant_base.is_none());
+            }
+            other => panic!("unexpected screen: {other:?}"),
+        }
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let rendered = render_to_string(&terminal);
+        assert!(
+            rendered.contains("no models match the search"),
+            "no-result state must be rendered safely:\n{rendered}"
+        );
+
+        for _ in 0..3 {
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty()));
+        }
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert!(matches!(app.screen, Screen::Editor { .. }));
+        assert_eq!(
+            app.editor_draft.as_ref().unwrap().agent.model.as_deref(),
+            Some("openai/gpt-5.2")
+        );
+    }
+
+    #[test]
+    fn search_with_no_results_never_applies_another_model() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut app = App::new(paths, State::default());
+        let mut draft = AgentDraft::from_agent(starter_agent(&STARTERS[0]));
+        draft.agent.model = Some("keep/model".to_string());
+        app.editor_draft = Some(draft);
+        app.editor_original_name = Some(STARTERS[0].name.to_string());
+        app.open_model_picker_with(
+            Some("keep/model".to_string()),
+            Discovery::Found(vec!["openai/gpt-5.2".to_string()]),
+        );
+
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::empty()));
+        for c in "zzz".chars() {
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert!(
+            matches!(app.screen, Screen::ModelPicker { .. }),
+            "Enter with no results must not leave the picker"
+        );
+        assert_eq!(
+            app.editor_draft.as_ref().unwrap().agent.model.as_deref(),
+            Some("keep/model"),
+            "Enter with no results must not apply a different model"
+        );
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        match &app.screen {
+            Screen::ModelPicker {
+                search,
+                search_open,
+                ..
+            } => {
+                assert!(!*search_open);
+                assert!(search.is_empty());
+            }
+            other => panic!("unexpected screen: {other:?}"),
+        }
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        assert!(matches!(app.screen, Screen::Editor { .. }));
+    }
+
+    #[test]
+    fn search_selection_and_scroll_keep_the_highlighted_result_visible() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut app = App::new(paths, State::default());
+        app.editor_draft = Some(AgentDraft::from_agent(starter_agent(&STARTERS[0])));
+        app.editor_original_name = Some(STARTERS[0].name.to_string());
+        let models: Vec<String> = (0..50).map(|i| format!("prov/model-{:02}", i)).collect();
+        app.open_model_picker_with(None, Discovery::Found(models));
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        // Draw once so the picker learns its real viewport before the
+        // filtered navigation starts.
+        terminal.draw(|frame| app.render(frame)).unwrap();
+
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::empty()));
+        for c in "model-4".chars() {
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+        for _ in 0..9 {
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        }
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let rendered = render_to_string(&terminal);
+        match &app.screen {
+            Screen::ModelPicker {
+                selected, scroll, ..
+            } => {
+                assert_eq!(*selected, 9);
+                assert!(*scroll > 0, "the filtered list must scroll");
+            }
+            other => panic!("unexpected screen: {other:?}"),
+        }
+        assert!(
+            rendered.contains("prov/model-49"),
+            "the selected filtered row must stay visible:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("prov/model-40"),
+            "rows above the filtered viewport must scroll away:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn manual_primary_selector_applies_without_discovery_and_blank_inherits() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut app = App::new(paths, State::default());
+        let mut draft = AgentDraft::from_agent(starter_agent(&STARTERS[0]));
+        draft.agent.model = Some("existing/model".to_string());
+        app.editor_draft = Some(draft);
+        app.editor_original_name = Some(STARTERS[0].name.to_string());
+        app.open_model_picker_with(None, Discovery::Failed("offline".to_string()));
+
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty()));
+        for c in "vendor/model#high".chars() {
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        assert!(matches!(app.screen, Screen::Editor { .. }));
+        assert_eq!(
+            app.editor_draft.as_ref().unwrap().agent.model.as_deref(),
+            Some("vendor/model#high")
+        );
+
+        // A blank manual selector keeps `(inherit)` even with discovery down.
+        app.open_model_picker_with(None, Discovery::Failed("offline".to_string()));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty()));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        assert!(matches!(app.screen, Screen::Editor { .. }));
+        assert_eq!(
+            app.editor_draft.as_ref().unwrap().agent.model.as_deref(),
+            None
+        );
+    }
+
+    #[test]
+    fn cancelling_manual_primary_entry_keeps_the_existing_model() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut app = App::new(paths, State::default());
+        let mut draft = AgentDraft::from_agent(starter_agent(&STARTERS[0]));
+        draft.agent.model = Some("keep/model".to_string());
+        app.editor_draft = Some(draft);
+        app.editor_original_name = Some(STARTERS[0].name.to_string());
+        app.open_model_picker_with(
+            Some("keep/model".to_string()),
+            Discovery::Failed("offline".to_string()),
+        );
+
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty()));
+        for c in "other/model".chars() {
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        assert!(matches!(app.screen, Screen::Editor { .. }));
+        assert_eq!(
+            app.editor_draft.as_ref().unwrap().agent.model.as_deref(),
+            Some("keep/model")
+        );
+    }
+
+    #[test]
+    fn fallback_picker_appends_discovered_variant_and_manual_entries_then_saves_in_order() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut app = App::new(paths.clone(), State::default());
+        app.open_editor_new();
+        {
+            let draft = app.editor_draft.as_mut().expect("draft present");
+            draft.agent.description = "fallback order".to_string();
+            draft.prompt = "body".to_string();
+        }
+        for _ in 0..4 {
+            app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()), &paths);
+        }
+        match app.screen {
+            Screen::Editor { field, .. } => assert_eq!(field, EditorField::Fallbacks),
+            _ => panic!("expected editor"),
+        }
+
+        app.open_fallback_picker_with(Discovery::Found(vec![
+            "minimax/MiniMax-M4".to_string(),
+            "openai/gpt-5.2".to_string(),
+            "openai/gpt-5.2#high".to_string(),
+        ]));
+        // Add the first base, then confirm an identical apply is refused.
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        // Move to the second base, open its variants, and add `#high`.
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::empty()));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        // Close the variant list before opening the manual entry.
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        // Add a manual selector through the same picker flow.
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty()));
+        for c in "manual/provider#low".chars() {
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+
+        match app.screen {
+            Screen::Editor { field, .. } => assert_eq!(field, EditorField::Fallbacks),
+            _ => panic!("fallback picker must return to the Fallbacks field"),
+        }
+        assert_eq!(
+            app.editor_draft.as_ref().unwrap().agent.fallback_models,
+            vec![
+                "minimax/MiniMax-M4",
+                "openai/gpt-5.2#high",
+                "manual/provider#low",
+            ],
+            "fallback entries keep incorporation order and no identical duplicate"
+        );
+
+        app.handle_editor_key(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            &paths,
+        );
+        assert!(matches!(app.screen, Screen::Agents { .. }));
+        let text = std::fs::read_to_string(paths.canonical_dir.join("agent-1.md")).unwrap();
+        assert!(
+            text.contains(
+                "fallbackModels: [\"minimax/MiniMax-M4\", \"openai/gpt-5.2#high\", \"manual/provider#low\"]"
+            ),
+            "saved fallback order:\n{text}"
+        );
+
+        let summary = match &app.screen {
+            Screen::Agents { agents, .. } => agents
+                .iter()
+                .find(|agent| agent.name == "agent-1")
+                .cloned()
+                .expect("agent-1 saved"),
+            _ => panic!("expected agents screen"),
+        };
+        app.open_editor_existing(&summary);
+        assert_eq!(
+            app.editor_draft.as_ref().unwrap().agent.fallback_models,
+            vec![
+                "minimax/MiniMax-M4",
+                "openai/gpt-5.2#high",
+                "manual/provider#low",
+            ],
+            "reopening the agent restores the ordered fallback list"
+        );
+    }
+
+    #[test]
+    fn cancelling_fallback_picker_keeps_existing_entries() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut app = App::new(paths, State::default());
+        let mut draft = AgentDraft::from_agent(starter_agent(&STARTERS[0]));
+        draft.agent.fallback_models = vec!["kept/model".to_string()];
+        app.editor_draft = Some(draft);
+        app.editor_original_name = Some(STARTERS[0].name.to_string());
+
+        app.open_fallback_picker_with(Discovery::Found(vec!["other/model".to_string()]));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty()));
+        for c in "typed/model".chars() {
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+
+        assert!(matches!(app.screen, Screen::Editor { .. }));
+        assert_eq!(
+            app.editor_draft.as_ref().unwrap().agent.fallback_models,
+            vec!["kept/model"],
+            "cancelling a fallback picker must not mutate the list"
+        );
+    }
+
+    #[test]
+    fn fallback_editor_removes_saved_undiscovered_entries_and_discard_keeps_the_file() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut seeded = starter_agent(&STARTERS[0]);
+        seeded.name = "fallback-remove".to_string();
+        seeded.description = "fallback removal".to_string();
+        seeded.prompt = "body".to_string();
+        seeded.model = Some("prov/main".to_string());
+        seeded.fallback_models = vec![
+            "undiscovered/provider#low".to_string(),
+            "second/model".to_string(),
+        ];
+        let file = paths.canonical_dir.join("fallback-remove.md");
+        std::fs::write(&file, seeded.render()).unwrap();
+
+        let mut app = App::new(paths.clone(), State::default());
+        app.open_agents();
+        let summary = match &app.screen {
+            Screen::Agents { agents, .. } => agents
+                .iter()
+                .find(|agent| agent.name == "fallback-remove")
+                .cloned()
+                .expect("seeded agent listed"),
+            _ => panic!("expected agents screen"),
+        };
+        app.open_editor_existing(&summary);
+        for _ in 0..4 {
+            app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()), &paths);
+        }
+        match app.screen {
+            Screen::Editor { field, .. } => assert_eq!(field, EditorField::Fallbacks),
+            _ => panic!("expected editor"),
+        }
+
+        // Select the second row, then remove both entries (including the one
+        // that is not in any catalog).
+        app.handle_editor_key(
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::empty()),
+            &paths,
+        );
+        app.handle_editor_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()),
+            &paths,
+        );
+        assert_eq!(
+            app.editor_draft.as_ref().unwrap().agent.fallback_models,
+            vec!["undiscovered/provider#low"]
+        );
+        app.handle_editor_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()),
+            &paths,
+        );
+        assert!(
+            app.editor_draft
+                .as_ref()
+                .unwrap()
+                .agent
+                .fallback_models
+                .is_empty(),
+            "removing every entry returns the list to zero"
+        );
+
+        // The edits are dirty; the first Esc arms the confirmation and the
+        // second discards without rewriting the canonical file.
+        app.handle_editor_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()), &paths);
+        match app.screen {
+            Screen::Editor {
+                confirm_discard, ..
+            } => assert!(confirm_discard),
+            _ => panic!("expected dirty confirmation"),
+        }
+        app.handle_editor_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()), &paths);
+        assert!(matches!(app.screen, Screen::Agents { .. }));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("undiscovered/provider#low"));
+        assert!(text.contains("second/model"));
+    }
+
+    #[test]
+    fn model_groups_keep_first_seen_order_and_dedupe_variants() {
+        let groups = editor::model_groups(&[
+            "z/model#high".to_string(),
+            "a/model".to_string(),
+            "z/model".to_string(),
+            "z/model#low".to_string(),
+            "z/model#high".to_string(),
+        ]);
+        assert_eq!(
+            groups.iter().map(|g| g.base.as_str()).collect::<Vec<_>>(),
+            vec!["z/model", "a/model"]
+        );
+        assert_eq!(
+            groups[0].variants,
+            vec!["z/model#high", "z/model#low"],
+            "variant order is first-seen and duplicates are collapsed"
+        );
+    }
+
+    #[test]
+    fn search_right_opens_and_applies_a_variant() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut app = App::new(paths, State::default());
+        let mut draft = AgentDraft::from_agent(starter_agent(&STARTERS[0]));
+        draft.agent.model = Some("keep/model".to_string());
+        app.editor_draft = Some(draft);
+        app.editor_original_name = Some(STARTERS[0].name.to_string());
+        app.open_model_picker_with(
+            Some("keep/model".to_string()),
+            Discovery::Found(vec![
+                "openai/gpt-5.2".to_string(),
+                "openai/gpt-5.2#high".to_string(),
+            ]),
+        );
+
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::empty()));
+        for c in "gpt".chars() {
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Right, KeyModifiers::empty()));
+        match &app.screen {
+            Screen::ModelPicker {
+                variant_base,
+                search,
+                search_open,
+                ..
+            } => {
+                assert_eq!(variant_base.as_deref(), Some("openai/gpt-5.2"));
+                assert_eq!(
+                    search, "gpt",
+                    "Right opens variants without editing the query"
+                );
+                assert!(*search_open);
+            }
+            other => panic!("unexpected screen: {other:?}"),
+        }
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert!(matches!(app.screen, Screen::Editor { .. }));
+        assert_eq!(
+            app.editor_draft.as_ref().unwrap().agent.model.as_deref(),
+            Some("openai/gpt-5.2#high")
+        );
+    }
+
+    #[test]
+    fn fallback_search_right_adds_a_variant_and_esc_preserves_the_filter() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut app = App::new(paths, State::default());
+        app.editor_draft = Some(AgentDraft::from_agent(starter_agent(&STARTERS[0])));
+        app.editor_original_name = Some(STARTERS[0].name.to_string());
+        app.open_fallback_picker_with(Discovery::Found(vec![
+            "openai/gpt-5.2".to_string(),
+            "openai/gpt-5.2#high".to_string(),
+            "other/model".to_string(),
+        ]));
+
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::empty()));
+        for c in "gpt".chars() {
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Right, KeyModifiers::empty()));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+
+        match &app.screen {
+            Screen::ModelPicker {
+                variant_base,
+                search,
+                search_open,
+                selected,
+                ..
+            } => {
+                assert!(variant_base.is_none());
+                assert_eq!(search, "gpt", "Esc returns to the filtered results");
+                assert!(*search_open);
+                assert_eq!(*selected, 0, "the filtered selection is preserved");
+            }
+            other => panic!("unexpected screen: {other:?}"),
+        }
+        assert_eq!(
+            app.editor_draft.as_ref().unwrap().agent.fallback_models,
+            vec!["openai/gpt-5.2#high"]
+        );
+    }
+
+    #[test]
+    fn new_agent_with_only_a_fallback_warns_before_discard() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut app = App::new(paths.clone(), State::default());
+        app.open_editor_new();
+        app.open_fallback_picker_with(Discovery::Found(vec!["fallback/model".to_string()]));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+
+        app.handle_editor_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()), &paths);
+        match app.screen {
+            Screen::Editor {
+                confirm_discard, ..
+            } => assert!(
+                confirm_discard,
+                "Esc must warn before dropping a fallback-only draft"
+            ),
+            other => panic!("unexpected screen: {other:?}"),
+        }
+        // Cancel the popup, then verify `q` takes the same dirty path.
+        app.handle_editor_key(
+            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::empty()),
+            &paths,
+        );
+        app.handle_editor_key(
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::empty()),
+            &paths,
+        );
+        match app.screen {
+            Screen::Editor {
+                confirm_discard, ..
+            } => assert!(confirm_discard),
+            other => panic!("unexpected screen: {other:?}"),
+        }
+        app.handle_editor_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()), &paths);
+        assert!(matches!(app.screen, Screen::Agents { .. }));
+    }
+
+    #[test]
+    fn picker_notice_keeps_the_manual_value_visible_at_sixty_columns() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut app = App::new(paths, State::default());
+        app.editor_draft = Some(AgentDraft::from_agent(starter_agent(&STARTERS[0])));
+        app.editor_original_name = Some(STARTERS[0].name.to_string());
+        app.open_fallback_picker_with(Discovery::Found(vec![
+            "openai/base".to_string(),
+            "openai/base#high".to_string(),
+        ]));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty()));
+        for c in "bad".chars() {
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        match &app.screen {
+            Screen::ModelPicker {
+                manual_open,
+                manual,
+                status,
+                ..
+            } => {
+                assert!(*manual_open, "an invalid manual apply keeps the input open");
+                assert_eq!(manual, "bad");
+                assert!(status.as_deref().unwrap_or_default().contains("error"));
+            }
+            other => panic!("unexpected screen: {other:?}"),
+        }
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let rendered = render_to_string(&terminal);
+        assert!(
+            rendered.contains("bad"),
+            "the manual value must stay visible at 60x20:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("openai/base"),
+            "the list must stay visible behind the manual popup:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("must be in `provider/model` form"),
+            "the notice moves to the status line instead of a modal:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("Notice"),
+            "picker notices must not use a modal popup:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn modified_x_does_not_remove_fallback_and_saving_preserves_another_undiscovered_entry() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut seeded = starter_agent(&STARTERS[0]);
+        seeded.name = "fallback-ctrl-x".to_string();
+        seeded.description = "fallback ctrl-x".to_string();
+        seeded.prompt = "body".to_string();
+        seeded.model = Some("prov/main".to_string());
+        seeded.fallback_models = vec!["remove/me".to_string(), "keep/undiscovered".to_string()];
+        let file = paths.canonical_dir.join("fallback-ctrl-x.md");
+        std::fs::write(&file, seeded.render()).unwrap();
+
+        let mut app = App::new(paths.clone(), State::default());
+        app.open_agents();
+        let summary = match &app.screen {
+            Screen::Agents { agents, .. } => agents
+                .iter()
+                .find(|agent| agent.name == "fallback-ctrl-x")
+                .cloned()
+                .expect("seeded agent listed"),
+            _ => panic!("expected agents screen"),
+        };
+        app.open_editor_existing(&summary);
+        for _ in 0..4 {
+            app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()), &paths);
+        }
+
+        for (label, modifiers) in [
+            ("Ctrl+X", KeyModifiers::CONTROL),
+            ("Alt+X", KeyModifiers::ALT),
+        ] {
+            app.handle_editor_key(KeyEvent::new(KeyCode::Char('x'), modifiers), &paths);
+            assert_eq!(
+                app.editor_draft.as_ref().unwrap().agent.fallback_models,
+                vec!["remove/me", "keep/undiscovered"],
+                "{label} must not remove a fallback"
+            );
+        }
+        app.handle_editor_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()),
+            &paths,
+        );
+        app.handle_editor_key(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            &paths,
+        );
+        assert!(matches!(app.screen, Screen::Agents { .. }));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            !text.contains("remove/me"),
+            "the removed entry stays gone:\n{text}"
+        );
+        assert!(
+            text.contains("keep/undiscovered"),
+            "the other undiscovered entry is preserved:\n{text}"
+        );
+    }
+
+    #[test]
+    fn picker_blocks_enter_when_no_rows_are_visible_and_recovers_after_resize() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut app = App::new(paths, State::default());
+        app.editor_draft = Some(AgentDraft::from_agent(starter_agent(&STARTERS[0])));
+        app.editor_draft.as_mut().unwrap().agent.model = None;
+        app.editor_original_name = Some(STARTERS[0].name.to_string());
+        app.open_model_picker_with(
+            None,
+            Discovery::Found(vec![
+                "openai/gpt-5.2".to_string(),
+                "openai/gpt-5.2#high".to_string(),
+            ]),
+        );
+
+        let mut tiny = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        tiny.draw(|frame| app.render(frame)).unwrap();
+        assert_eq!(app.picker_viewport, 0, "the list has no rows at 60x8");
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Right, KeyModifiers::empty()));
+        assert!(matches!(app.screen, Screen::ModelPicker { .. }));
+        match &app.screen {
+            Screen::ModelPicker { variant_base, .. } => assert!(variant_base.is_none()),
+            other => panic!("unexpected screen: {other:?}"),
+        }
+        assert!(app.editor_draft.as_ref().unwrap().agent.model.is_none());
+
+        // Resize: the same Enter now applies the now-visible row.
+        let mut normal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        normal.draw(|frame| app.render(frame)).unwrap();
+        assert!(app.picker_viewport > 0);
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert!(matches!(app.screen, Screen::Editor { .. }));
+        assert_eq!(
+            app.editor_draft.as_ref().unwrap().agent.model.as_deref(),
+            Some("openai/gpt-5.2")
+        );
+    }
+
+    #[test]
+    fn manual_value_is_visible_at_short_list_heights_before_apply() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        for height in [8u16, 12u16] {
+            let dir = TempDir::new().unwrap();
+            let (paths, _checkout) = setup_paths_with_checkout(&dir);
+            let mut app = App::new(paths, State::default());
+            app.editor_draft = Some(AgentDraft::from_agent(starter_agent(&STARTERS[0])));
+            app.editor_original_name = Some(STARTERS[0].name.to_string());
+            app.open_model_picker_with(None, Discovery::Found(vec!["openai/gpt-5.2".to_string()]));
+            let mut terminal = Terminal::new(TestBackend::new(60, height)).unwrap();
+            terminal.draw(|frame| app.render(frame)).unwrap();
+            if height == 8 {
+                assert_eq!(app.picker_viewport, 0, "no list rows at 60x8");
+            }
+
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty()));
+            for c in "manual/row".chars() {
+                app.handle_model_picker_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+            }
+            terminal.draw(|frame| app.render(frame)).unwrap();
+            let rendered = render_to_string(&terminal);
+            assert!(
+                rendered.contains("Manual · manual/row"),
+                "the manual value must be visible before applying at 60x{height}:\n{rendered}"
+            );
+
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+            assert!(matches!(app.screen, Screen::Editor { .. }));
+            assert_eq!(
+                app.editor_draft.as_ref().unwrap().agent.model.as_deref(),
+                Some("manual/row")
+            );
+        }
+    }
+
+    #[test]
+    fn manual_apply_waits_until_a_manual_row_is_visible() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut app = App::new(paths, State::default());
+        app.editor_draft = Some(AgentDraft::from_agent(starter_agent(&STARTERS[0])));
+        app.editor_original_name = Some(STARTERS[0].name.to_string());
+        app.open_model_picker_with(None, Discovery::Found(vec!["openai/gpt-5.2".to_string()]));
+
+        // 60x6 leaves a single body row, which the panel border consumes:
+        // zero rows are available for the manual value.
+        let mut cramped = Terminal::new(TestBackend::new(60, 6)).unwrap();
+        cramped.draw(|frame| app.render(frame)).unwrap();
+        assert!(!app.picker_manual_visible);
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty()));
+        for c in "manual/row".chars() {
+            app.handle_model_picker_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+        cramped.draw(|frame| app.render(frame)).unwrap();
+        let cramped_rendered = render_to_string(&cramped);
+        assert!(
+            !cramped_rendered.contains("manual/row"),
+            "the value cannot be painted with zero manual rows:\n{cramped_rendered}"
+        );
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        assert!(
+            matches!(app.screen, Screen::ModelPicker { .. }),
+            "manual apply must wait while no manual row is visible"
+        );
+
+        // Growing to 60x8 gives the manual value a row; Tab now applies it.
+        let mut grown = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        grown.draw(|frame| app.render(frame)).unwrap();
+        assert!(app.picker_manual_visible);
+        let grown_rendered = render_to_string(&grown);
+        assert!(
+            grown_rendered.contains("Manual · manual/row"),
+            "the value is visible after growing:\n{grown_rendered}"
+        );
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        assert!(matches!(app.screen, Screen::Editor { .. }));
+        assert_eq!(
+            app.editor_draft.as_ref().unwrap().agent.model.as_deref(),
+            Some("manual/row")
+        );
+    }
+
+    #[test]
+    fn picker_footer_is_compact_at_sixty_columns() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut app = App::new(paths, State::default());
+        app.editor_draft = Some(AgentDraft::from_agent(starter_agent(&STARTERS[0])));
+        app.editor_original_name = Some(STARTERS[0].name.to_string());
+        app.open_model_picker_with(
+            None,
+            Discovery::Found(vec![
+                "openai/gpt-5.2".to_string(),
+                "openai/gpt-5.2#high".to_string(),
+            ]),
+        );
+        let footer = app.footer_text(60);
+        assert!(
+            footer.chars().count() <= 60,
+            "60-column footer must not need truncation: {footer:?}"
+        );
+        for hint in ["Enter:use", "→/v", "/:find", "m:man", "r:refresh", "Esc"] {
+            assert!(footer.contains(hint), "missing {hint:?} in {footer:?}");
+        }
+        app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::empty()));
+        let search_footer = app.footer_text(60);
+        assert!(search_footer.chars().count() <= 60, "{search_footer:?}");
+        assert!(
+            search_footer.contains("→:var"),
+            "search footer must advertise the variant key: {search_footer:?}"
+        );
+    }
+
+    #[test]
     fn next_prev_field_cycle() {
         let mut field = EditorField::Name;
         next_field(&mut field, 2);
@@ -1647,6 +2767,8 @@ mod tests {
         down(&mut app, &paths);
         assert_eq!(field(&app), EditorField::Model);
         down(&mut app, &paths);
+        assert_eq!(field(&app), EditorField::Fallbacks);
+        down(&mut app, &paths);
         assert_eq!(field(&app), EditorField::Prompt);
         down(&mut app, &paths);
         assert_eq!(field(&app), EditorField::Permissions(0));
@@ -1693,6 +2815,11 @@ mod tests {
             &paths,
         );
         assert_eq!(field_of(&app), EditorField::Model);
+        app.handle_editor_key(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::empty()),
+            &paths,
+        );
+        assert_eq!(field_of(&app), EditorField::Fallbacks);
         app.handle_editor_key(
             KeyEvent::new(KeyCode::Char('j'), KeyModifiers::empty()),
             &paths,

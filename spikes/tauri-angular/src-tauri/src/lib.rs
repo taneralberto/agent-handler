@@ -381,6 +381,17 @@ pub struct AgentEditDto {
     pub description: String,
     pub mode: String,
     pub model: Option<String>,
+    /// Ordered fallback selectors for the same model selector grammar as
+    /// `model` (including the optional `#variant` suffix). Empty means the
+    /// canonical field is omitted. Duplicates and a fallback equal to
+    /// `model` are preserved.
+    ///
+    /// On deserialization `None` means the payload omitted the field
+    /// (legacy client) and must inherit the on-disk list; `Some([])` is an
+    /// explicit clear. Responses always project `Some(...)`, so the wire
+    /// value is always a JSON array.
+    #[serde(default)]
+    pub fallback_models: Option<Vec<String>>,
     pub prompt: String,
     /// String-keyed permissions map. Unknown keys are preserved
     /// verbatim on round-trip; the lib rejects unknown keys at
@@ -509,7 +520,7 @@ fn checkout_status_label(status: &CheckoutStatus) -> &'static str {
 pub fn compose_save_agent_edit(
     paths: &Paths,
     context: AgentEditContext,
-    agent_edit: AgentEditDto,
+    mut agent_edit: AgentEditDto,
 ) -> Result<String, String> {
     let scoped = scoped_edit_paths(paths, &context)?;
     if let Some(name) = &context.original_name {
@@ -522,9 +533,55 @@ pub fn compose_save_agent_edit(
             ));
         }
     }
-    let material = dto_into_agent(agent_edit)?;
+    let fallback_models =
+        resolve_fallback_models(&scoped, &context, agent_edit.fallback_models.take())?;
+    validate_fallback_models(&fallback_models)?;
+    let material = dto_into_agent(agent_edit, fallback_models)?;
     save_agent(&scoped, context.original_name, context.prior_hash, material)
         .map_err(|e| e.to_string())
+}
+
+/// Validate the resolved fallback list before `save_agent` can rename the
+/// source file. The workflow's remaining validation still runs afterwards;
+/// this only prevents the newly added fallback field from triggering its
+/// non-atomic rename-then-save error path.
+fn validate_fallback_models(fallback_models: &[String]) -> Result<(), String> {
+    for selector in fallback_models {
+        agenthd::agent::Agent::validate_fallback_model(selector).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Resolve the fallback list for a save. An omitted field (`None`) from a
+/// legacy payload inherits the current on-disk list for an existing agent
+/// (a new agent has nothing to inherit). The read is bound to the editor's
+/// `prior_hash`: a file that changed before this read must not contribute
+/// its fallback list. The later `save_agent` call re-enforces the same
+/// stale-write guard for the write itself.
+fn resolve_fallback_models(
+    scoped: &Paths,
+    context: &AgentEditContext,
+    fallback_models: Option<Vec<String>>,
+) -> Result<Vec<String>, String> {
+    match fallback_models {
+        Some(models) => Ok(models),
+        None => match &context.original_name {
+            Some(name) => {
+                let (existing, current_hash) =
+                    agenthd::store::load_agent_for_edit(scoped, name).map_err(|e| e.to_string())?;
+                if Some(current_hash.as_str()) != context.prior_hash.as_deref() {
+                    let source_path = agenthd::agent::canonical_path(&scoped.canonical_dir, name)
+                        .map_err(|e| e.to_string())?;
+                    return Err(format!(
+                        "`{}` changed on disk since this edit started; reload to pick up the latest version",
+                        source_path.display()
+                    ));
+                }
+                Ok(existing.fallback_models)
+            }
+            None => Ok(Vec::new()),
+        },
+    }
 }
 
 /// Resolve the persisted checkout, never a directory supplied by the editor.
@@ -651,7 +708,10 @@ pub fn compose_delete_agent_edit(paths: &Paths, context: AgentEditContext) -> Re
 /// so the helper stays readable. Returns `Result<_, String>`
 /// directly so the helper does not need an extra
 /// `anyhow`-style dependency in the spike's `Cargo.toml`.
-fn dto_into_agent(dto: AgentEditDto) -> Result<agenthd::agent::Agent, String> {
+fn dto_into_agent(
+    dto: AgentEditDto,
+    fallback_models: Vec<String>,
+) -> Result<agenthd::agent::Agent, String> {
     use agenthd::agent::{Agent, Mode, PermissionAction};
     let mode = match dto.mode.as_str() {
         "subagent" => Mode::subagent,
@@ -682,6 +742,7 @@ fn dto_into_agent(dto: AgentEditDto) -> Result<agenthd::agent::Agent, String> {
         description: dto.description,
         mode,
         model: dto.model,
+        fallback_models,
         prompt: dto.prompt,
         permissions,
     })
@@ -696,6 +757,7 @@ fn project_agent_to_dto(a: agenthd::agent::Agent) -> AgentEditDto {
         description: a.description,
         mode: a.mode.as_str().to_string(),
         model: a.model,
+        fallback_models: Some(a.fallback_models),
         prompt: a.prompt,
         permissions: a
             .permissions
@@ -1129,6 +1191,7 @@ mod tests {
             description: format!("{name} description"),
             mode,
             model: Some(format!("prov/{name}")),
+            fallback_models: Vec::new(),
             prompt: format!("SECRET PROMPT FOR {name} — must never leak"),
             permissions: {
                 let mut m = BTreeMap::new();
@@ -2255,7 +2318,7 @@ mod tests {
         let paths = ready_paths_with_seed_agent(
             &dir,
             "scout",
-            "---\ndescription: original description\nmode: subagent\nmodel: prov/orig\npermission:\n  bash: ask\n  edit: deny\n---\noriginal prompt body\n",
+            "---\ndescription: original description\nmode: subagent\nmodel: prov/orig#high\nfallbackModels: [\"minimax/MiniMax-M4\", \"prov/orig#high\"]\npermission:\n  bash: ask\n  edit: deny\n---\noriginal prompt body\n",
         );
         let checkout = dir.path().join("checkout");
 
@@ -2264,7 +2327,14 @@ mod tests {
         assert_eq!(dto.name, "scout");
         assert_eq!(dto.description, "original description");
         assert_eq!(dto.mode, "subagent");
-        assert_eq!(dto.model.as_deref(), Some("prov/orig"));
+        assert_eq!(dto.model.as_deref(), Some("prov/orig#high"));
+        assert_eq!(
+            dto.fallback_models,
+            Some(vec![
+                "minimax/MiniMax-M4".to_string(),
+                "prov/orig#high".to_string(),
+            ])
+        );
         assert_eq!(dto.prompt, "original prompt body");
         assert_eq!(dto.permissions.get("bash").map(String::as_str), Some("ask"));
         assert_eq!(
@@ -2305,6 +2375,10 @@ mod tests {
         assert_eq!(reloaded.description, "edited description");
         assert_eq!(reloaded.mode, agenthd::agent::Mode::primary);
         assert_eq!(reloaded.model.as_deref(), Some("prov/new"));
+        assert_eq!(
+            reloaded.fallback_models,
+            vec!["minimax/MiniMax-M4", "prov/orig#high"]
+        );
         assert_eq!(reloaded.prompt, "edited prompt body");
         assert_eq!(
             reloaded.permissions.get("bash"),
@@ -2486,6 +2560,211 @@ mod tests {
         );
     }
 
+    /// A legacy GUI payload predates `fallback_models`. Deserializing it
+    /// must not be confused with an explicit `[]`: an edit (here a
+    /// rename) must inherit the existing fallback list from the file.
+    #[test]
+    fn editor_save_legacy_payload_without_fallback_models_preserves_existing_list() {
+        let dir = TempDir::new().unwrap();
+        let paths = ready_paths_with_seed_agent(
+            &dir,
+            "scout",
+            "---\ndescription: x\nmode: subagent\nmodel: prov/orig#high\nfallbackModels: [\"minimax/MiniMax-M4\", \"prov/orig#high\"]\n---\nbody\n",
+        );
+        let checkout = dir.path().join("checkout");
+        let (_, context) = compose_load_agent_for_edit(&paths, "scout").expect("load must succeed");
+
+        let legacy: AgentEditDto = serde_json::from_value(serde_json::json!({
+            "name": "renamed",
+            "description": "x",
+            "mode": "subagent",
+            "model": "prov/orig#high",
+            "prompt": "body",
+            "permissions": {}
+        }))
+        .expect("legacy payload without fallback_models must deserialize");
+
+        compose_save_agent_edit(&paths, context, legacy).expect("rename must succeed");
+
+        let text = fs::read_to_string(checkout.join("agents/renamed.md")).unwrap();
+        let saved = Agent::parse("renamed", &text).unwrap();
+        assert_eq!(
+            saved.fallback_models,
+            vec!["minimax/MiniMax-M4", "prov/orig#high"]
+        );
+    }
+
+    /// The legacy omission path must inherit only from the snapshot named
+    /// by `prior_hash`. If the file changed before the resolver read it,
+    /// the snapshot is not the editor's snapshot and the read must fail
+    /// with the workflow's stale wording instead of returning B's list.
+    #[test]
+    fn resolve_fallback_models_rejects_snapshot_hash_mismatch() {
+        let dir = TempDir::new().unwrap();
+        let paths = ready_paths_with_seed_agent(
+            &dir,
+            "scout",
+            "---\ndescription: A\nmode: subagent\nmodel: prov/a#high\nfallbackModels: [\"a/model\"]\n---\nbody a\n",
+        );
+        let checkout = dir.path().join("checkout");
+        let settings = Settings::new(checkout.to_string_lossy().into_owned());
+        let scoped = paths.clone().with_settings(&settings).unwrap();
+        let (_, context) = compose_load_agent_for_edit(&paths, "scout").expect("load must succeed");
+
+        fs::write(
+            checkout.join("agents/scout.md"),
+            "---\ndescription: B\nmode: subagent\nmodel: prov/b#high\nfallbackModels: [\"b/model\"]\n---\nbody b\n",
+        )
+        .unwrap();
+
+        let err = resolve_fallback_models(&scoped, &context, None).unwrap_err();
+
+        assert_eq!(
+            err,
+            format!(
+                "`{}` changed on disk since this edit started; reload to pick up the latest version",
+                checkout.join("agents/scout.md").display()
+            )
+        );
+    }
+
+    /// Renaming with an invalid new fallback must fail before `save_agent`
+    /// renames: the original file stays put and no destination is created.
+    #[test]
+    fn editor_save_invalid_fallback_rename_keeps_original_without_destination() {
+        let dir = TempDir::new().unwrap();
+        let paths = ready_paths_with_seed_agent(
+            &dir,
+            "scout",
+            "---\ndescription: x\nmode: subagent\nmodel: prov/orig#high\nfallbackModels: [\"minimax/MiniMax-M4\"]\n---\nbody\n",
+        );
+        let checkout = dir.path().join("checkout");
+        let (_, context) = compose_load_agent_for_edit(&paths, "scout").expect("load must succeed");
+
+        let invalid: AgentEditDto = serde_json::from_value(serde_json::json!({
+            "name": "renamed",
+            "description": "x",
+            "mode": "subagent",
+            "model": "prov/orig#high",
+            "fallback_models": ["p/m#"],
+            "prompt": "body",
+            "permissions": {}
+        }))
+        .expect("payload must deserialize");
+
+        let err = compose_save_agent_edit(&paths, context, invalid).unwrap_err();
+
+        assert!(
+            err.contains("fallback model") && err.contains("#variant"),
+            "expected a fallback-grammar error, got: {err}"
+        );
+        assert!(
+            checkout.join("agents/scout.md").is_file(),
+            "original file must remain after the rejected rename"
+        );
+        assert!(
+            !checkout.join("agents/renamed.md").exists(),
+            "rejected rename must not create the destination"
+        );
+    }
+
+    /// An explicit `[]` is a real edit: it clears the fallback list.
+    #[test]
+    fn editor_save_explicit_empty_fallback_models_clears_existing_list() {
+        let dir = TempDir::new().unwrap();
+        let paths = ready_paths_with_seed_agent(
+            &dir,
+            "scout",
+            "---\ndescription: x\nmode: subagent\nmodel: prov/orig#high\nfallbackModels: [\"minimax/MiniMax-M4\", \"prov/orig#high\"]\n---\nbody\n",
+        );
+        let checkout = dir.path().join("checkout");
+        let (_, context) = compose_load_agent_for_edit(&paths, "scout").expect("load must succeed");
+
+        let cleared: AgentEditDto = serde_json::from_value(serde_json::json!({
+            "name": "scout",
+            "description": "x",
+            "mode": "subagent",
+            "model": "prov/orig#high",
+            "fallback_models": [],
+            "prompt": "body",
+            "permissions": {}
+        }))
+        .expect("explicit empty list must deserialize");
+
+        compose_save_agent_edit(&paths, context, cleared).expect("save must succeed");
+
+        let text = fs::read_to_string(checkout.join("agents/scout.md")).unwrap();
+        let saved = Agent::parse("scout", &text).unwrap();
+        assert!(saved.fallback_models.is_empty());
+        assert!(!text.contains("fallbackModels"));
+    }
+
+    /// A legacy payload for a new agent has no existing list to inherit,
+    /// so the new file starts with no fallbacks.
+    #[test]
+    fn editor_save_legacy_payload_for_new_agent_starts_without_fallbacks() {
+        let dir = TempDir::new().unwrap();
+        let paths = ready_paths_with_seed_agent(
+            &dir,
+            "scout",
+            "---\ndescription: x\nmode: subagent\n---\nbody\n",
+        );
+        let checkout = dir.path().join("checkout");
+        let (_, context) =
+            compose_load_new_agent_for_edit(&paths, "fresh").expect("new load must succeed");
+
+        let legacy: AgentEditDto = serde_json::from_value(serde_json::json!({
+            "name": "fresh",
+            "description": "fresh",
+            "mode": "subagent",
+            "model": null,
+            "prompt": "body",
+            "permissions": {}
+        }))
+        .expect("legacy payload without fallback_models must deserialize");
+
+        compose_save_agent_edit(&paths, context, legacy).expect("create must succeed");
+
+        let text = fs::read_to_string(checkout.join("agents/fresh.md")).unwrap();
+        let saved = Agent::parse("fresh", &text).unwrap();
+        assert!(saved.fallback_models.is_empty());
+    }
+
+    /// The omission path reads the existing file to inherit fallbacks.
+    /// That read must not weaken the stale-write guard: the save still
+    /// fails when the file changed after the editor opened.
+    #[test]
+    fn editor_save_legacy_payload_still_rejects_stale_file() {
+        let dir = TempDir::new().unwrap();
+        let paths = ready_paths_with_seed_agent(
+            &dir,
+            "scout",
+            "---\ndescription: x\nmode: subagent\nmodel: prov/orig#high\nfallbackModels: [\"minimax/MiniMax-M4\"]\n---\nbody\n",
+        );
+        let checkout = dir.path().join("checkout");
+        let (_, context) = compose_load_agent_for_edit(&paths, "scout").expect("load must succeed");
+
+        let canonical = checkout.join("agents/scout.md");
+        let original = fs::read_to_string(&canonical).unwrap();
+        fs::write(&canonical, original.replace("body\n", "tampered\n")).unwrap();
+
+        let legacy: AgentEditDto = serde_json::from_value(serde_json::json!({
+            "name": "scout",
+            "description": "x",
+            "mode": "subagent",
+            "model": "prov/orig#high",
+            "prompt": "body",
+            "permissions": {}
+        }))
+        .expect("legacy payload without fallback_models must deserialize");
+
+        let err = compose_save_agent_edit(&paths, context, legacy).unwrap_err();
+        assert!(
+            err.contains("changed on disk"),
+            "expected stale-write error, got: {err}"
+        );
+    }
+
     /// `save_agent_edit` must refuse when the configured
     /// checkout changed between open and save. This is the
     /// "homonymous agent in another repo" guard: a draft the
@@ -2661,9 +2940,18 @@ mod tests {
         let paths = ready_paths_with_seed_agent(
             &dir,
             "scout",
-            "---\ndescription: x\nmode: subagent\nmodel: prov/x\npermission:\n  bash: ask\n  edit: deny\n---\nbody\n",
+            "---\ndescription: x\nmode: subagent\nmodel: prov/x\nfallbackModels: [\"minimax/MiniMax-M4\", \"prov/x#high\"]\npermission:\n  bash: ask\n  edit: deny\n---\nbody\n",
         );
         let (dto, _ctx) = compose_load_agent_for_edit(&paths, "scout").expect("load must succeed");
+        // The DTO must carry the ordered fallback list verbatim so a
+        // frontend save cannot silently drop it.
+        assert_eq!(
+            dto.fallback_models,
+            Some(vec![
+                "minimax/MiniMax-M4".to_string(),
+                "prov/x#high".to_string(),
+            ])
+        );
         // JSON shape: top-level keys are exactly the
         // editor-DTO fields + context fields, nothing else.
         let value = serde_json::to_value(&dto).unwrap();
@@ -2677,6 +2965,7 @@ mod tests {
             keys,
             [
                 "description",
+                "fallback_models",
                 "mode",
                 "model",
                 "name",
@@ -2685,6 +2974,10 @@ mod tests {
             ]
             .into_iter()
             .collect()
+        );
+        assert!(
+            value["fallback_models"].is_array(),
+            "responses must serialize fallback_models as an array, got: {value}"
         );
         // JSON shape: context top-level keys are exactly the
         // three open-time fields.

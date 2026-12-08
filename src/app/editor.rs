@@ -86,7 +86,11 @@ impl AgentDraft {
         let material = self.materialize();
         match original {
             Some(orig) => &material != orig,
-            None => !material.description.trim().is_empty() || !material.prompt.trim().is_empty(),
+            None => {
+                !material.description.trim().is_empty()
+                    || !material.prompt.trim().is_empty()
+                    || !material.fallback_models.is_empty()
+            }
         }
     }
 }
@@ -97,6 +101,7 @@ pub(super) enum EditorField {
     Description,
     Mode,
     Model,
+    Fallbacks,
     Prompt,
     Permissions(usize),
 }
@@ -109,18 +114,101 @@ impl EditorField {
             EditorField::Description => "Description",
             EditorField::Mode => "Mode",
             EditorField::Model => "Model",
+            EditorField::Fallbacks => "Fallbacks",
             EditorField::Prompt => "Prompt",
             EditorField::Permissions(_) => "Permissions",
         }
     }
 
     /// Fields whose values are free-form text and therefore accept
-    /// INSERT-mode typing. Mode, Model, and Permissions cycle a fixed set of
-    /// values, so `i` is a no-op there.
+    /// INSERT-mode typing. Mode, Model, Fallbacks, and Permissions cycle or
+    /// manage fixed values, so `i` is a no-op there.
     fn accepts_insert(&self) -> bool {
         matches!(
             self,
             EditorField::Name | EditorField::Description | EditorField::Prompt
+        )
+    }
+}
+
+/// Whether the picker writes the chosen selector to `model` or appends it to
+/// `fallbackModels`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PickerPurpose {
+    Primary,
+    Fallback,
+}
+
+/// One `provider/model` row in the picker. `variants` holds the full
+/// `provider/model#variant` selectors in catalog order; the base selector
+/// itself is the default choice and is not repeated there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ModelGroup {
+    pub(super) base: String,
+    pub(super) variants: Vec<String>,
+}
+
+/// Fold the flat catalog into one entry per distinct `provider/model`,
+/// preserving first-seen order. Variants stay nested so the main picker never
+/// expands them by default. The base index makes the fold linear in the
+/// catalog size instead of rescanning the accumulated groups.
+pub(super) fn model_groups(models: &[String]) -> Vec<ModelGroup> {
+    let mut groups: Vec<ModelGroup> = Vec::new();
+    let mut base_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for selector in models {
+        let base = selector
+            .split_once('#')
+            .map(|(base, _)| base)
+            .unwrap_or(selector);
+        if base.is_empty() {
+            continue;
+        }
+        match base_index.get(base).copied() {
+            Some(index) => {
+                let group = &mut groups[index];
+                if selector != base && !group.variants.iter().any(|variant| variant == selector) {
+                    group.variants.push(selector.clone());
+                }
+            }
+            None => {
+                let index = groups.len();
+                let mut group = ModelGroup {
+                    base: base.to_string(),
+                    variants: Vec::new(),
+                };
+                if selector != base {
+                    group.variants.push(selector.clone());
+                }
+                groups.push(group);
+                base_index.insert(base.to_string(), index);
+            }
+        }
+    }
+    groups
+}
+
+/// Indexes of the groups whose base selector contains `query`,
+/// case-insensitively. An empty query keeps every group.
+pub(super) fn filtered_group_indices(groups: &[ModelGroup], query: &str) -> Vec<usize> {
+    let needle = query.to_lowercase();
+    groups
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| needle.is_empty() || group.base.to_lowercase().contains(&needle))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// One-row label for a base model in the grouped picker.
+pub(super) fn model_group_label(group: &ModelGroup) -> String {
+    if group.variants.is_empty() {
+        format!("  {}", group.base)
+    } else {
+        format!(
+            "  {}  [v: {} variant{}]",
+            group.base,
+            group.variants.len(),
+            if group.variants.len() == 1 { "" } else { "s" }
         )
     }
 }
@@ -164,9 +252,13 @@ impl App {
     /// uses this to hand control back after a model is applied or cancelled.
     /// Always returns to NORMAL so the editor never re-enters in INSERT.
     pub(super) fn restore_editor_screen(&mut self, status: Option<String>) {
+        self.restore_editor_screen_at(EditorField::Model, status);
+    }
+
+    fn restore_editor_screen_at(&mut self, field: EditorField, status: Option<String>) {
         if self.editor_draft.is_some() {
             self.screen = Screen::Editor {
-                field: EditorField::Model,
+                field,
                 mode: EditorMode::Normal,
                 status,
                 confirm_discard: false,
@@ -197,6 +289,7 @@ impl App {
                 Constraint::Length(3),
                 Constraint::Length(3),
                 Constraint::Length(3),
+                Constraint::Min(4),
                 Constraint::Min(5),
                 Constraint::Min(5),
             ])
@@ -232,14 +325,16 @@ impl App {
             field == EditorField::Model,
         );
 
+        self.render_fallbacks(frame, rows[5], draft, field);
+
         let prompt_block =
             panel("Prompt").border_style(border_style_for(field == EditorField::Prompt));
         let prompt = Paragraph::new(draft.prompt.as_str())
             .block(prompt_block)
             .wrap(Wrap { trim: false });
-        frame.render_widget(prompt, rows[5]);
+        frame.render_widget(prompt, rows[6]);
 
-        self.render_permissions(frame, rows[6], &draft.permissions_view, field);
+        self.render_permissions(frame, rows[7], &draft.permissions_view, field);
 
         if confirm_discard {
             render_popup(
@@ -287,6 +382,43 @@ impl App {
         frame.render_widget(paragraph, area);
     }
 
+    fn render_fallbacks(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        draft: &AgentDraft,
+        field: EditorField,
+    ) {
+        let active = field == EditorField::Fallbacks;
+        let block = panel("Fallbacks").border_style(border_style_for(active));
+        let inner = block.inner(area);
+        let entries = &draft.agent.fallback_models;
+        let height = (inner.height as usize).max(1);
+        let selected = self
+            .editor_fallback_selected
+            .min(entries.len().saturating_sub(1));
+        let offset = picker_scroll(selected, 0, height, entries.len());
+        let mut lines: Vec<Line> = Vec::new();
+        if entries.is_empty() {
+            lines.push(
+                Line::from("  (none) — press a to add a fallback")
+                    .style(Style::default().fg(MUTED)),
+            );
+        } else {
+            let end = (offset + height).min(entries.len());
+            for (i, selector) in entries.iter().enumerate().take(end).skip(offset) {
+                let text = format!("  {}. {}", i + 1, selector);
+                let line = if active && i == selected {
+                    Line::from(text).style(selected_style())
+                } else {
+                    Line::from(text)
+                };
+                lines.push(line);
+            }
+        }
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+    }
+
     fn render_permissions(
         &self,
         frame: &mut Frame,
@@ -330,41 +462,110 @@ impl App {
         &self,
         frame: &mut Frame,
         area: Rect,
+        purpose: PickerPurpose,
         discovery: &Discovery,
+        groups: &[ModelGroup],
         manual: &str,
         selected: usize,
         scroll: usize,
         manual_open: bool,
+        search: &str,
+        search_open: bool,
+        variant_base: Option<&str>,
         status: Option<&str>,
     ) {
+        let height = picker_list_height(area.height);
+        let compact_manual = manual_open && area.height < 9;
         let mut lines: Vec<Line> = Vec::new();
-        lines.push(
-            Line::from(format!("Status · {}", discovery.status_text()))
-                .style(Style::default().fg(MUTED)),
-        );
-        lines.push(Line::from(""));
-        if let Discovery::Found(models) = discovery {
-            // The catalog can be much taller than the screen (a
-            // model plus its variants), so only the visible
-            // window is drawn and the window always contains the
-            // selected row.
-            let height = picker_list_height(area.height);
-            let offset = picker_scroll(selected, scroll, height, models.len());
-            let start = offset.min(models.len());
-            let end = (start + height).min(models.len());
-            for (i, m) in models.iter().enumerate().take(end).skip(start) {
-                let line = Line::from(model_picker_label(m, models));
-                lines.push(if i == selected {
-                    line.style(selected_style())
-                } else {
-                    line
-                });
+        let status_text = match status {
+            Some(text) => format!("Status · {} · {}", discovery.status_text(), text),
+            None => format!("Status · {}", discovery.status_text()),
+        };
+        if compact_manual && area.height < 4 {
+            // No room for the status line plus a value row: the manual
+            // value itself becomes the only visible row.
+            lines.push(Line::from(format!("Manual · {}", manual)).style(selected_style()));
+        } else {
+            lines.push(Line::from(status_text).style(Style::default().fg(MUTED)));
+            if compact_manual {
+                // Short terminals keep the value inline instead of a
+                // popup whose borders would hide it.
+                lines.push(Line::from(format!("Manual · {}", manual)).style(selected_style()));
+            } else if let Some(base) = variant_base {
+                lines.push(
+                    Line::from(format!("Variants · {}", base)).style(Style::default().fg(MUTED)),
+                );
+            } else if search_open {
+                lines.push(
+                    Line::from(format!("Search · /{}/", search)).style(Style::default().fg(MUTED)),
+                );
+            } else {
+                lines.push(Line::from(""));
             }
         }
-        let title = if manual_open {
-            "Model picker (manual)"
+
+        if let Some(base) = variant_base {
+            match groups.iter().find(|group| group.base == base) {
+                Some(group) => {
+                    let rows: Vec<String> = std::iter::once(group.base.clone())
+                        .chain(group.variants.iter().cloned())
+                        .collect();
+                    let offset = picker_scroll(selected, scroll, height, rows.len());
+                    let start = offset.min(rows.len());
+                    let end = (start + height).min(rows.len());
+                    for (i, selector) in rows.iter().enumerate().take(end).skip(start) {
+                        let line = Line::from(model_picker_label(selector, &rows));
+                        lines.push(if i == selected {
+                            line.style(selected_style())
+                        } else {
+                            line
+                        });
+                    }
+                }
+                None => lines.push(
+                    Line::from("  that model is no longer in the catalog")
+                        .style(Style::default().fg(MUTED)),
+                ),
+            }
         } else {
-            "Model picker"
+            let query = if search_open { search } else { "" };
+            let visible = filtered_group_indices(groups, query);
+            if visible.is_empty() {
+                let message = if search_open {
+                    "  no models match the search"
+                } else {
+                    "  no models discovered"
+                };
+                lines.push(Line::from(message).style(Style::default().fg(MUTED)));
+            } else {
+                let offset = picker_scroll(selected, scroll, height, visible.len());
+                let start = offset.min(visible.len());
+                let end = (start + height).min(visible.len());
+                for (row, group_index) in visible.iter().enumerate().take(end).skip(start) {
+                    let line = Line::from(model_group_label(&groups[*group_index]));
+                    lines.push(if row == selected {
+                        line.style(selected_style())
+                    } else {
+                        line
+                    });
+                }
+            }
+        }
+
+        let title = if manual_open {
+            match purpose {
+                PickerPurpose::Primary => "Model picker (manual)",
+                PickerPurpose::Fallback => "Fallback picker (manual)",
+            }
+        } else if variant_base.is_some() {
+            "Model picker (variants)"
+        } else if search_open {
+            "Model picker (search)"
+        } else {
+            match purpose {
+                PickerPurpose::Primary => "Model picker",
+                PickerPurpose::Fallback => "Fallback picker",
+            }
         };
         let block = panel(title);
         // No wrapping here: a selector is longer than the
@@ -376,22 +577,26 @@ impl App {
         let para = Paragraph::new(lines).block(block);
         frame.render_widget(para, area);
 
-        if manual_open {
-            let popup_area = centered_rect(60, 30, area);
+        if manual_open && !compact_manual {
+            // Normal terminals keep the framed popup, sized to one content
+            // row for the value plus the short hint and spacer.
+            let popup_height = 5.min(area.height);
+            let popup_width = ((area.width as u32 * 60) / 100).max(1) as u16;
+            let popup_area = Rect {
+                x: area.x + area.width.saturating_sub(popup_width) / 2,
+                y: area.y + area.height.saturating_sub(popup_height) / 2,
+                width: popup_width,
+                height: popup_height,
+            };
             let manual_lines = vec![
-                Line::from("Manual model (`provider/model` or `provider/model#variant`, blank = inherit). Tab to apply."),
+                Line::from("provider/model[#variant]"),
                 Line::from(""),
                 Line::from(manual),
             ];
             let manual_block = panel("Manual model");
-            let manual_para = Paragraph::new(manual_lines)
-                .block(manual_block)
-                .wrap(Wrap { trim: false });
+            let manual_para = Paragraph::new(manual_lines).block(manual_block);
             frame.render_widget(Clear, popup_area);
             frame.render_widget(manual_para, popup_area);
-        }
-        if let Some(text) = status {
-            render_popup(frame, area, "Notice", text);
         }
     }
 
@@ -404,6 +609,7 @@ impl App {
                 self.editor_draft = Some(AgentDraft::from_agent(agent));
                 self.editor_original_name = None;
                 self.editor_prior_hash = None;
+                self.editor_fallback_selected = 0;
                 self.screen = Screen::Editor {
                     field: EditorField::Name,
                     mode: EditorMode::Normal,
@@ -426,6 +632,7 @@ impl App {
                 self.editor_original_name = Some(agent.name.clone());
                 self.editor_draft = Some(AgentDraft::from_agent(agent));
                 self.editor_prior_hash = prior_hash;
+                self.editor_fallback_selected = 0;
                 self.pending_delete = PendingDelete::default();
                 self.status_bar = None;
                 self.screen = Screen::Editor {
@@ -564,6 +771,13 @@ impl App {
                     self.open_model_picker(model);
                 }
             }
+            EditorField::Fallbacks => {
+                if key.code == KeyCode::Enter || key.code == KeyCode::Char('a') {
+                    self.open_fallback_picker();
+                } else if key.code == KeyCode::Char('x') && key.modifiers.is_empty() {
+                    self.remove_selected_fallback();
+                }
+            }
             EditorField::Prompt => {
                 if key.code == KeyCode::Char('e') {
                     self.edit_prompt_in_system_editor();
@@ -650,9 +864,9 @@ impl App {
     }
 
     /// Apply a Left/Right (or h/l) keypress: cycle Mode on the Mode field,
-    /// step between permission rows on the Permissions field, no-op on the
-    /// remaining fields. `back` selects `prev`/decrement; otherwise `next`/
-    /// increment.
+    /// step between permission rows on the Permissions field, step the
+    /// highlighted fallback row on Fallbacks, no-op on the remaining fields.
+    /// `back` selects `prev`/decrement; otherwise `next`/increment.
     fn editor_apply_horizontal(&mut self, field: EditorField, back: bool) {
         match field {
             EditorField::Mode => {
@@ -683,6 +897,21 @@ impl App {
                     if let Screen::Editor { field, .. } = &mut self.screen {
                         *field = EditorField::Permissions(idx + 1);
                     }
+                }
+            }
+            EditorField::Fallbacks => {
+                let len = self
+                    .editor_draft
+                    .as_ref()
+                    .map(|d| d.agent.fallback_models.len())
+                    .unwrap_or(0);
+                if len == 0 {
+                    return;
+                }
+                if back {
+                    self.editor_fallback_selected = self.editor_fallback_selected.saturating_sub(1);
+                } else if self.editor_fallback_selected + 1 < len {
+                    self.editor_fallback_selected += 1;
                 }
             }
             _ => {
@@ -813,20 +1042,45 @@ impl App {
         self.open_model_picker_with(current, discovery);
     }
 
-    /// Open the picker with an already-discovered catalog. The
-    /// seam keeps the picker's own tests offline (no `opencode`
-    /// spawn) and lets a caller inject a catalog that carries
-    /// model variants.
+    pub(super) fn open_fallback_picker(&mut self) {
+        let discovery = models::discover_models();
+        self.open_fallback_picker_with(discovery);
+    }
+
+    /// Open the primary-model picker with an already-discovered catalog. The
+    /// seam keeps the picker's own tests offline (no `opencode` spawn) and
+    /// lets a caller inject a catalog that carries model variants.
     pub(super) fn open_model_picker_with(&mut self, current: Option<String>, discovery: Discovery) {
-        let manual = current.unwrap_or_default();
+        self.open_picker_with(
+            current.unwrap_or_default(),
+            discovery,
+            PickerPurpose::Primary,
+        );
+    }
+
+    /// Open the same picker in append mode for the fallback list. The manual
+    /// field starts blank because the values being added are new entries, not
+    /// an edit of the primary model.
+    pub(super) fn open_fallback_picker_with(&mut self, discovery: Discovery) {
+        self.open_picker_with(String::new(), discovery, PickerPurpose::Fallback);
+    }
+
+    fn open_picker_with(&mut self, manual: String, discovery: Discovery, purpose: PickerPurpose) {
         self.status_bar = None;
         self.picker_viewport = DEFAULT_PICKER_VIEWPORT;
+        self.picker_manual_visible = true;
+        let groups = model_groups(discovery.models());
         self.screen = Screen::ModelPicker {
+            purpose,
             discovery,
+            groups,
             manual,
             selected: 0,
             scroll: 0,
             manual_open: false,
+            search: String::new(),
+            search_open: false,
+            variant_base: None,
             status: None,
         };
     }
@@ -835,88 +1089,241 @@ impl App {
         enum Action {
             Cancel,
             Refresh,
-            ApplyDiscovered(String),
+            Apply(String),
             ApplyManual(String),
             Type(char),
             Backspace,
             ToggleManual,
             None,
         }
+        let purpose = match &self.screen {
+            Screen::ModelPicker { purpose, .. } => *purpose,
+            _ => return,
+        };
         let action = {
             if let Screen::ModelPicker {
                 discovery,
+                groups,
                 manual,
                 selected,
                 scroll,
                 manual_open,
+                search,
+                search_open,
+                variant_base,
                 status,
                 ..
             } = &mut self.screen
             {
                 let viewport = self.picker_viewport;
-                match key.code {
-                    KeyCode::Esc => {
-                        if *manual_open {
+                let manual_visible = self.picker_manual_visible;
+                if *manual_open {
+                    // Text-entry mode: shortcut letters are text, and only
+                    // Tab/Enter/Esc/Backspace act as commands.
+                    match key.code {
+                        KeyCode::Esc => {
                             *manual_open = false;
                             Action::None
-                        } else {
-                            Action::Cancel
                         }
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        if let Discovery::Found(models) = discovery {
-                            if *selected > 0 {
-                                *selected -= 1;
-                            }
-                            *scroll = picker_scroll(*selected, *scroll, viewport, models.len());
-                        }
-                        Action::None
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if let Discovery::Found(models) = discovery {
-                            if *selected + 1 < models.len() {
-                                *selected += 1;
-                            }
-                            *scroll = picker_scroll(*selected, *scroll, viewport, models.len());
-                        }
-                        Action::None
-                    }
-                    KeyCode::Enter => {
-                        if let Discovery::Found(models) = discovery {
-                            if let Some(model) = models.get(*selected).cloned() {
-                                Action::ApplyDiscovered(model)
-                            } else {
-                                Action::ApplyManual(manual.clone())
-                            }
-                        } else {
+                        KeyCode::Tab | KeyCode::Enter if manual_visible => {
                             Action::ApplyManual(manual.clone())
                         }
+                        KeyCode::Backspace => Action::Backspace,
+                        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            Action::Type(c)
+                        }
+                        _ => Action::None,
                     }
-                    KeyCode::Char('r') => {
-                        *discovery = models::discover_models();
-                        *selected = 0;
-                        *status = Some("refreshed".to_string());
-                        Action::Refresh
+                } else if let Some(base) = variant_base.clone() {
+                    let rows: Vec<String> = groups
+                        .iter()
+                        .find(|group| group.base == base)
+                        .map(|group| {
+                            std::iter::once(group.base.clone())
+                                .chain(group.variants.iter().cloned())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    match key.code {
+                        KeyCode::Esc => {
+                            *variant_base = None;
+                            if *search_open {
+                                // Return to the filtered result list with the
+                                // query and highlighted row intact.
+                                let visible = filtered_group_indices(groups, search);
+                                let position = visible
+                                    .iter()
+                                    .position(|index| groups[*index].base == base)
+                                    .unwrap_or(0);
+                                *selected = position;
+                                *scroll = picker_scroll(position, 0, viewport, visible.len());
+                            } else {
+                                let position = groups
+                                    .iter()
+                                    .position(|group| group.base == base)
+                                    .unwrap_or(0);
+                                *selected = position;
+                                *scroll = picker_scroll(position, 0, viewport, groups.len());
+                            }
+                            Action::None
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            picker_step(selected, scroll, viewport, rows.len(), true);
+                            Action::None
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            picker_step(selected, scroll, viewport, rows.len(), false);
+                            Action::None
+                        }
+                        KeyCode::Enter => {
+                            if viewport == 0 {
+                                Action::None
+                            } else {
+                                rows.get(*selected)
+                                    .cloned()
+                                    .map(Action::Apply)
+                                    .unwrap_or(Action::None)
+                            }
+                        }
+                        _ => Action::None,
                     }
-                    KeyCode::Char('m') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        Action::ToggleManual
+                } else if *search_open {
+                    // Search is also text-entry: `m`, `r`, `v`, `j`, `k`
+                    // and `/` are query characters, not shortcuts.
+                    match key.code {
+                        KeyCode::Esc => {
+                            *search_open = false;
+                            search.clear();
+                            *selected = 0;
+                            *scroll = 0;
+                            Action::None
+                        }
+                        KeyCode::Enter => {
+                            if viewport == 0 {
+                                Action::None
+                            } else {
+                                let visible = filtered_group_indices(groups, search);
+                                visible
+                                    .get(*selected)
+                                    .map(|index| Action::Apply(groups[*index].base.clone()))
+                                    .unwrap_or(Action::None)
+                            }
+                        }
+                        KeyCode::Right => {
+                            if viewport > 0 {
+                                let visible = filtered_group_indices(groups, search);
+                                if let Some(index) = visible.get(*selected) {
+                                    let group = &groups[*index];
+                                    if !group.variants.is_empty() {
+                                        *variant_base = Some(group.base.clone());
+                                        *selected = 0;
+                                        *scroll = 0;
+                                    }
+                                }
+                            }
+                            Action::None
+                        }
+                        KeyCode::Up => {
+                            let visible = filtered_group_indices(groups, search);
+                            picker_step(selected, scroll, viewport, visible.len(), true);
+                            Action::None
+                        }
+                        KeyCode::Down => {
+                            let visible = filtered_group_indices(groups, search);
+                            picker_step(selected, scroll, viewport, visible.len(), false);
+                            Action::None
+                        }
+                        KeyCode::Backspace => {
+                            search.pop();
+                            *selected = 0;
+                            *scroll = 0;
+                            Action::None
+                        }
+                        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            search.push(c);
+                            *selected = 0;
+                            *scroll = 0;
+                            Action::None
+                        }
+                        _ => Action::None,
                     }
-                    KeyCode::Tab if *manual_open => Action::ApplyManual(manual.clone()),
-                    KeyCode::Backspace if *manual_open => Action::Backspace,
-                    KeyCode::Char(c)
-                        if *manual_open && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-                    {
-                        Action::Type(c)
+                } else {
+                    let visible = filtered_group_indices(groups, "");
+                    match key.code {
+                        KeyCode::Esc => Action::Cancel,
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            picker_step(selected, scroll, viewport, visible.len(), true);
+                            Action::None
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            picker_step(selected, scroll, viewport, visible.len(), false);
+                            Action::None
+                        }
+                        KeyCode::Enter => {
+                            if viewport == 0 {
+                                Action::None
+                            } else {
+                                visible
+                                    .get(*selected)
+                                    .map(|index| Action::Apply(groups[*index].base.clone()))
+                                    .unwrap_or(Action::None)
+                            }
+                        }
+                        KeyCode::Right | KeyCode::Char('v')
+                            if !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                        {
+                            if viewport > 0 {
+                                if let Some(index) = visible.get(*selected) {
+                                    let group = &groups[*index];
+                                    if !group.variants.is_empty() {
+                                        *variant_base = Some(group.base.clone());
+                                        *selected = 0;
+                                        *scroll = 0;
+                                    }
+                                }
+                            }
+                            Action::None
+                        }
+                        KeyCode::Char('/') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            *search_open = true;
+                            search.clear();
+                            *selected = 0;
+                            *scroll = 0;
+                            Action::None
+                        }
+                        KeyCode::Char('m') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            Action::ToggleManual
+                        }
+                        KeyCode::Char('r') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            let refreshed = models::discover_models();
+                            let refreshed_groups = model_groups(refreshed.models());
+                            *discovery = refreshed;
+                            *groups = refreshed_groups;
+                            *selected = 0;
+                            *scroll = 0;
+                            *variant_base = None;
+                            *search_open = false;
+                            search.clear();
+                            *manual_open = false;
+                            *status = Some("refreshed".to_string());
+                            Action::Refresh
+                        }
+                        _ => Action::None,
                     }
-                    _ => Action::None,
                 }
             } else {
                 Action::None
             }
         };
         match action {
-            Action::ApplyDiscovered(value) => self.apply_model_value(Some(value)),
-            Action::ApplyManual(manual) => self.apply_manual_model(&manual),
+            Action::Apply(value) => match purpose {
+                PickerPurpose::Primary => self.apply_model_value(Some(value)),
+                PickerPurpose::Fallback => self.add_fallback_value(&value),
+            },
+            Action::ApplyManual(manual) => match purpose {
+                PickerPurpose::Primary => self.apply_manual_model(&manual),
+                PickerPurpose::Fallback => self.add_manual_fallback(&manual),
+            },
             Action::Cancel => self.cancel_model_picker(),
             Action::Refresh => {}
             Action::ToggleManual => {
@@ -925,17 +1332,108 @@ impl App {
                 }
             }
             Action::Type(c) => {
-                if let Screen::ModelPicker { manual, .. } = &mut self.screen {
+                if let Screen::ModelPicker {
+                    manual_open: true,
+                    manual,
+                    ..
+                } = &mut self.screen
+                {
                     manual.push(c);
                 }
             }
             Action::Backspace => {
-                if let Screen::ModelPicker { manual, .. } = &mut self.screen {
+                if let Screen::ModelPicker {
+                    manual_open: true,
+                    manual,
+                    ..
+                } = &mut self.screen
+                {
                     manual.pop();
                 }
             }
             Action::None => {}
         }
+    }
+
+    fn add_manual_fallback(&mut self, manual: &str) {
+        if manual.trim().is_empty() {
+            self.set_picker_status("error: fallback model must not be empty".to_string());
+            return;
+        }
+        self.add_fallback_value(manual);
+    }
+
+    /// Append one validated selector to the fallback list. Identical entries
+    /// are refused so repeated applies cannot duplicate a row; all other
+    /// ordering and pre-existing values are left untouched.
+    fn add_fallback_value(&mut self, value: &str) {
+        let selector = value.trim().to_string();
+        if let Err(e) = Agent::validate_fallback_model(&selector) {
+            self.set_picker_status(format!("error: {}", e));
+            return;
+        }
+        let outcome = match self.editor_draft.as_mut() {
+            Some(draft) => {
+                if draft
+                    .agent
+                    .fallback_models
+                    .iter()
+                    .any(|existing| existing == &selector)
+                {
+                    Err(format!("fallback already present: `{}`", selector))
+                } else {
+                    draft.agent.fallback_models.push(selector.clone());
+                    Ok(())
+                }
+            }
+            None => Err("error: no editor draft to update".to_string()),
+        };
+        match outcome {
+            Ok(()) => {
+                self.status_bar = Some(format!("fallback added: `{}`", selector));
+                if let Screen::ModelPicker {
+                    manual,
+                    manual_open,
+                    status,
+                    ..
+                } = &mut self.screen
+                {
+                    manual.clear();
+                    *manual_open = false;
+                    *status = Some(format!("added fallback `{}`", selector));
+                }
+            }
+            Err(message) => self.set_picker_status(message),
+        }
+    }
+
+    fn set_picker_status(&mut self, message: String) {
+        if let Screen::ModelPicker { status, .. } = &mut self.screen {
+            *status = Some(message.clone());
+            self.status_bar = Some(message);
+        } else {
+            self.status_bar = Some(message);
+        }
+    }
+
+    fn remove_selected_fallback(&mut self) {
+        let (removed, remaining) = {
+            let draft = match self.editor_draft.as_mut() {
+                Some(draft) => draft,
+                None => return,
+            };
+            let len = draft.agent.fallback_models.len();
+            if len == 0 {
+                return;
+            }
+            let index = self.editor_fallback_selected.min(len - 1);
+            let removed = draft.agent.fallback_models.remove(index);
+            (removed, draft.agent.fallback_models.len())
+        };
+        self.editor_fallback_selected = self
+            .editor_fallback_selected
+            .min(remaining.saturating_sub(1));
+        self.status_bar = Some(format!("removed fallback `{}`", removed));
     }
 
     fn cancel_model_picker(&mut self) {
@@ -945,7 +1443,14 @@ impl App {
             self.screen = Screen::Main { selected: 0 };
             return;
         }
-        self.restore_editor_screen(None);
+        let field = match &self.screen {
+            Screen::ModelPicker {
+                purpose: PickerPurpose::Fallback,
+                ..
+            } => EditorField::Fallbacks,
+            _ => EditorField::Model,
+        };
+        self.restore_editor_screen_at(field, None);
     }
 
     fn apply_manual_model(&mut self, manual: &str) {
@@ -1030,6 +1535,27 @@ pub(super) fn picker_scroll(selected: usize, scroll: usize, height: usize, len: 
     scroll.min(max_scroll)
 }
 
+/// Move the picker selection by one row and keep it inside the viewport.
+pub(super) fn picker_step(
+    selected: &mut usize,
+    scroll: &mut usize,
+    viewport: usize,
+    len: usize,
+    back: bool,
+) {
+    if len == 0 {
+        *selected = 0;
+        *scroll = 0;
+        return;
+    }
+    if back {
+        *selected = selected.saturating_sub(1);
+    } else if *selected + 1 < len {
+        *selected += 1;
+    }
+    *scroll = picker_scroll(*selected, *scroll, viewport, len);
+}
+
 fn edit_prompt_externally(prompt: &str) -> Result<String> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1089,7 +1615,8 @@ pub(super) fn next_field(field: &mut EditorField, perm_len: usize) {
         EditorField::Name => EditorField::Description,
         EditorField::Description => EditorField::Mode,
         EditorField::Mode => EditorField::Model,
-        EditorField::Model => EditorField::Prompt,
+        EditorField::Model => EditorField::Fallbacks,
+        EditorField::Fallbacks => EditorField::Prompt,
         EditorField::Prompt => EditorField::Permissions(0),
         EditorField::Permissions(idx) => {
             if idx + 1 < perm_len {
@@ -1113,7 +1640,8 @@ pub(super) fn prev_field(field: &mut EditorField, perm_len: usize) {
         EditorField::Description => EditorField::Name,
         EditorField::Mode => EditorField::Description,
         EditorField::Model => EditorField::Mode,
-        EditorField::Prompt => EditorField::Model,
+        EditorField::Fallbacks => EditorField::Model,
+        EditorField::Prompt => EditorField::Fallbacks,
         EditorField::Permissions(0) => EditorField::Prompt,
         EditorField::Permissions(idx) => EditorField::Permissions(idx - 1),
     };

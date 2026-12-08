@@ -112,6 +112,10 @@ pub struct Agent {
     pub description: String,
     pub mode: Mode,
     pub model: Option<String>,
+    /// Ordered fallback model selectors. Empty means the field is omitted
+    /// from the canonical Markdown. Duplicates and a fallback equal to the
+    /// primary `model` are preserved verbatim; the list is not a catalog.
+    pub fallback_models: Vec<String>,
     pub prompt: String,
     pub permissions: BTreeMap<String, PermissionAction>,
 }
@@ -171,6 +175,22 @@ impl Agent {
         Ok(())
     }
 
+    /// Validate a fallback selector with the same grammar the model
+    /// catalog uses: `provider/model` with an optional non-empty
+    /// `#variant`. The primary `model` keeps its historical, looser
+    /// validation.
+    pub fn validate_fallback_model(model: &str) -> Result<()> {
+        let trimmed = model.trim();
+        Self::validate_model(trimmed)?;
+        if !crate::model_selector::is_model_selector(trimmed) {
+            bail!(
+                "fallback model `{}` must be `provider/model` with an optional non-empty `#variant`",
+                model
+            );
+        }
+        Ok(())
+    }
+
     pub fn new_default(name: String) -> Result<Self> {
         Self::validate_name(&name)?;
         let mut permissions = BTreeMap::new();
@@ -182,6 +202,7 @@ impl Agent {
             description: String::new(),
             mode: Mode::subagent,
             model: None,
+            fallback_models: Vec::new(),
             prompt: String::new(),
             permissions,
         })
@@ -197,6 +218,9 @@ impl Agent {
         }
         if let Some(model) = &self.model {
             Self::validate_model(model)?;
+        }
+        for selector in &self.fallback_models {
+            Self::validate_fallback_model(selector)?;
         }
         for key in self.permissions.keys() {
             if !PERMISSION_KEYS.contains(&key.as_str()) {
@@ -217,6 +241,16 @@ impl Agent {
         out.push_str(&format!("mode: {}\n", self.mode.as_str()));
         if let Some(model) = &self.model {
             out.push_str(&format!("model: {}\n", yaml_scalar(model)));
+        }
+        if !self.fallback_models.is_empty() {
+            out.push_str("fallbackModels: [");
+            for (index, selector) in self.fallback_models.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&yaml_scalar(selector));
+            }
+            out.push_str("]\n");
         }
         if !self.permissions.is_empty() {
             out.push_str("permission:\n");
@@ -317,6 +351,8 @@ struct FrontmatterDto {
     mode: String,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default, rename = "fallbackModels")]
+    fallback_models: Option<Vec<String>>,
     #[serde(default)]
     permission: BTreeMap<String, String>,
 }
@@ -338,6 +374,16 @@ impl FrontmatterDto {
             }
             _ => None,
         };
+        let fallback_models = self
+            .fallback_models
+            .unwrap_or_default()
+            .into_iter()
+            .map(|selector| {
+                let selector = selector.trim();
+                Agent::validate_fallback_model(selector)?;
+                Ok(selector.to_string())
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut permissions = BTreeMap::new();
         for (key, value) in self.permission {
             if !PERMISSION_KEYS.contains(&key.as_str()) {
@@ -351,6 +397,7 @@ impl FrontmatterDto {
             description: self.description,
             mode,
             model,
+            fallback_models,
             prompt: body,
             permissions,
         })
@@ -522,6 +569,7 @@ mod tests {
             assert_eq!(parsed.description, original.description);
             assert_eq!(parsed.mode, original.mode);
             assert_eq!(parsed.model, original.model);
+            assert_eq!(parsed.fallback_models, original.fallback_models);
             assert_eq!(parsed.prompt, original.prompt);
             assert_eq!(parsed.permissions, original.permissions);
         }
@@ -721,6 +769,139 @@ mod tests {
         // unchanged.
         Agent::validate_model("openai/gpt-5.2#high").unwrap();
         Agent::validate_model("openrouter/anthropic/claude-sonnet-4.5#high").unwrap();
+    }
+
+    #[test]
+    fn fallback_grammar_does_not_harden_primary_model() {
+        // The fallback list uses the catalog selector grammar, but the
+        // pre-existing primary `model` validation intentionally stays
+        // looser. This pins that the new check is scoped to fallbacks.
+        for legacy in ["p/m#", "p/m#a#b", "p/#high"] {
+            Agent::validate_model(legacy).unwrap();
+        }
+    }
+
+    #[test]
+    fn parses_inline_fallback_models_in_order_with_primary_repeated() {
+        // Mirrors the tracked `agents/worker.md` form: an inline YAML
+        // sequence whose last entry is the primary model selector.
+        // Duplicates and a fallback equal to `model` are valid and must
+        // not be rejected, deduped, or reordered.
+        let source = "---\ndescription: x\nmode: subagent\nmodel: \"openrouter/deepseek/deepseek-v4.1-flash-1017#high\"\nfallbackModels: [\"minimax/MiniMax-M4\", \"openrouter/deepseek/deepseek-v4.1-flash-1017#high\"]\n---\nbody";
+
+        let parsed = Agent::parse("worker", source).unwrap();
+
+        assert_eq!(
+            parsed.model.as_deref(),
+            Some("openrouter/deepseek/deepseek-v4.1-flash-1017#high")
+        );
+        assert_eq!(
+            parsed.fallback_models,
+            vec![
+                "minimax/MiniMax-M4".to_string(),
+                "openrouter/deepseek/deepseek-v4.1-flash-1017#high".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_block_fallback_models_sequence() {
+        let source = "---\ndescription: x\nmode: subagent\nmodel: openai/gpt-5.4\nfallbackModels:\n  - minimax/MiniMax-M4\n  - openrouter/deepseek/deepseek-v4.1-flash-1017#high\n---\nbody";
+
+        let parsed = Agent::parse("a", source).unwrap();
+
+        assert_eq!(
+            parsed.fallback_models,
+            vec![
+                "minimax/MiniMax-M4".to_string(),
+                "openrouter/deepseek/deepseek-v4.1-flash-1017#high".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn omitted_or_empty_fallback_models_render_without_the_field() {
+        for source in [
+            "---\ndescription: x\nmode: subagent\n---\nbody",
+            "---\ndescription: x\nmode: subagent\nfallbackModels: []\n---\nbody",
+            "---\ndescription: x\nmode: subagent\nfallbackModels:\n---\nbody",
+        ] {
+            let parsed = Agent::parse("a", source).unwrap();
+            assert!(parsed.fallback_models.is_empty());
+            assert!(!parsed.render().contains("fallbackModels"));
+        }
+    }
+
+    #[test]
+    fn round_trip_preserves_fallback_models_order_and_variants() {
+        let mut agent = starter_agent(&STARTERS[0]);
+        agent.model = Some("openai/gpt-5.2#high".to_string());
+        agent.fallback_models = vec![
+            "minimax/MiniMax-M4".to_string(),
+            "openai/gpt-5.2#high".to_string(),
+            "openai/gpt-5.2#low".to_string(),
+            "minimax/MiniMax-M4".to_string(),
+        ];
+
+        let text = agent.render();
+
+        assert!(
+            text.contains(
+                "fallbackModels: [\"minimax/MiniMax-M4\", \"openai/gpt-5.2#high\", \"openai/gpt-5.2#low\", \"minimax/MiniMax-M4\"]"
+            ),
+            "rendered text:\n{text}"
+        );
+        assert_eq!(Agent::parse(&agent.name, &text).unwrap(), agent);
+    }
+
+    #[test]
+    fn rejects_invalid_fallback_model_selector() {
+        for bad in [
+            "no-slash",
+            "",
+            "provider/",
+            "p r/model",
+            "p/m#",
+            "p/m#a#b",
+            "p/#high",
+        ] {
+            let source = format!(
+                "---\ndescription: x\nmode: subagent\nfallbackModels: [{}]\n---\nbody",
+                yaml_scalar(bad)
+            );
+            assert!(
+                Agent::parse("a", &source).is_err(),
+                "expected fallback selector `{}` to fail",
+                bad
+            );
+        }
+        for bad in ["p/m#", "p/m#a#b", "p/#high"] {
+            let err = Agent::validate_fallback_model(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("fallback model") && err.contains("optional non-empty `#variant`"),
+                "expected a clear fallback-grammar error for `{bad}`, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_fallback_selector_grammar_with_extra_slashes_and_variant() {
+        for ok in [
+            "minimax/MiniMax-M4",
+            "openrouter/deepseek/deepseek-v4.1-flash-1017#high",
+            "provider/model/with/slash",
+            "provider/model/with/slash#high",
+        ] {
+            Agent::validate_fallback_model(ok)
+                .unwrap_or_else(|e| panic!("expected `{ok}` to pass: {e}"));
+            let source = format!(
+                "---\ndescription: x\nmode: subagent\nfallbackModels: [{}]\n---\nbody",
+                yaml_scalar(ok)
+            );
+            let parsed = Agent::parse("a", &source)
+                .unwrap_or_else(|e| panic!("expected `{ok}` to parse: {e}"));
+            assert_eq!(parsed.fallback_models, vec![ok.to_string()]);
+        }
     }
 
     #[test]

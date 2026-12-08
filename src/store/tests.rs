@@ -215,7 +215,9 @@ fn pi_sync_renders_pi_subagents() {
     assert!(scout
         .lines()
         .any(|line| line == "tools: read, grep, find, ls, contact_supervisor"));
-    assert!(scout.lines().any(|line| line == "acceptanceRole: read-only"));
+    assert!(scout
+        .lines()
+        .any(|line| line == "acceptanceRole: read-only"));
     assert!(!scout.contains("mode:"));
     assert_eq!(state.pi_installed.len(), STARTERS.len());
     assert!(compute_plan(&paths, &state)
@@ -223,6 +225,40 @@ fn pi_sync_renders_pi_subagents() {
         .iter()
         .filter(|item| item.target == SyncTarget::Pi)
         .all(|item| matches!(item.status, SyncStatus::UpToDate)));
+}
+
+#[test]
+fn sync_keeps_fallback_models_in_opencode_raw_and_out_of_pi() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _checkout) = setup_paths_with_checkout(&dir);
+    let mut agent = Agent::new_default("fallback".into()).unwrap();
+    agent.description = "fallback sync".into();
+    agent.model = Some("openai/gpt-5.2#high".into());
+    agent.fallback_models = vec!["minimax/MiniMax-M4".into(), "openai/gpt-5.2#high".into()];
+    agent.prompt = "body".into();
+    fs::write(paths.canonical_dir.join("fallback.md"), agent.render()).unwrap();
+
+    let (_, outcomes) = apply_safe(
+        &paths,
+        State::default(),
+        compute_plan(&paths, &State::default()).unwrap(),
+    )
+    .unwrap();
+    assert!(outcomes.iter().all(|o| o.ok));
+
+    // OpenCode gets the canonical bytes verbatim, including the
+    // `fallbackModels` sequence.
+    let canonical = fs::read(paths.canonical_dir.join("fallback.md")).unwrap();
+    let opencode = fs::read(paths.target_dir.join("fallback.md")).unwrap();
+    assert_eq!(opencode, canonical);
+    assert!(String::from_utf8(opencode)
+        .unwrap()
+        .contains("fallbackModels: [\"minimax/MiniMax-M4\", \"openai/gpt-5.2#high\"]"));
+
+    // Pi's rendered subagent form has no slot for fallbacks, so the
+    // sync must not invent one.
+    let pi = fs::read_to_string(paths.pi_target_dir.join("fallback.md")).unwrap();
+    assert!(!pi.contains("fallbackModels"));
 }
 
 #[test]

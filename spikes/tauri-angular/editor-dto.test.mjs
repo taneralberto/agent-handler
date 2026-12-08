@@ -35,6 +35,7 @@ function dto() {
     description: "original",
     mode: "subagent",
     model: "prov/x",
+    fallback_models: ["minimax/MiniMax-M4", "prov/x#high"],
     prompt: "body",
     permissions: { bash: "ask", edit: "deny" },
   };
@@ -50,9 +51,11 @@ test("deepCopyDto: produces a structurally equal but independent copy", () => {
   copy.name = "renamed";
   copy.permissions.bash = "allow";
   copy.permissions.new_key = "ask";
+  copy.fallback_models.push("other/model");
   assert.equal(original.name, "scout");
   assert.equal(original.permissions.bash, "ask");
   assert.equal(original.permissions.new_key, undefined);
+  assert.deepEqual(original.fallback_models, ["minimax/MiniMax-M4", "prov/x#high"]);
 });
 
 test("deepCopyDto: null model stays null", () => {
@@ -116,6 +119,28 @@ test("sameDto: model change is detected", () => {
   const b = dto();
   b.model = "prov/y";
   assert.equal(sameDto(a, b), false);
+});
+
+test("sameDto: fallback_models order change is detected", () => {
+  const a = dto();
+  const b = dto();
+  b.fallback_models = [...a.fallback_models].reverse();
+  assert.equal(sameDto(a, b), false);
+});
+
+test("sameDto: fallback_models duplicate is significant", () => {
+  const a = dto();
+  const b = dto();
+  b.fallback_models = [...a.fallback_models, a.fallback_models[0]];
+  assert.equal(sameDto(a, b), false);
+});
+
+test("sameDto: missing fallback_models equals an empty list (older wire payload)", () => {
+  const a = dto();
+  a.fallback_models = [];
+  const b = dto();
+  delete b.fallback_models;
+  assert.equal(sameDto(a, b), true);
 });
 
 test("sameDto: null vs empty-string model is treated as equal", () => {
@@ -185,6 +210,21 @@ test("round-trip: deepCopyDto preserves unknown permission keys", () => {
   const b = deepCopyDto(a);
   assert.equal(b.permissions.unknown_key, "ask");
   assert.equal(sameDto(a, b), true);
+});
+
+test("round-trip: deepCopyDto preserves fallback_models order and duplicates", () => {
+  const a = dto();
+  a.fallback_models = ["minimax/MiniMax-M4", "prov/x#high", "minimax/MiniMax-M4"];
+  const b = deepCopyDto(a);
+  assert.deepEqual(b.fallback_models, a.fallback_models);
+  assert.equal(sameDto(a, b), true);
+});
+
+test("deepCopyDto: missing fallback_models becomes an empty array", () => {
+  const original = dto();
+  delete original.fallback_models;
+  const copy = deepCopyDto(original);
+  assert.deepEqual(copy.fallback_models, []);
 });
 
 // ---------- semantic normalization pin ----------

@@ -26,6 +26,7 @@
 
 pub mod agent;
 pub mod launcher;
+mod model_selector;
 pub mod models;
 pub mod operation;
 pub mod store;

@@ -1111,8 +1111,10 @@ Decisiones del rediseño:
   `<textarea>` nativos restilados; `<label>` asociados por
   `for=` / `[attr.for]`; `mode` / `permissions` / `tools` /
   `plan target` mantienen los vocabularios cerrados del
-  backend; `model` sigue siendo free-text. El modelo
-  descubierto aplica solo bajo acción explícita del
+  backend; `model` sigue siendo free-text. El catálogo se
+  agrupa por modelo base, las variantes se eligen aparte y
+  `fallback_models` se edita en el mismo modal y fuente. El
+  modelo descubierto aplica solo bajo acción explícita del
   usuario.
 - **Cards planas con jerarquía**: `.card` (header + body +
   footer) en lugar de `<section>` gigantes con `<h2>`;

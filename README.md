@@ -582,11 +582,15 @@ above the fields as `[ NORMAL ]` or `[ INSERT ]`.
 - `Up`/`Down` or `j`/`k`: move between fields (including stepping
   through the permission list via the existing field helpers).
 - `Left`/`Right` or `h`/`l`: on Mode, cycle `subagent → primary → all`;
-  on the permission list, step between rows; on the other fields,
-  no-op.
+  on the permission list, step between rows; on Fallbacks, move the
+  highlighted row; on the other fields, no-op.
 - `i`: enter `INSERT` on a text field (Name, Description, Prompt).
   No-op on Mode, Model, and the permission list.
-- `Enter` on Model: open the model picker.
+- `Enter` on Model: open the primary-model picker.
+- `a` or `Enter` on Fallbacks: open the fallback picker. `h`/`l`
+  select a fallback row and `x` removes the selected row (including a
+  saved selector that discovery does not know about). The list keeps
+  incorporation order and can be emptied back to zero.
 - `e` on Prompt: edit the whole prompt in `$VISUAL`/`$EDITOR`
   (Windows fallback: Notepad); save and close it to return the
   edited text.
@@ -608,19 +612,49 @@ above the fields as `[ NORMAL ]` or `[ INSERT ]`.
 
 Permissions: `Space` cycles `inherit → allow → ask → deny → inherit`.
 
-Model picker: `Up/Down`, `Enter` apply, `m` manual (blank = inherit),
-`r` rerun discovery, `Esc` cancel.
+Model picker: `Up/Down` or `j/k` select, `Enter` apply, `v` open the
+variant list for the highlighted model, `→` open it from a search
+result, `/` search, `m` manual, `r` rerun discovery, `Esc` cancel.
+While the manual or search input is active, letters are text: `m`, `r`,
+`v`, `j`, `k`, and `/` edit the query/selector instead of firing their
+browse shortcuts. `→` is the non-text way to reach variants from a
+search result.
 
-The picker lists OpenCode model selectors: `provider/model` for the
-base model and `provider/model#variant` for a named variant of it
-(`low`, `high`, ...). The list comes from the OpenCode model catalog
-(`opencode api get /api/model`); when the catalog is unavailable the
-discovery falls back to the `opencode models` listing, so the base
-models are never lost. The plain `provider/model` entry is the default
-choice for its model and is marked `(default)`; its variants are
-indented under it. The manual entry still accepts any free-text
-selector, and a model can also be typed by hand — the catalog is never
-required to save an agent.
+The picker shows one row per distinct `provider/model`. Variants stay
+collapsed until `v` or `→`: the highlighted model opens a small list
+with the base selector as the default plus its
+`provider/model#variant` rows, and `Esc` closes that list. From a
+search result, `Esc` returns to the filtered list with the query and
+selection intact; `Esc` again cancels the search. The catalog comes
+from the OpenCode model catalog (`opencode api get /api/model`); when
+the catalog is unavailable, discovery falls back to the `opencode
+models` listing.
+
+Discovery is never required: the manual entry accepts any
+`provider/model` or `provider/model#variant` selector, and a blank manual
+value keeps `(inherit)` for the primary model. A cancelled picker keeps
+the draft's existing model unchanged. Picker notices are shown in the
+status line above the footer rather than as a modal, so the list and the
+manual input value stay visible. At short terminal heights the manual
+value is drawn inline; `Tab`/`Enter` wait until at least one manual row
+can be shown.
+
+`/` filters the grouped list by model id or provider, case-insensitively.
+`Up/Down` move the selection through the filtered rows and the list
+scrolls with it. A query with no matches renders a no-result notice;
+`Enter` then does nothing (it never applies a different model), and `Esc`
+cancels the search and clears it.
+
+The Fallback picker opens from the editor's Fallbacks field (`a` or
+`Enter`) and shares the same catalog, variant, search, and manual flow.
+`Enter` appends the selected value to `fallbackModels` in the order
+added and keeps the picker open so several entries can be added; an
+identical selector is refused. `Esc` returns to the editor without
+removing entries already added. The Fallbacks panel lists the result in
+order, including saved selectors that discovery does not know about;
+`h`/`l` select a row, `x` removes it (Ctrl+X does not), and removing
+every row returns the list to zero. All fallback edits go through the
+existing dirty/save and cancel-discard path.
 
 Install/Update: opens the **harness selector** on entry. `↑/↓` or
 `j/k` pick OpenCode, Pi, or Skills; `Enter` opens the per-file list

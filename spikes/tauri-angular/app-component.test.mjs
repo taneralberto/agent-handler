@@ -649,7 +649,7 @@ function editorResponse(isNew = false) {
   return {
     agent: {
       name: isNew ? "fresh" : "scout", description: isNew ? "" : "original",
-      mode: "subagent", model: null, prompt: isNew ? "" : "body",
+      mode: "subagent", model: null, fallback_models: [], prompt: isNew ? "" : "body",
       permissions: { bash: "ask", edit: "ask", external_directory: "ask" },
     },
     context: {
@@ -884,6 +884,14 @@ test("all editor public mutations refuse busy, pending, active job and disconnec
     component.addPermissionKey("write");
     component.removePermissionKey("bash");
     component.applyDiscoveredModel("other/model");
+    component.onModelVariantChange("other/model#variant");
+    component.fallbackSelection.set("other/model");
+    component.fallbackCustomInput.set("manual/fallback");
+    component.addSelectedFallback();
+    component.addManualFallback();
+    component.removeFallback(0);
+    component.discoveryVariantChoice.set({ "other/model": "other/model#variant" });
+    component.applyDiscoveryGroup("other/model");
     assert.equal(harness.invokeCtrl.recorder.length, calls, gate);
     assert.equal(component.editDraft(), draft, gate);
     assert.equal(component.editActionConfirm(), null, gate);
@@ -4980,43 +4988,36 @@ test("modelOptions: sentinel keys never collide with real model ids", async () =
   // separately in `onModelSelectChange`.
 });
 
-test("filteredModelOptions: case-insensitive substring + selected always present", async () => {
+test("filteredModelGroups: case-insensitive base filter never auto-selects", async () => {
   const harness = await setup();
   const component = newComponent(harness);
   component.mutationsEnabled.set(true);
   const toJSON = (v) => JSON.parse(JSON.stringify(v));
-  component.discoveredModels.set(["Prov/A", "prov/b", "other/x"]);
-  // No filter: all options.
+  component.discoveredModels.set(["Prov/A", "Prov/A#high", "prov/b", "other/x"]);
+  // No filter: one row per base.
   assert.deepEqual(toJSON(component.filteredModelOptions()), ["Prov/A", "other/x", "prov/b"]);
-  // Case-insensitive substring match.
+  // Case-insensitive substring match on the BASE only; the
+  // variant suffix is not a separate search result.
   component.onModelSearchInput("PROV");
   assert.deepEqual(
     toJSON(component.filteredModelOptions().map((m) => m.toLowerCase()).sort()),
     ["prov/a", "prov/b"],
   );
-  // Filter excludes everything: the current draft
-  // model is not set, so the result is empty.
+  // Filter excludes everything: the result is empty.
   component.onModelSearchInput("zzz");
   assert.deepEqual(toJSON(component.filteredModelOptions()), []);
   assert.equal(component.modelOptionsEmpty(), true);
-  // The current draft model is ALWAYS present even
-  // when the filter would exclude it. The
-  // directive: "preserve current selected option
-  // even search filter excludes".
+  // An empty result does NOT append the current draft model and
+  // does NOT rewrite the draft.
   component.editDraft.set({
     name: "x", description: "", mode: "subagent", model: "manual/unknown",
     prompt: "", permissions: {},
   });
   component.onModelSearchInput("zzz");
-  const filtered = component.filteredModelOptions();
-  assert.ok(
-    filtered.includes("manual/unknown"),
-    "current draft model must be present even when filter excludes it",
-  );
-  // Clearing the filter restores the full list
-  // (minus the sentinel keys — they are rendered
-  // as separate <option>s, not part of the
-  // filtered list).
+  assert.deepEqual(toJSON(component.filteredModelOptions()), []);
+  assert.equal(component.editDraft().model, "manual/unknown");
+  // Clearing the filter restores the full grouped list (the
+  // draft model is part of the option union, as before).
   component.onModelSearchInput("");
   assert.deepEqual(toJSON(component.filteredModelOptions()), [
     "Prov/A", "manual/unknown", "other/x", "prov/b",
@@ -5066,47 +5067,249 @@ test("modelSelectorLabel: a base model that offers variants is the default", asy
   assert.equal(component.modelOptionLabel("prov/b"), "prov/b");
 });
 
-test("modelOptions: variant selectors are offered next to their base model", async () => {
+test("modelGroups: one catalog row per base with variants nested", async () => {
   const harness = await setup();
   const component = newComponent(harness);
   component.mutationsEnabled.set(true);
   const toJSON = (v) => JSON.parse(JSON.stringify(v));
   component.discoveredModels.set(["prov/a", "prov/a#high", "prov/a#low", "prov/b"]);
-  // Every discovered selector is selectable.
+  // The visible list has exactly one row per base; variants do
+  // not get their own rows.
   assert.deepEqual(
-    toJSON(component.filteredModelOptions()),
-    ["prov/a", "prov/a#high", "prov/a#low", "prov/b"],
+    toJSON(component.filteredModelGroups()),
+    [
+      { base: "prov/a", variants: ["prov/a#high", "prov/a#low"] },
+      { base: "prov/b", variants: [] },
+    ],
   );
-  // Filtering by the base model keeps its variants visible.
+  // Filtering by the base keeps the base row and its nested
+  // variants reachable.
   component.onModelSearchInput("prov/a");
   assert.deepEqual(
-    toJSON(component.filteredModelOptions()),
-    ["prov/a", "prov/a#high", "prov/a#low"],
+    toJSON(component.filteredModelGroups()),
+    [{ base: "prov/a", variants: ["prov/a#high", "prov/a#low"] }],
   );
+  // Showing a saved variant never rewrites it: the base is the
+  // select value, while the variant selector preserves the
+  // exact selector.
+  component.editDraft.set({
+    name: "x", description: "", mode: "subagent", model: "prov/a#low",
+    fallback_models: [], prompt: "", permissions: {},
+  });
+  assert.equal(component.modelOptionKey(), "prov/a");
+  assert.equal(component.modelVariantSelection(), "prov/a#low");
+  assert.equal(component.editDraft().model, "prov/a#low");
 });
 
-test("onModelSelectChange: picking a variant writes the raw selector", async () => {
+test("onModelVariantChange: variants are limited to the selected base and the default resets it", async () => {
   const harness = await setup();
   const component = newComponent(harness);
   component.mutationsEnabled.set(true);
-  component.discoveredModels.set(["prov/a", "prov/a#high"]);
+  component.discoveredModels.set(["prov/a", "prov/a#high", "prov/b", "prov/b#other"]);
+  const toJSON = (v) => JSON.parse(JSON.stringify(v));
   // The model field is mode-independent: the same picker
   // writes the selector for a primary and for a subagent.
   for (const mode of ["primary", "subagent"]) {
     component.editDraft.set({
       name: "x", description: "", mode, model: "prov/a",
-      prompt: "", permissions: {},
+      fallback_models: [], prompt: "", permissions: {},
     });
+    assert.deepEqual(toJSON(component.modelVariantOptions()), ["prov/a#high"]);
     // Picking the variant writes the selector that OpenCode
     // expects (`provider/model#variant`).
-    component.onModelSelectChange("prov/a#high");
+    component.onModelVariantChange("prov/a#high");
     assert.equal(component.editDraft().model, "prov/a#high");
     assert.equal(component.editDraft().mode, mode);
-    // The variant is a known option, so the select stays bound
-    // to the variant id (not the Custom sentinel).
-    assert.equal(component.modelOptionKey(), "prov/a#high");
+    // The select highlights the base; the variant selector
+    // shows the exact variant.
+    assert.equal(component.modelOptionKey(), "prov/a");
+    assert.equal(component.modelVariantSelection(), "prov/a#high");
     assert.equal(component.isModelCustomActive(), false);
+    // A variant of a different model is refused.
+    component.onModelVariantChange("prov/b#other");
+    assert.equal(component.editDraft().model, "prov/a#high");
+    // Choosing the base/default resets the saved variant.
+    component.onModelVariantChange("prov/a");
+    assert.equal(component.editDraft().model, "prov/a");
   }
+});
+
+test("model search narrows to a base, then the variant selector writes that variant", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.discoveredModels.set(["prov/a", "prov/a#high", "prov/a#low", "prov/b"]);
+  component.editDraft.set({
+    name: "x", description: "", mode: "subagent", model: null,
+    fallback_models: [], prompt: "", permissions: {},
+  });
+  component.onModelSearchInput("prov/a");
+  const rows = component.filteredModelGroups();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].base, "prov/a");
+  component.onModelSelectChange(rows[0].base);
+  assert.equal(component.editDraft().model, "prov/a");
+  component.onModelVariantChange(rows[0].variants[1]);
+  assert.equal(component.editDraft().model, "prov/a#low");
+});
+
+test("fallback picker: shared catalog adds bases and variants in order", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const toJSON = (v) => JSON.parse(JSON.stringify(v));
+  component.discoveredModels.set(["prov/a", "prov/a#high", "prov/a#low", "prov/b"]);
+  component.editDraft.set({
+    name: "x", description: "", mode: "subagent", model: "prov/a",
+    fallback_models: [], prompt: "", permissions: {},
+  });
+  // The fallback picker is the same grouped catalog: search
+  // filters base selectors, not variants.
+  component.onFallbackSearchInput("prov/a");
+  assert.deepEqual(
+    toJSON(component.filteredFallbackGroups()),
+    [{ base: "prov/a", variants: ["prov/a#high", "prov/a#low"] }],
+  );
+  // Add the base of another model after clearing the filter (a
+  // base hidden by the filter is not eligible for Add).
+  component.onFallbackSearchInput("");
+  component.onFallbackSelectChange("prov/b");
+  component.addSelectedFallback();
+  // Add a variant of the currently selected base.
+  component.onFallbackSelectChange("prov/a");
+  component.onFallbackVariantChange("prov/a#high");
+  component.addSelectedFallback();
+  // Adding the same selector again does not duplicate it.
+  component.addSelectedFallback();
+  // Return that row to its default base and append it.
+  component.onFallbackVariantChange("prov/a");
+  component.addSelectedFallback();
+  assert.deepEqual(toJSON(component.fallbackModels()), [
+    "prov/b", "prov/a#high", "prov/a",
+  ]);
+  // Manual selectors are preserved verbatim.
+  component.onFallbackCustomInput("manual/only#v");
+  component.addManualFallback();
+  assert.equal(component.fallbackCustomInput(), "");
+  assert.deepEqual(toJSON(component.fallbackModels()), [
+    "prov/b", "prov/a#high", "prov/a", "manual/only#v",
+  ]);
+  // Remove one row at a time, including a variant.
+  component.removeFallback(1);
+  assert.deepEqual(toJSON(component.fallbackModels()), [
+    "prov/b", "prov/a", "manual/only#v",
+  ]);
+  component.removeFallback(2);
+  component.removeFallback(1);
+  component.removeFallback(0);
+  assert.deepEqual(toJSON(component.fallbackModels()), []);
+});
+
+test("fallback editor: open preserves ids, variants and duplicate rows; save round-trips them", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const response = {
+    agent: {
+      name: "scout", description: "original", mode: "subagent",
+      model: "prov/a#high",
+      fallback_models: ["prov/b#low", "manual/x", "manual/x"],
+      prompt: "body", permissions: { bash: "ask" },
+    },
+    context: {
+      checkout_path: "/configured", original_name: "scout",
+      prior_hash: "a".repeat(64),
+    },
+  };
+  harness.invokeCtrl.enqueue("load_agent_for_edit", () => response);
+  await component.openEditor("scout");
+  assert.equal(component.editDraft().model, "prov/a#high");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.editDraft().fallback_models)),
+    ["prov/b#low", "manual/x", "manual/x"],
+  );
+  // Editing unrelated fields must not normalize or reorder fallbacks.
+  component.onEditDescription("changed");
+  component.onEditPrompt("new body");
+  component.onEditMode("all");
+  component.onEditPermissionChange("bash", "deny");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.editDraft().fallback_models)),
+    ["prov/b#low", "manual/x", "manual/x"],
+  );
+  // Removing one duplicate keeps the other one untouched.
+  component.removeFallback(2);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.editDraft().fallback_models)),
+    ["prov/b#low", "manual/x"],
+  );
+  const draft = component.editDraft();
+  harness.invokeCtrl.enqueue("save_agent_edit", (args) => {
+    assert.deepEqual(JSON.parse(JSON.stringify(args.agent)), JSON.parse(JSON.stringify(draft)));
+    return "scout";
+  });
+  crudRefresh(harness, component);
+  await component.saveEditor();
+  assert.equal(component.editing(), null);
+});
+
+test("fallback editor: discard cancels the draft and zero fallbacks is allowed", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  await openCrudEditor(harness, component);
+  component.onFallbackCustomInput("manual/fallback");
+  component.addManualFallback();
+  assert.equal(component.isEditDirty(), true);
+  // First Discard only arms the inline confirmation.
+  await component.discardEditor();
+  assert.equal(component.editing(), "scout");
+  assert.equal(component.dirtyConfirmArmed(), true);
+  // Second Discard drops the fallback change with the draft.
+  await component.discardEditor();
+  assert.equal(component.editing(), null);
+  assert.equal(component.editDraft(), null);
+  // A second editor can be saved with no fallbacks at all.
+  await openCrudEditor(harness, component);
+  assert.deepEqual(JSON.parse(JSON.stringify(component.fallbackModels())), []);
+  const draft = component.editDraft();
+  harness.invokeCtrl.enqueue("save_agent_edit", (args) => {
+    assert.deepEqual(JSON.parse(JSON.stringify(args.agent)), JSON.parse(JSON.stringify(draft)));
+    return "scout";
+  });
+  crudRefresh(harness, component);
+  await component.saveEditor();
+  assert.equal(component.editing(), null);
+});
+
+test("discovery view: grouped base rows + explicit apply of a chosen variant", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  await openCrudEditor(harness, component);
+  const toJSON = (v) => JSON.parse(JSON.stringify(v));
+  component.discoveredModels.set(["prov/a", "prov/a#high", "prov/a#low", "prov/b"]);
+  assert.deepEqual(toJSON(component.discoveryGroups()), [
+    { base: "prov/a", variants: ["prov/a#high", "prov/a#low"] },
+    { base: "prov/b", variants: [] },
+  ]);
+  component.onDiscoverySearchInput("prov/a");
+  assert.deepEqual(toJSON(component.filteredDiscoveryGroups()), [
+    { base: "prov/a", variants: ["prov/a#high", "prov/a#low"] },
+  ]);
+  // Selecting a variant does not write the draft until Apply.
+  component.onDiscoveryVariantChange("prov/a", "prov/a#low");
+  assert.equal(component.discoveryVariantSelection("prov/a"), "prov/a#low");
+  assert.equal(component.editDraft().model, null);
+  component.applyDiscoveryGroup("prov/a");
+  assert.equal(component.editDraft().model, "prov/a#low");
+  // Applying the base/default row writes the plain selector.
+  component.onDiscoveryVariantChange("prov/a", "prov/a");
+  component.applyDiscoveryGroup("prov/a");
+  assert.equal(component.editDraft().model, "prov/a");
+  // No search results do not auto-select or rewrite the draft.
+  component.onDiscoverySearchInput("zzz");
+  assert.deepEqual(toJSON(component.filteredDiscoveryGroups()), []);
+  assert.equal(component.discoveryOptionsEmpty(), true);
+  assert.equal(component.editDraft().model, "prov/a");
 });
 
 test("discoveredModelSummary: counts base models and variants separately", async () => {
@@ -5143,9 +5346,10 @@ test("modelSearchTerm: typing does not mutate the draft", async () => {
   // The modelSearchTerm signal carries the latest
   // typed value (pure UI state).
   assert.equal(component.modelSearchTerm(), "anything not in the list");
-  // Blur clears the search term but does NOT
-  // mutate the draft.
-  component.onModelSearchBlur();
+  // Clearing the search explicitly keeps the term empty while
+  // the user navigates the filtered results (there is no blur
+  // reset) and does NOT mutate the draft.
+  component.onModelSearchInput("");
   assert.equal(component.modelSearchTerm(), "");
   assert.deepEqual(component.editDraft(), before);
 });
@@ -5844,6 +6048,154 @@ test("static-template: model searchable select renders Inherit + Custom... + opt
   // network external").
   const loadBtnIdx = html.indexOf("(click)=\"startDiscoverModels()\"");
   assert.ok(loadBtnIdx > 0, "Load models button must be wired to startDiscoverModels()");
+});
+
+test("fallback add: requires a visible base and a current exact selector", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const toJSON = (v) => JSON.parse(JSON.stringify(v));
+  component.discoveredModels.set(["prov/a", "prov/a#high", "prov/b"]);
+  component.editDraft.set({
+    name: "x", description: "", mode: "subagent", model: null,
+    fallback_models: ["manual/existing"], prompt: "", permissions: {},
+  });
+  // No selection: Add is invalid and the handler is a no-op.
+  assert.equal(component.fallbackSelectionValid(), false);
+  component.addSelectedFallback();
+  assert.deepEqual(toJSON(component.fallbackModels()), ["manual/existing"]);
+  // An explicit base is valid while it is visible.
+  component.onFallbackSelectChange("prov/a");
+  assert.equal(component.fallbackSelectionValid(), true);
+  // A no-results filter makes the selected base invisible: no hidden add.
+  component.onFallbackSearchInput("zzz");
+  assert.equal(component.fallbackSelectionValid(), false);
+  component.addSelectedFallback();
+  assert.deepEqual(toJSON(component.fallbackModels()), ["manual/existing"]);
+  // Clearing the filter and choosing a current variant is valid.
+  component.onFallbackSearchInput("");
+  component.onFallbackVariantChange("prov/a#high");
+  assert.equal(component.fallbackSelectionValid(), true);
+  // A later catalog refresh that removes the variant does not
+  // silently degrade it to the base: the selection becomes
+  // invalid, Add stays off, and existing entries are untouched.
+  component.discoveredModels.set(["prov/a", "prov/b"]);
+  assert.equal(component.selectedFallbackBase(), "");
+  assert.equal(component.fallbackVariantSelection(), "");
+  assert.equal(component.fallbackSelectionValid(), false);
+  component.addSelectedFallback();
+  assert.deepEqual(toJSON(component.fallbackModels()), ["manual/existing"]);
+  // Choosing the base explicitly is valid again.
+  component.onFallbackSelectChange("prov/a");
+  assert.equal(component.fallbackSelectionValid(), true);
+  component.addSelectedFallback();
+  assert.deepEqual(toJSON(component.fallbackModels()), ["manual/existing", "prov/a"]);
+});
+
+test("discovery groups: folding and filtering are cached per catalog/term", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.discoveredModels.set(["prov/a", "prov/a#high", "prov/b"]);
+  const groups = component.discoveryGroups();
+  assert.equal(component.discoveryGroups(), groups);
+  const filtered = component.filteredDiscoveryGroups();
+  assert.equal(component.filteredDiscoveryGroups(), filtered);
+  component.onDiscoverySearchInput("prov/a");
+  const narrowed = component.filteredDiscoveryGroups();
+  assert.equal(component.filteredDiscoveryGroups(), narrowed);
+  assert.equal(component.filteredDiscoveryGroups().length, 1);
+  // A fresh catalog array invalidates the fold cache.
+  component.discoveredModels.set(["prov/a", "prov/a#high", "prov/b"]);
+  assert.notEqual(component.discoveryGroups(), groups);
+});
+
+test("static-template: grouped model and fallback pickers expose variant, search and remove controls", () => {
+  const html = readFileSync(
+    resolvePath(__dirname, "src/app/app.component.html"),
+    "utf8",
+  );
+  for (const id of [
+    "edit-agent-model-variant",
+    "edit-agent-fallback-search",
+    "edit-agent-fallback-select",
+    "edit-agent-fallback-variant",
+    "edit-agent-fallback-manual",
+    "discovery-model-search",
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `${id} must exist`);
+  }
+  // One row per base in all three catalogs; variants stay nested.
+  for (const call of [
+    "filteredModelGroups()",
+    "modelVariantOptions()",
+    "filteredFallbackGroups()",
+    "filteredDiscoveryGroups()",
+  ]) {
+    assert.ok(html.includes(call), `${call} must drive the grouped list`);
+  }
+  // Fallbacks add/remove one at a time, including manual values.
+  assert.ok(html.includes("addSelectedFallback()"));
+  assert.ok(html.includes("addManualFallback()"));
+  assert.ok(html.includes("removeFallback($index)"));
+  // Discover keeps its explicit Apply and per-row variant control.
+  assert.ok(html.includes("applyDiscoveryGroup(g.base)"));
+  assert.ok(html.includes("onDiscoveryVariantChange(g.base"));
+  // The old flat apply loop must be gone so variants never render
+  // as separate rows there.
+  assert.ok(!html.includes("applyDiscoveredModel(m)"));
+  // Dynamic options select themselves via option-level [selected]
+  // bindings; a select-level [value] is applied before the @for
+  // options exist and loses the saved base/variant.
+  for (const stale of [
+    '[value]="modelOptionKey()"',
+    '[value]="modelVariantSelection()"',
+    '[value]="fallbackSelection()"',
+    '[value]="fallbackVariantSelection()"',
+    '[value]="discoveryVariantSelection',
+  ]) {
+    assert.ok(!html.includes(stale), `${stale} must use option-level selection`);
+  }
+  assert.ok(html.includes('[selected]="modelKey === g.base"'));
+  assert.ok(html.includes('[selected]="fallbackBase === g.base"'));
+  // The catalog-derived keys/rows are computed once before the loops;
+  // no per-option lookup may re-fold or re-sort the catalog.
+  const occurrences = (needle) => html.split(needle).length - 1;
+  for (const once of [
+    "modelOptionKey()",
+    "selectedFallbackBase()",
+    "selectedModelBase()",
+    "filteredModelGroups()",
+    "filteredFallbackGroups()",
+    "modelVariantOptions()",
+    "fallbackVariantOptions()",
+  ]) {
+    assert.equal(occurrences(once), 1, `${once} must be computed once outside the loops`);
+  }
+  for (const perRow of [
+    "modelOptionLabel(g.base)",
+    "modelSelectorLabel(g.base)",
+    "discoveryVariantSelection(g.base)",
+  ]) {
+    assert.equal(occurrences(perRow), 0, `${perRow} must not run per option`);
+  }
+  // Search navigation must not reset the filter on blur; the user
+  // clears it explicitly or the editor lifecycle does it.
+  for (const blur of [
+    "(blur)=\"onModelSearchBlur()\"",
+    "(blur)=\"onFallbackSearchBlur()\"",
+    "(blur)=\"onDiscoverySearchBlur()\"",
+  ]) {
+    assert.ok(!html.includes(blur), `${blur} must not clear the filter`);
+  }
+  // Natural tab order: base select, variant select, then Add.
+  assert.ok(
+    html.indexOf('id="edit-agent-fallback-select"')
+      < html.indexOf('id="edit-agent-fallback-variant"'),
+  );
+  assert.ok(
+    html.indexOf('id="edit-agent-fallback-variant"')
+      < html.indexOf('(click)="addSelectedFallback()"'),
+  );
 });
 
 test("static-template: editor dialog footer has Delete / Discard / Save", () => {
