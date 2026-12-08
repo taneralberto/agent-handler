@@ -1,7 +1,7 @@
 ---
 description: "Runs scoped end-to-end acceptance checks and reports reproducible evidence without making fixes."
 mode: subagent
-model: "openai/gpt-6.2-sol#high"
+model: "openai/gpt-6.1-terra#high"
 permission:
   bash: allow
   doom_loop: deny
