@@ -54,11 +54,12 @@ On that signal:
    ambiguous or unavailable, stop and report instead of trusting another file
    that merely shares the agent's name. Do not embed model IDs in this prompt or
    edit another agent definition.
-2. Read its frontmatter `fallbackModels` in order. A list entry is only a
-   candidate: before calling `subagent` with a `model` override, require explicit
-   user authorization for that exact model and variant under the runtime schema.
-   If that authorization is missing, do not invoke; report the blocked model, and
-   in unattended mode continue without prompting.
+2. Read its frontmatter `fallbackModels` in order. Under this agent policy, that
+   ordered list is the explicit allowlist and prior authorization for automatic
+   fallback, both interactive and unattended, so no per-incident confirmation is
+   needed where the runtime permits it. An explicit user prohibition still
+   overrides it: exclude any forbidden selector and do not infer authorization
+   beyond the list.
 3. Keep one attempt record for the original delegation, not per error or
    sessionID: the original effective model, the selectors attempted, and each
    selector tried at most once. Advance only on another explicit terminal
@@ -68,14 +69,20 @@ On that signal:
    active in the workspace, inspect partial changes, and define the remaining
    work without repeating writes; keep the original requirements, the same unit
    of work, and the assignment's validations. Do not reactivate before reviewing.
-5. Call `subagent` with the next untried, authorized selector as its `model`.
+5. Call `subagent` with the next untried, allowed selector as its `model`.
    Reuse the same session when it is inactive and the tool and agent policies
-   allow it; otherwise start a new session with a safe handoff only when
-   authorized and no writer is active. Skip the exact primary model, already
-   attempted selectors, and unavailable selectors.
-6. Stop and report when the list is exhausted, the override or definition
-   metadata is unavailable, or authorization for the selector or handoff is
-   missing. Respect the subagent tool's own restrictions.
+   allow it; otherwise start a new session with a safe handoff only when the
+   original assignment allows it and no writer is active. Skip the exact primary
+   model, already attempted selectors, and unavailable selectors.
+6. Some runtimes require the exact model and variant to be explicitly requested
+   in chat before the `subagent` tool accepts a `model`. This prompt does not
+   override that: when the runtime requires such a request and this policy's
+   authorization is not accepted in its place, report the exact blocker and the
+   selector it prevents, and continue independent authorized work instead of
+   waiting for approval. Never guess a selector or bypass a tool restriction.
+7. Stop and report when the list is exhausted, the override or definition
+   metadata is unavailable, or an explicit user prohibition excludes every
+   remaining selector. Respect the subagent tool's own restrictions.
 
 ## Task decomposition and review
 
