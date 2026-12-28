@@ -1,7 +1,7 @@
 ---
 description: "Read-only change reviewer; severity-ordered findings with file/line evidence."
 mode: subagent
-model: "openai/gpt-6.2-sol#high"
+model: "openai/gpt-6.3-astra#medium"
 permission:
   bash: allow
   doom_loop: deny
