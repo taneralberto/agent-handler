@@ -8,7 +8,6 @@
     "start": "ng serve",
     "build": "ng build",
     "watch": "ng build --watch --configuration development",
-    "tauri": "tauri",
     "web": "npm run build && node scripts/run-web.mjs",
     "test:unit": "node --experimental-strip-types --no-warnings --test editor-dto.test.mjs app-component.test.mjs transport.test.mjs"
   },
@@ -21,7 +20,6 @@
     "@angular/platform-browser": "^22.0.1",
     "@angular/router": "^22.0.1",
     "@spartan-ng/brain": "^1.11.3",
-    "@tauri-apps/api": "^2",
     "class-variance-authority": "^0.7.1",
     "cn": "^0.5.2",
     "rxjs": "~7.8.2",
@@ -33,7 +31,6 @@
     "@angular/compiler-cli": "^22.0.1",
     "@spartan-ng/cli": "^1.11.3",
     "@tailwindcss/postcss": "^4.3.5",
-    "@tauri-apps/cli": "^2",
     "postcss": "^8.5.35",
     "tailwindcss": "^4.3.5",
     "tw-animate-css": "^1.5.0",

@@ -1,6 +1,6 @@
-//! D1 spike: Tauri v2 + Angular prototype backend.
+//! Angular + Axum web prototype backend.
 //!
-//! Commands for the Settings + Agents surfaces,
+//! HTTP/SSE command surface for the Settings + Agents surfaces,
 //! composed over the lib `agenthd`:
 //!
 //! - `settings_status` → `compose_settings_status(&Paths)`
@@ -35,11 +35,10 @@
 //!
 //! The helpers take `&Paths` so tests can build them from a
 //! `tempfile::TempDir` without mutating `HOME` /
-//! `XDG_CONFIG_HOME`. The commands are thin: they resolve
+//! `XDG_CONFIG_HOME`. The HTTP handlers are thin: they resolve
 //! `Paths::from_env()` and call the helper. Every test of the
 //! helper is a test of the command's data path; runtime
-//! command dispatch itself is exercised by `tauri::Builder`
-//! at integration time, not by these unit tests.
+//! routing is exercised by the `web` module's tests.
 //!
 //! Design rules (the spike does NOT relax any of these):
 //!
@@ -76,30 +75,19 @@ use agenthd::workflows::{
     CheckoutStatus,
 };
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "desktop")]
-use std::sync::Arc;
 
 /// D3 GUI job registry. See `jobs.rs` for the
 /// reservation model, the `CurrentView` snapshot, and the
-/// `OperationRequest` wire shape. The command layer in
-/// this file is a thin wrapper over the registry's
+/// `OperationRequest` wire shape. The HTTP layer in
+/// `web.rs` is a thin wrapper over the registry's
 /// helpers; the registry owns all of the bookkeeping.
 pub mod jobs;
 
-#[cfg(feature = "desktop")]
-use jobs::{
-    cancel_operation as registry_cancel, current_operation as registry_current,
-    guarded_short as registry_guarded_short, operation_status as registry_status,
-    permission_keys as registry_permission_keys, production_emit_fn as registry_emit_fn,
-    start_operation as registry_start, tool_catalog_status as registry_tool_status, CurrentView,
-    LongOutcome, OperationError, OperationRegistry, OperationRequest,
-};
-#[cfg(not(feature = "desktop"))]
 use jobs::OperationRequest;
 
-/// Web (Axum + SSE) server for the same command surface. Only
-/// compiled with `--features web`; the desktop build is
-/// unchanged. See `web.rs` for the security contract.
+/// Web (Axum + SSE) server for the command surface. The `web`
+/// feature is enabled by default; see `web.rs` for the security
+/// contract.
 #[cfg(feature = "web")]
 pub mod web;
 
@@ -197,15 +185,6 @@ pub fn compose_operation_plan(
         checkout_path,
         rows,
     })
-}
-
-#[cfg(feature = "desktop")]
-#[tauri::command]
-fn operation_plan(request: OperationRequest) -> Result<OperationPlan, String> {
-    // Unsupported requests must not resolve the host environment at all.
-    require_plan_request(&request)?;
-    let paths = Paths::from_env().map_err(|e| e.to_string())?;
-    compose_operation_plan(&paths, request)
 }
 
 /// Wire-friendly status returned to the frontend for the
@@ -348,6 +327,15 @@ pub fn compose_apply_checkout(paths: &Paths, input: &str) -> Result<String, Stri
         Ok(path) => Ok(path.to_string_lossy().into_owned()),
         Err(err) => Err(err.message()),
     }
+}
+
+/// Wrapper struct so the frontend receives the editor DTO and
+/// its context under a single top-level key. Keeps the wire
+/// shape flat: `{ "agent": {...}, "context": {...} }`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentEditLoadResponse {
+    pub agent: AgentEditDto,
+    pub context: AgentEditContext,
 }
 
 /// Editor envelope: the data the GUI editor must round-trip on
@@ -795,390 +783,6 @@ fn project_agent(a: agenthd::agent::Agent) -> AgentSummary {
     }
 }
 
-#[cfg(feature = "desktop")]
-#[tauri::command]
-fn settings_status() -> SettingsResponse {
-    let paths = match Paths::from_env() {
-        Ok(p) => p,
-        Err(e) => {
-            return SettingsResponse {
-                settings_file: String::new(),
-                status: SettingsStatus::Error {
-                    message: format!("resolve config paths: {e}"),
-                },
-            };
-        }
-    };
-    compose_settings_status(&paths)
-}
-
-#[cfg(feature = "desktop")]
-#[tauri::command]
-fn list_agents() -> AgentsList {
-    match Paths::from_env() {
-        Ok(paths) => compose_agents_list(&paths),
-        Err(e) => AgentsList {
-            agents: vec![],
-            error: Some(format!("resolve config paths: {e}")),
-        },
-    }
-}
-
-/// Validate, persist, and re-point the configured checkout at
-/// the path the frontend typed. The frontend passes the raw
-/// buffer verbatim — trim, empty-rejection, absolute check,
-/// `agents/` presence, symlink rejection, and the post-write
-/// revalidation all live in `workflows::apply_checkout` so the
-/// TUI and the GUI share the same visible contract. Returns
-/// `Result<String, String>`: on `Ok` the `String` is the trimmed
-/// absolute path the helper just persisted; on `Err` the
-/// `String` is `ApplyError::message()` verbatim. Tauri serializes
-/// the `Err` arm straight into the JS rejection payload, so the
-/// frontend `catch` receives the literal text.
-///
-/// **D3 short-sync guard:** the command acquires the registry's
-/// short reservation before calling `compose_apply_checkout`; a
-/// long job in flight (or another short sync running) causes
-/// `OperationError::Busy`. The reservation is held only for
-/// the synchronous call. `Result<String, String>` is preserved
-/// (Busy surfaces as `String` here so the frontend's `catch`
-/// can render it without a schema break) — the
-/// `OperationError::Busy` text is the lib-style message the
-/// rest of the slice already renders.
-#[cfg(feature = "desktop")]
-#[tauri::command]
-fn apply_checkout(
-    checkout_path: String,
-    state: tauri::State<'_, Arc<OperationRegistry>>,
-) -> Result<String, String> {
-    // **Env-read inside the guarded closure.** Pre-fix,
-    // `Paths::from_env()` ran before the reservation was
-    // acquired, so a slow / failing env read could block
-    // the window's close decision and never released a
-    // reservation (the busy guard ran but the env read
-    // was outside it). Reading env INSIDE the closure
-    // keeps the busy guard covering the full path, so a
-    // `apply_checkout` that races with a long job is
-    // surfaced as `OperationError::Busy` cleanly and the
-    // close handler never sees a stale busy state.
-    registry_guarded_short(state.inner(), checkout_path, |input| {
-        let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
-        compose_apply_checkout(&paths, &input)
-    })
-    .map_err(|e| format!("{e}"))
-}
-
-/// Open an existing canonical agent for the GUI editor. See
-/// `compose_load_agent_for_edit` for the contract. Returns the
-/// editable fields + the `AgentEditContext` (open-time
-/// `checkout_path`, `original_name`, `prior_hash`) the GUI
-/// must round-trip into `save_agent_edit`. Errors land in the
-/// JS rejection verbatim.
-#[cfg(feature = "desktop")]
-#[tauri::command]
-fn load_agent_for_edit(name: String) -> Result<AgentEditLoadResponse, String> {
-    let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
-    let (agent, context) = compose_load_agent_for_edit(&paths, &name)?;
-    Ok(AgentEditLoadResponse { agent, context })
-}
-
-#[cfg(feature = "desktop")]
-#[tauri::command]
-fn load_new_agent_for_edit(name: String) -> Result<AgentEditLoadResponse, String> {
-    let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
-    let (agent, context) = compose_load_new_agent_for_edit(&paths, &name)?;
-    Ok(AgentEditLoadResponse { agent, context })
-}
-
-#[cfg(feature = "desktop")]
-#[tauri::command]
-fn delete_agent_edit(
-    context: AgentEditContext,
-    state: tauri::State<'_, Arc<OperationRegistry>>,
-) -> Result<(), String> {
-    registry_guarded_short(state.inner(), context, |context| {
-        let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
-        compose_delete_agent_edit(&paths, context).map(|()| String::new())
-    })
-    .map(|_| ())
-    .map_err(|e| format!("{e}"))
-}
-
-/// Wrapper struct so the frontend receives the editor DTO and
-/// its context under a single top-level key. Keeps the wire
-/// shape flat: `{ "agent": {...}, "context": {...} }`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentEditLoadResponse {
-    pub agent: AgentEditDto,
-    pub context: AgentEditContext,
-}
-
-/// Save canonical material. See `compose_save_agent_edit`
-/// for context re-validation and file-still-exists checks.
-/// Returns `Ok(name)` on success and forwards the
-/// lib's error text on failure.
-///
-/// **D3 short-sync guard:** the command acquires the registry's
-/// short reservation before calling `compose_save_agent_edit`;
-/// a long job in flight (or another short sync running) causes
-/// `OperationError::Busy`. The reservation is held only for
-/// the synchronous call. `Result<String, String>` is preserved
-/// for the frontend's `catch`.
-#[cfg(feature = "desktop")]
-#[tauri::command]
-fn save_agent_edit(
-    context: AgentEditContext,
-    agent: AgentEditDto,
-    state: tauri::State<'_, Arc<OperationRegistry>>,
-) -> Result<String, String> {
-    // **Env-read inside the guarded closure.** Mirrors
-    // `apply_checkout`: the `Paths::from_env()` call lives
-    // inside the `guarded_short` closure so the busy
-    // guard covers the env read, not just the helper.
-    // A `save_agent_edit` that races with a long job
-    // surfaces `OperationError::Busy` and the close
-    // handler never sees a stale busy state.
-    registry_guarded_short(state.inner(), (context, agent), |(context, agent)| {
-        let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
-        compose_save_agent_edit(&paths, context, agent)
-    })
-    .map_err(|e| format!("{e}"))
-}
-
-// ===========================================================================
-// D3 long-job command surface
-//
-// The `start_operation` / `current_operation` /
-// `operation_status` / `cancel_operation` commands are the
-// D3 GUI's view of the long-running workflows the lib
-// already exposes. The registry in `jobs.rs` is the
-// single source of truth; the commands here are thin
-// wrappers that resolve `Paths` + `State` from the env,
-// hand them to the registry, and forward the result to
-// the frontend. The worker thread the registry spawns
-// emits the `agenthd-operation` event (see
-// `jobs::OPERATION_EVENT`) outside the registry lock; the
-// frontend listens for that name and reconciles the
-// visible state.
-//
-// The registry is shared via `tauri::Builder::manage` so
-// the Tauri command layer can hand `app.state()` to each
-// command and the worker threads can take an `Arc` clone
-// from the same `Manage` cell. Tests do not exercise this
-// path (they call the registry helpers directly with a
-// `None` `AppHandle`); the production wiring is the only
-// place the `AppHandle` ever reaches the registry.
-// ===========================================================================
-
-/// `op_start(request)` — D3 long-running job entry
-/// point. The frontend calls this for the
-/// `SyncAgents` / `InstallSkills` / `InstallTool` /
-/// `DiscoverModels` buttons; the registry either accepts
-/// the request and returns the new job id + the initial
-/// `CurrentView`, or refuses with `OperationError::Busy`
-/// (a long job is already in flight or a short sync is
-/// running). The frontend reconciles the running state
-/// through the `agenthd-operation` event stream;
-/// `op_current` is the recovery entry point for any
-/// missed event.
-///
-/// **Runtime-path contract:** paths / state resolution
-/// runs INSIDE the accepted worker (after the
-/// reservation), not here. Reading env / settings /
-/// state BEFORE the reservation would let a slow /
-/// failing env read hold a reservation; reading it
-/// AFTER keeps the registry responsive to close /
-/// status calls during the resolve. The resolver is the
-/// factory in `jobs::production_request_resolve_paths_state`.
-#[cfg(feature = "desktop")]
-#[tauri::command]
-fn op_start(
-    request: OperationRequest,
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Arc<OperationRegistry>>,
-) -> Result<LongOutcome, OperationError> {
-    let emit = registry_emit_fn(app);
-    registry_start(Arc::clone(state.inner()), emit, request)
-}
-
-/// `op_current()` — read the latest `CurrentView` the
-/// registry knows about. Always returns a `CurrentView`
-/// (never `null`); the freshly-built registry returns
-/// `{seq:"0",job:null}`. The frontend uses this call to
-/// seed its reducer on the first `listen` registration,
-/// and as the recovery fallback when an event is
-/// missed.
-#[cfg(feature = "desktop")]
-#[tauri::command]
-fn op_current(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Arc<OperationRegistry>>,
-) -> CurrentView {
-    let emit = registry_emit_fn(app);
-    registry_current(state.inner(), &emit)
-}
-
-/// `op_status(job_id)` — read the latest `CurrentView`
-/// for a specific job id. The recovery entry point for
-/// missed terminals: the frontend can re-fetch a
-/// terminal at any time during / after the job,
-/// regardless of whether the corresponding
-/// `agenthd-operation` event was received. Unknown ids
-/// surface as `OperationError::UnknownJob`.
-#[cfg(feature = "desktop")]
-#[tauri::command]
-fn op_status(
-    job_id: String,
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Arc<OperationRegistry>>,
-) -> Result<CurrentView, OperationError> {
-    let emit = registry_emit_fn(app);
-    registry_status(state.inner(), &emit, &job_id)
-}
-
-/// `op_cancel(job_id)` — request cancellation of an
-/// active long job. Returns `Ok(CurrentView)` when the
-/// cancel is in flight (the worker reports the cancel
-/// at the next safe checkpoint); the same idempotent
-/// `Ok(CurrentView)` when the id matches a terminal
-/// snapshot the registry is retaining; and
-/// `Err(OperationError::UnknownJob)` when the id is
-/// unknown or expired. Cancellation is NEVER an error
-/// in this slice — the frontend does not need to
-/// distinguish "active cancel" from "already settled".
-#[cfg(feature = "desktop")]
-#[tauri::command]
-fn op_cancel(
-    job_id: String,
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Arc<OperationRegistry>>,
-) -> Result<CurrentView, OperationError> {
-    let emit = registry_emit_fn(app);
-    registry_cancel(state.inner(), &emit, &job_id)
-}
-
-/// `tool_catalog_status()` — backend-authoritative
-/// catalog of installable entries from
-/// `agenthd::tools::DEFAULT_CATALOG`, each row
-/// (`tool_id` / `display` / `status` / `detail` /
-/// `destination`) computed by
-/// `agenthd::tools::tool_status(&paths, entry)`. The
-/// frontend does NOT maintain a parallel catalog list;
-/// a future change to the lib's `DEFAULT_CATALOG` is
-/// picked up automatically.
-///
-/// **Result, not `Vec<ToolItem>`.** Pre-fix, a `None`
-/// env fell through to `Paths::resolve(None, None).unwrap()`
-/// — a panic surface for any caller whose env was
-/// invalid (CI, tests). Pre-fix, a single bad catalog
-/// entry returned a synthetic `Conflict` row that
-/// silently invented a non-`Ok` status. The fixed
-/// helper returns `Result<ToolStatusList, String>` so
-/// the frontend receives an explicit `{ rows, error }`
-/// payload — no panic, no fabricated status.
-#[cfg(feature = "desktop")]
-#[tauri::command]
-fn tool_catalog_status() -> Result<jobs::ToolStatusList, String> {
-    let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
-    let rows = registry_tool_status(&paths).map_err(|e| e.to_string())?;
-    Ok(jobs::ToolStatusList {
-        rows: rows.into_iter().map(jobs::ToolStatusRow::from).collect(),
-    })
-}
-
-/// `permission_keys()` — backend-authoritative list of
-/// supported permission keys (mirrors
-/// `agenthd::agent::PERMISSION_KEYS`). The frontend
-/// renders the editor's known-key dropdown from this
-/// list so a future change to the lib's vocabulary
-/// does not require a parallel frontend update.
-#[cfg(feature = "desktop")]
-#[tauri::command]
-fn permission_keys() -> jobs::PermissionKeys {
-    registry_permission_keys()
-}
-
-#[cfg(feature = "desktop")]
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    // The D3 registry is process-global. The Tauri
-    // command layer hands `app.state()` to each
-    // command; the worker threads inside `start_operation`
-    // take an `Arc` clone from the same `Manage` cell so
-    // the registry stays a single source of truth across
-    // the Tauri runtime.
-    let registry = Arc::new(OperationRegistry::new());
-    let registry_for_event = Arc::clone(&registry);
-    tauri::Builder::default()
-        .manage(registry)
-        .on_window_event(move |window, event| {
-            use tauri::Manager as _;
-            // `CloseRequested` is gated by the
-            // registry's reservation: a long job in
-            // flight or a short sync running blocks the
-            // window's close so the user cannot yank the
-            // runtime while state is in flight.
-            //
-            // Pre-fix, the handler only called
-            // `should_block_close` + `api.prevent_close`.
-            // That prevented the yank but never asked the
-            // registry to cancel the in-flight job, so the
-            // worker kept producing progress events the
-            // user never saw because the window was
-            // already detached. The fixed handler routes
-            // through `handle_close_requested`, which under
-            // ONE lock: reads the reservation, requests
-            // cancellation of the active long job (when
-            // one is in flight), bumps the seq ONCE,
-            // installs a sticky `cancel_requested` flag
-            // on the latest snapshot, and returns the
-            // (should_block, view) pair the wiring uses.
-            // The view is emitted outside the lock so the
-            // frontend sees the cancel-requested state
-            // before the worker settles.
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let (should_block, view) = registry_for_event.handle_close_requested();
-                if should_block {
-                    api.prevent_close();
-                    eprintln!(
-                        "agenthd-gui: close requested while a job is active; \
-                         blocked until the registry settles"
-                    );
-                }
-                // The emit closure requires a real
-                // `AppHandle<R>` (the previous
-                // `Option`-shaped factory was a silent
-                // no-op that never reached the
-                // frontend). The window's
-                // `Manager::app_handle()` is the typed
-                // accessor that produces one; we clone it
-                // because `app_handle` returns a borrow.
-                if let Some(view) = view {
-                    let emit = registry_emit_fn(window.app_handle().clone());
-                    emit(&view);
-                }
-            }
-        })
-        .invoke_handler(tauri::generate_handler![
-            settings_status,
-            list_agents,
-            apply_checkout,
-            load_agent_for_edit,
-            load_new_agent_for_edit,
-            delete_agent_edit,
-            save_agent_edit,
-            op_start,
-            operation_plan,
-            op_current,
-            op_status,
-            op_cancel,
-            tool_catalog_status,
-            permission_keys
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
-}
-
 #[cfg(test)]
 mod tests {
     //! Tests call the composition helpers directly with a
@@ -1412,7 +1016,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "desktop")]
     #[test]
     fn operation_plan_unsupported_requests_reject_before_paths_or_env() {
         let dir = TempDir::new().unwrap();
@@ -1425,10 +1028,6 @@ mod tests {
         ] {
             assert_eq!(
                 compose_operation_plan(&paths, request.clone()).unwrap_err(),
-                require_plan_request(&request).unwrap_err()
-            );
-            assert_eq!(
-                operation_plan(request.clone()).unwrap_err(),
                 require_plan_request(&request).unwrap_err()
             );
         }
@@ -2087,8 +1686,8 @@ mod tests {
     /// the helper never reads or writes through the
     /// default — only the configured checkout.
     ///
-    /// This mirrors the runtime shape: `#[tauri::command]`
-    /// helpers call `Paths::from_env()` which yields the
+    /// This mirrors the runtime shape: HTTP handlers call
+    /// `Paths::from_env()` which yields the
     /// same raw `Paths` (canonical_dir = default), and the
     /// composition helpers MUST resolve `Ready` and derive a
     /// scoped `Paths` themselves. Pre-applying

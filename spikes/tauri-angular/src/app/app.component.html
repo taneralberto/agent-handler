@@ -346,6 +346,7 @@
                   class="gap-1.5"
                   (click)="startSyncAgents('opencode')"
                   [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null || (syncConfirmArmed() !== null && syncConfirmArmed() !== 'opencode')"
+                  [attr.aria-describedby]="syncConfirmArmed() === 'opencode' ? 'sync-confirm-hint' : null"
                 >
                   <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M5 12h14M13 6l6 6-6 6" />
@@ -360,6 +361,7 @@
                   class="gap-1.5"
                   (click)="startSyncAgents('pi')"
                   [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null || (syncConfirmArmed() !== null && syncConfirmArmed() !== 'pi')"
+                  [attr.aria-describedby]="syncConfirmArmed() === 'pi' ? 'sync-confirm-hint' : null"
                 >
                   <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M5 12h14M13 6l6 6-6 6" />
@@ -368,6 +370,69 @@
                 </button>
               </div>
             </header>
+            <div hlmCardContent class="flex flex-col gap-3 px-4 py-4">
+              @if (syncConfirmArmed(); as armed) {
+                <p id="sync-confirm-hint" class="sync-confirm-hint" role="status" aria-live="polite">
+                  Confirm sync to {{ syncTargetLabel(armed) }}: click the highlighted button again within 5 seconds. This can remove unchanged owned targets whose source was removed.
+                </p>
+              }
+              @if (syncFeedbackVisible()) {
+                <div class="sync-feedback" role="status" aria-live="polite" aria-label="Sync activity and result">
+                  @if (syncFeedbackPending(); as pending) {
+                    <p class="sync-feedback-head">
+                      <span class="sync-spinner" aria-hidden="true"></span>
+                      <span>Starting {{ operationFeedbackLabel(pending.kind) }} → {{ operationDestinationLabel(pending) }}…</span>
+                    </p>
+                  } @else if (syncFeedbackJob(); as job) {
+                    <p class="sync-feedback-head">
+                      @if (job.phase === 'running') {
+                        <span class="sync-spinner" aria-hidden="true"></span>
+                      }
+                      <span>{{ operationFeedbackLabel(job.request.kind) }} → {{ operationDestinationLabel(job.request) }}</span>
+                      <span class="sync-feedback-state" [attr.data-state]="job.phase === 'running' ? 'running' : (job.finish ?? 'completed')">
+                        @if (job.phase === 'running') {
+                          {{ job.cancel_requested ? 'Cancelling…' : 'In progress' }}
+                        } @else {
+                          {{ syncFeedbackFinishLabel(job.finish) }}
+                        }
+                      </span>
+                    </p>
+                    @if (job.phase === 'running') {
+                      @if (job.progress; as progress) {
+                        <p class="meta-text sync-progress">{{ syncFeedbackProgressText(job) }}</p>
+                      }
+                    } @else {
+                      @if (job.finish === 'failed' && job.error) {
+                        <p class="error" role="alert">{{ job.error }}</p>
+                      }
+                      @if (jobOutcomeRows().length > 0) {
+                        <p class="meta-text sync-outcome-summary">{{ syncFeedbackOutcomeSummary() }}</p>
+                        <ul class="sync-outcomes" aria-label="Operation outcomes">
+                          @for (row of jobOutcomeRows(); track row.name) {
+                            <li class="sync-outcome" [class.sync-outcome-failed]="!row.ok">
+                              <span class="sync-outcome-name">{{ row.name }}</span>
+                              <span class="sync-outcome-action">{{ row.action }}</span>
+                              <span class="sync-outcome-status">{{ row.ok ? 'ok' : 'failed' }}</span>
+                              @if (row.detail) {
+                                <span class="sync-outcome-detail">{{ row.detail }}</span>
+                              }
+                            </li>
+                          }
+                        </ul>
+                      } @else {
+                        <p class="meta-text sync-outcome-summary">{{ syncFeedbackOutcomeSummary() }}</p>
+                      }
+                    }
+                  } @else if (syncFeedbackError(); as failure) {
+                    <p class="sync-feedback-head">
+                      <span>{{ operationFeedbackLabel(failure.request.kind) }} → {{ operationDestinationLabel(failure.request) }}</span>
+                      <span class="sync-feedback-state" data-state="failed">Failed</span>
+                    </p>
+                    <p class="error" role="alert">{{ failure.message }}</p>
+                  }
+                </div>
+              }
+            </div>
           </section>
 
           <section class="view-card gap-0 overflow-visible py-0" hlmCard size="sm">
@@ -447,10 +512,13 @@
               @for (entry of planRequests; track entry.id) {
                 @if (entry.id === 'skills' || entry.id === selectedPlanTarget()) {
                   @let view = plans()[entry.id];
-                  <section class="border-t border-border pt-4">
-                    <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  @let group = planGroupStatus(entry.id);
+                  <section class="border-t border-border pt-4" [attr.aria-label]="entry.label + ' plan'">
+                    <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
                       <h4 class="m-0 text-sm font-medium text-foreground">{{ entry.label }}</h4>
+                      <span class="plan-group-status" [attr.data-tone]="group.tone">{{ group.label }}</span>
                     </div>
+                    <p class="meta-text plan-group-summary">{{ group.summary }}</p>
                     <div class="flex flex-col gap-3">
                       @if (view.loading) {
                         <p class="empty">Reading current plan…</p>
@@ -462,23 +530,34 @@
                         @if (view.error || view.loading) {
                           <p class="warning">STALE — retained previous snapshot</p>
                         }
-                        <p class="meta-text">
-                          Source checkout: <code>{{ plan.checkout_path }}</code>
-                        </p>
+                        <details class="plan-disclosure">
+                          <summary>Checkout path</summary>
+                          <p class="meta-text">
+                            Source checkout: <code>{{ plan.checkout_path }}</code>
+                          </p>
+                        </details>
                         <ul class="m-0 flex list-none flex-col gap-2 p-0">
                           @for (row of plan.rows; track row.name) {
-                            <li class="item-row">
-                              <h4 class="m-0 mb-1 text-sm font-medium text-foreground">{{ row.name }} — {{ row.status }}</h4>
+                            @let rowState = planRowStatus(row.status);
+                            <li class="item-row plan-row">
+                              <div class="plan-row-head">
+                                <h4 class="m-0 text-sm font-medium text-foreground">{{ row.name }}</h4>
+                                <span class="plan-row-status" [attr.data-state]="rowState.state">{{ rowState.label }}</span>
+                              </div>
                               @if (row.reason) {
                                 <p class="m-0 mb-1.5 text-xs text-muted-foreground">{{ row.reason }}</p>
                               }
-                              <dl class="kv">
-                                <dt>Source</dt><dd><code>{{ row.source_path }}</code></dd>
-                                <dt>Destination</dt><dd><code>{{ row.target_path }}</code></dd>
-                                <dt>Source hash</dt><dd><code>{{ row.source_hash ?? '—' }}</code></dd>
-                                <dt>Destination hash</dt><dd><code>{{ row.target_hash ?? '—' }}</code></dd>
-                                <dt>Owned hash</dt><dd><code>{{ row.owned_hash ?? '—' }}</code></dd>
-                              </dl>
+                              <details class="plan-disclosure">
+                                <summary>Details for {{ row.name }}: paths and hashes</summary>
+                                <dl class="kv">
+                                  <dt>Source</dt><dd><code>{{ row.source_path }}</code></dd>
+                                  <dt>Destination</dt><dd><code>{{ row.target_path }}</code></dd>
+                                  <dt>Source hash</dt><dd><code>{{ row.source_hash ?? '—' }}</code></dd>
+                                  <dt>Destination hash</dt><dd><code>{{ row.target_hash ?? '—' }}</code></dd>
+                                  <dt>Owned hash</dt><dd><code>{{ row.owned_hash ?? '—' }}</code></dd>
+                                  <dt>Reported status</dt><dd><code>{{ row.status }}</code></dd>
+                                </dl>
+                              </details>
                             </li>
                           } @empty {
                             <li class="text-xs text-muted-foreground">No plan rows in this snapshot.</li>
@@ -863,7 +942,6 @@
           <header class="card-header editor-header">
             <h3 id="editor-dialog-title">
               {{ editorTitle() }}
-              <span class="meta">{{ d.name }}</span>
               @if (isEditDirty()) {
                 <span class="meta editor-dirty">● unsaved</span>
               }
@@ -1148,57 +1226,76 @@
                 </div>
 
             <div class="permissions">
-              <h4>permissions</h4>
-              @for (key of editPermissionKeys(); track key) {
-                <div class="perm-row">
-                  <span class="perm-key">
-                    {{ key }}
-                    @if (!isKnownPermission(key)) {
-                      <em>(unknown)</em>
-                    }
-                  </span>
-                  <select
-                    [value]="d.permissions[key] || 'ask'"
-                    (change)="onEditPermissionChange(key, $any($event.target).value)"
-                    [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-                    [attr.aria-label]="'Permission mode for ' + key"
+              <details class="perm-disclosure">
+                <summary class="perm-summary">
+                  <span class="perm-summary-title">Permissions</span>
+                  <span class="perm-count">{{ editPermissionKeys().length }}</span>
+                  <svg
+                    class="perm-chevron"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
                   >
-                    <option value="allow">allow</option>
-                    <option value="ask">ask</option>
-                    <option value="deny">deny</option>
-                    <option value="(unset)">(unset)</option>
-                  </select>
-                  <button
-                    type="button"
-                    hlmBtn
-                    variant="ghost"
-                    size="icon-sm"
-                    class="icon-action"
-                    (click)="removePermissionKey(key)"
-                    [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-                    [attr.aria-label]="'Remove permission ' + key"
-                    data-tooltip="Remove permission key"
-                    data-tooltip-placement="left"
-                  >
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="M6 6l12 12M18 6 6 18" />
-                    </svg>
-                  </button>
-                </div>
-              }
-              <div class="perm-add">
-                <label for="edit-agent-add-key">add key:</label>
-                <select
-                  id="edit-agent-add-key"
-                  [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending() || availableKnownPermissionKeys().length === 0"
-                  (change)="addPermissionKey($any($event.target).value); $any($event.target).value = ''"
-                >
-                  <option value="">—</option>
-                  @for (k of availableKnownPermissionKeys(); track k) {
-                    <option [value]="k">{{ k }}</option>
+                    <path d="M6 9l6 6 6-6" />
+                  </svg>
+                </summary>
+                <div class="perm-panel">
+                  @for (key of editPermissionKeys(); track key) {
+                    <div class="perm-row">
+                      <span class="perm-key">
+                        {{ key }}
+                        @if (!isKnownPermission(key)) {
+                          <em>(unknown)</em>
+                        }
+                      </span>
+                      <select
+                        [value]="d.permissions[key] || 'ask'"
+                        (change)="onEditPermissionChange(key, $any($event.target).value)"
+                        [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                        [attr.aria-label]="'Permission mode for ' + key"
+                      >
+                        <option value="allow">allow</option>
+                        <option value="ask">ask</option>
+                        <option value="deny">deny</option>
+                        <option value="(unset)">(unset)</option>
+                      </select>
+                      <button
+                        type="button"
+                        hlmBtn
+                        variant="ghost"
+                        size="icon-sm"
+                        class="icon-action"
+                        (click)="removePermissionKey(key)"
+                        [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                        [attr.aria-label]="'Remove permission ' + key"
+                        data-tooltip="Remove permission key"
+                        data-tooltip-placement="left"
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M6 6l12 12M18 6 6 18" />
+                        </svg>
+                      </button>
+                    </div>
                   }
-                </select>
-              </div>
+                  <div class="perm-add">
+                    <label for="edit-agent-add-key">add key:</label>
+                    <select
+                      id="edit-agent-add-key"
+                      [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending() || availableKnownPermissionKeys().length === 0"
+                      (change)="addPermissionKey($any($event.target).value); $any($event.target).value = ''"
+                    >
+                      <option value="">—</option>
+                      @for (k of availableKnownPermissionKeys(); track k) {
+                        <option [value]="k">{{ k }}</option>
+                      }
+                    </select>
+                  </div>
+                </div>
+              </details>
             </div>
 
               </aside>

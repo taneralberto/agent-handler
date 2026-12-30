@@ -1,12 +1,11 @@
 // spikes/tauri-angular/transport.test.mjs
 //
 // Transport contract tests for `src/app/transport.ts`:
-// desktop delegates to Tauri IPC; a normal browser uses
-// `POST /api/<command>` with the same JSON argument
-// object, translates 400 string / 409 OperationError
-// payloads, waits for a real SSE stream (instance
-// handshake) before resolving `listen`, and cleans up /
-// reconnects / detects a changed web server instance.
+// all calls use the loopback HTTP/SSE boundary: `POST /api/<command>`
+// with the same JSON argument object, translates 400 string /
+// 409 OperationError payloads, waits for a real SSE stream (instance
+// handshake) before resolving `listen`, and cleans up / reconnects /
+// detects a changed web server instance.
 //
 // Run via:
 //   node --experimental-strip-types --no-warnings --test \
@@ -25,7 +24,6 @@ const GLOBAL_KEYS = [
   "EventSource",
   "setTimeout",
   "clearTimeout",
-  "isTauri",
   "window",
 ];
 
@@ -133,7 +131,6 @@ test("web invoke POSTs /api/<command> with the same JSON args and returns JSON",
   const calls = [];
   await withGlobals(
     {
-      isTauri: undefined,
       fetch: async (url, init) => {
         calls.push({ url, init });
         return new Response(JSON.stringify("/tmp/repo"), { status: 200 });
@@ -159,7 +156,6 @@ test("web invoke sends an empty JSON object when args are omitted and accepts nu
   const bodies = [];
   await withGlobals(
     {
-      isTauri: undefined,
       fetch: async (url, init) => {
         bodies.push({ url, body: init.body });
         return new Response("null", { status: 200 });
@@ -177,7 +173,6 @@ test("web invoke rejects HTTP 400 with the error string", async () => {
   const message = "configured checkout path `/x` is not an absolute path";
   await withGlobals(
     {
-      isTauri: undefined,
       fetch: async () =>
         new Response(JSON.stringify({ error: message }), { status: 400 }),
     },
@@ -199,7 +194,6 @@ test("web invoke rejects HTTP 409 with the OperationError object", async () => {
   const operationError = { kind: "unknown_job", job_id: "job-9" };
   await withGlobals(
     {
-      isTauri: undefined,
       fetch: async () =>
         new Response(JSON.stringify(operationError), { status: 409 }),
     },
@@ -219,7 +213,7 @@ test("web listen resolves only after the SSE instance handshake and cleans up on
   const transport = await freshTransport();
   const { FakeEventSource, sources } = fakeEventSource();
   await withGlobals(
-    { isTauri: undefined, EventSource: FakeEventSource },
+    { EventSource: FakeEventSource },
     async () => {
       const events = [];
       let resolved = false;
@@ -264,7 +258,7 @@ test("web listen rejects an initial SSE failure instead of resolving", async () 
   const transport = await freshTransport();
   const { FakeEventSource, sources } = fakeEventSource();
   await withGlobals(
-    { isTauri: undefined, EventSource: FakeEventSource },
+    { EventSource: FakeEventSource },
     async () => {
       const pending = transport.listen("agenthd-operation", () => {});
       sources[0].error();
@@ -282,7 +276,6 @@ test("web listen reconnects after an EventSource error and unlisten cancels the 
   const lifecycle = [];
   await withGlobals(
     {
-      isTauri: undefined,
       EventSource: FakeEventSource,
       setTimeout: timers.setTimeout,
       clearTimeout: timers.clearTimeout,
@@ -335,7 +328,6 @@ test("web listen detects a restarted server instance and blocks further invokes"
   let fetchCalls = 0;
   await withGlobals(
     {
-      isTauri: undefined,
       EventSource: FakeEventSource,
       fetch: async () => {
         fetchCalls++;
@@ -403,7 +395,6 @@ test("web invoke sends the known instance and detects an HTTP instance change", 
   const calls = [];
   await withGlobals(
     {
-      isTauri: undefined,
       fetch: async (url, init) => {
         calls.push({ url, headers: init.headers });
         if (calls.length === 1) {
@@ -449,81 +440,10 @@ test("web invoke sends the known instance and detects an HTTP instance change", 
 
 test("web listen rejects when EventSource is unavailable", async () => {
   const transport = await freshTransport();
-  await withGlobals({ isTauri: undefined, EventSource: undefined }, async () => {
+  await withGlobals({ EventSource: undefined }, async () => {
     await assert.rejects(
       transport.listen("agenthd-operation", () => {}),
       /EventSource unavailable/,
     );
   });
-});
-
-test("Tauri invoke delegates to @tauri-apps/api/core", async () => {
-  const transport = await freshTransport();
-  const calls = [];
-  await withGlobals(
-    {
-      isTauri: true,
-      window: {
-        __TAURI_INTERNALS__: {
-          invoke: async (command, args) => {
-            calls.push({ command, args });
-            return { seq: "0", job: null };
-          },
-        },
-      },
-    },
-    async () => {
-      assert.deepEqual(await transport.invoke("op_current", { sample: true }), {
-        seq: "0",
-        job: null,
-      });
-    },
-  );
-  assert.deepEqual(calls, [
-    { command: "op_current", args: { sample: true } },
-  ]);
-});
-
-test("Tauri listen delegates to @tauri-apps/api/event", async () => {
-  const transport = await freshTransport();
-  const calls = [];
-  let callback = null;
-  await withGlobals(
-    {
-      isTauri: true,
-      window: {
-        __TAURI_INTERNALS__: {
-          invoke: async (command, args) => {
-            calls.push({ command, args });
-            return command === "plugin:event|listen" ? 11 : null;
-          },
-          transformCallback: (handler) => {
-            callback = handler;
-            return 5;
-          },
-        },
-        __TAURI_EVENT_PLUGIN_INTERNALS__: {
-          unregisterListener: () => {},
-        },
-      },
-    },
-    async () => {
-      const events = [];
-      const unlisten = await transport.listen("agenthd-operation", (event) => {
-        events.push(event.payload);
-      });
-      assert.equal(calls[0].command, "plugin:event|listen");
-      assert.equal(calls[0].args.event, "agenthd-operation");
-
-      callback({
-        event: "agenthd-operation",
-        id: 3,
-        payload: { seq: "0", job: null },
-      });
-      assert.deepEqual(events, [{ seq: "0", job: null }]);
-
-      await unlisten();
-      assert.equal(calls.at(-1).command, "plugin:event|unlisten");
-    },
-  );
 });

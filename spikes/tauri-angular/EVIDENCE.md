@@ -1,4 +1,9 @@
-# Spike D1 / Tauri v2 + Angular — Evidencia observada
+# Spike D1 / Tauri v2 + Angular - Evidencia observada
+
+> **Documento histórico (no vigente).** Describe la etapa Tauri/TUI anterior a
+> las Unidades 1–3. El runtime actual es Angular + Axum en un único binario
+> `agenthd` servido en `http://127.0.0.1:14721`; no existen Tauri, `agenthd-gui`,
+> launcher desktop ni TUI. Ver `README.md` vigente y el reporte de migración.
 
 ## Última evidencia — paquete e installer reales, aceptación UI pendiente
 

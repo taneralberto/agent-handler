@@ -4,18 +4,19 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
   readFileSync, realpathSync, rmSync, writeFileSync, chmodSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const NAME = "agenthd-0.1.0";
-const REQUIRED = ["Cargo.toml", "Cargo.lock", "LICENSE", "src/lib.rs", "src/main.rs",
+const REQUIRED = ["Cargo.toml", "Cargo.lock", "LICENSE", "src/lib.rs",
   "packaging/arch/PKGBUILD.in", "spikes/tauri-angular/package.json",
   "spikes/tauri-angular/package-lock.json", "spikes/tauri-angular/angular.json",
   "spikes/tauri-angular/tsconfig.json", "spikes/tauri-angular/tsconfig.app.json",
   "spikes/tauri-angular/src/index.html", "spikes/tauri-angular/src/main.ts",
+  "spikes/tauri-angular/scripts/run-web.mjs",
   "spikes/tauri-angular/src-tauri/Cargo.toml", "spikes/tauri-angular/src-tauri/Cargo.lock",
-  "spikes/tauri-angular/src-tauri/build.rs", "spikes/tauri-angular/src-tauri/tauri.conf.json",
-  "spikes/tauri-angular/src-tauri/src/main.rs", "spikes/tauri-angular/src-tauri/src/lib.rs"];
+  "spikes/tauri-angular/src-tauri/src/lib.rs", "spikes/tauri-angular/src-tauri/src/jobs.rs",
+  "spikes/tauri-angular/src-tauri/src/web.rs", "spikes/tauri-angular/src-tauri/src/web_main.rs"];
 
 export function parseArgs(argv) {
   const options = { list: false };
@@ -37,10 +38,11 @@ export function parseArgs(argv) {
 
 function inside(root, path) {
   const suffix = relative(root, path);
-  return suffix !== "" && suffix !== ".." && !suffix.startsWith("../") && !isAbsolute(suffix);
+  return suffix !== "" && suffix !== ".." && !suffix.startsWith(`..${sep}`) && !isAbsolute(suffix);
 }
 
 function excluded(path) {
+  if (path === "paseo.json" || path === "terminal.toml") return true;
   return path.split("/").some((part) =>
     /^(\.git|target|node_modules|dist|\.angular|\.npm|\.?cache|.*-cache|logs?|tmp|temp|credentials?|secrets?)$/i.test(part)
     || /^\.env(?:\.|$)/i.test(part)
@@ -54,28 +56,39 @@ function supported(path) {
   const prefix = "spikes/tauri-angular/";
   if (!path.startsWith(prefix)) return false;
   const local = path.slice(prefix.length);
-  return /^(src|public)\//.test(local)
-    || /^(src-tauri\/(src|icons|capabilities)\/)/.test(local)
-    || /^(src-tauri\/)?(\.gitignore|Cargo\.(toml|lock)|build\.rs|tauri\.conf\.json)$/.test(local)
-    || /^(package(-lock)?\.json|angular\.json|tsconfig[^/]*\.json|[^/]+\.(md|mjs))$/.test(local);
+  return /^(src|public|scripts)\//.test(local)
+    || /^src-tauri\/src\//.test(local)
+    || /^(src-tauri\/)?(\.gitignore|Cargo\.(toml|lock))$/.test(local)
+    || /^(\.postcssrc\.json|package(-lock)?\.json|components\.json|angular\.json|tsconfig[^/]*\.json|[^/]+\.(md|mjs))$/.test(local);
 }
 
 export function snapshotFiles(sourceRoot) {
   const paths = execFileSync("git", ["-C", sourceRoot, "ls-files", "--cached", "--others", "--exclude-standard", "-z"], { encoding: "utf8" }).split("\0").filter(Boolean);
-  const files = [...new Set(paths)].filter((path) => !excluded(path)).sort();
-  for (const path of files) {
+  const candidates = [...new Set(paths)].filter((path) => !excluded(path)).sort();
+  const files = [];
+  for (const path of candidates) {
     if (path.includes("\n") || path.includes("\r") || !inside(sourceRoot, resolve(sourceRoot, path))) throw new Error(`unsafe source path: ${path}`);
     // Check every component: a regular file beneath a symlink is not local source.
     let current = sourceRoot;
     const parts = path.split("/");
+    let missing = false;
     for (const [index, part] of parts.entries()) {
       current = join(current, part);
-      const stat = lstatSync(current);
+      let stat;
+      try {
+        stat = lstatSync(current);
+      } catch (error) {
+        if (error?.code === "ENOENT") { missing = true; break; }
+        throw error;
+      }
       if (stat.isSymbolicLink() || (index === parts.length - 1 ? !stat.isFile() : !stat.isDirectory())) {
         throw new Error(`symlink or special source file refused: ${path}`);
       }
     }
+    // A tracked file removed from the working tree is not part of the snapshot.
+    if (missing) continue;
     if (!supported(path)) throw new Error(`unsupported source file (review snapshot scope): ${path}`);
+    files.push(path);
   }
   for (const path of REQUIRED) if (!files.includes(path)) throw new Error(`required source file missing: ${path}`);
   for (const path of ["Cargo.toml", "spikes/tauri-angular/src-tauri/Cargo.toml"]) {

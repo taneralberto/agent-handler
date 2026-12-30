@@ -136,6 +136,16 @@ interface PlanView {
   loading: boolean;
 }
 
+type PlanRowState = "synced" | "pending" | "conflict" | "preserved" | "unavailable";
+
+/** Rejected `op_start` attempt for the Sync view. Kept separate from the
+ *  recovery gate (`startPending`) so the panel can stop showing "Starting"
+ *  the moment the attempt fails while recovery still blocks new starts. */
+interface SyncAttemptFailure {
+  message: string;
+  request: OperationRequest;
+}
+
 const PLAN_REQUESTS = [
   { id: "opencode", label: "Agents → OpenCode", request: { kind: "sync_agents", target: "opencode" } },
   { id: "pi", label: "Agents → Pi", request: { kind: "sync_agents", target: "pi" } },
@@ -177,7 +187,7 @@ const VIEWS: readonly ViewSpec[] = [
   },
   {
     id: "sync",
-    label: "Sync & Plans",
+    label: "Sync",
     description: "Agent sync, skills install and inventory.",
     iconPath: "M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5",
   },
@@ -480,6 +490,83 @@ export class AppComponent implements OnInit, OnDestroy {
         this.plans.update((views) => ({ ...views, [id]: { ...views[id], error: this.toMessage(e), loading: false } }));
       }
     }));
+  }
+
+  /** Classify a wire plan-row status into a clear English state. The
+   *  backend's literal labels stay visible in the row disclosure; this
+   *  mapping is presentation only and never treats an unknown label as
+   *  synced or pending. */
+  planRowStatus(status: string): { label: string; state: PlanRowState } {
+    switch (status.trim().toLowerCase()) {
+      case "up to date":
+        return { label: "Synced", state: "synced" };
+      case "not installed":
+      case "install":
+        return { label: "Pending install", state: "pending" };
+      case "update available":
+        return { label: "Update available", state: "pending" };
+      case "update":
+        return { label: "Pending update", state: "pending" };
+      case "adopt":
+        return { label: "Pending adopt", state: "pending" };
+      case "remove":
+        return { label: "Pending removal", state: "pending" };
+      case "ghost":
+        return { label: "Pending cleanup", state: "pending" };
+      case "conflict":
+        return { label: "Conflict", state: "conflict" };
+      case "preserve modified":
+        return { label: "Preserved (modified)", state: "preserved" };
+      case "unowned":
+        return { label: "Unavailable (unowned)", state: "unavailable" };
+      default:
+        return { label: "Unavailable", state: "unavailable" };
+    }
+  }
+
+  /** Read-only group summary + state for one plan. Counts come straight
+   *  from the retained rows, so an errored or stale snapshot is flagged
+   *  instead of being presented as fresh. */
+  planGroupStatus(id: string): {
+    label: string;
+    tone: "ready" | "warning" | "danger" | "muted";
+    summary: string;
+  } {
+    const view = this.plans()[id];
+    if (!view) return { label: "Unavailable", tone: "muted", summary: "Plan not loaded." };
+    if (!view.plan) {
+      if (view.loading) return { label: "Loading", tone: "muted", summary: "Reading current plan…" };
+      if (view.error) return { label: "Error", tone: "danger", summary: "Plan unavailable." };
+      return { label: "Unavailable", tone: "muted", summary: "Plan not loaded." };
+    }
+    const counts: Record<PlanRowState, number> = {
+      synced: 0,
+      pending: 0,
+      conflict: 0,
+      preserved: 0,
+      unavailable: 0,
+    };
+    for (const row of view.plan.rows) {
+      counts[this.planRowStatus(row.status).state] += 1;
+    }
+    const parts: string[] = [];
+    if (counts.synced > 0) parts.push(`${counts.synced} synced`);
+    if (counts.pending > 0) parts.push(`${counts.pending} pending`);
+    if (counts.conflict > 0) parts.push(`${counts.conflict} conflict${counts.conflict === 1 ? "" : "s"}`);
+    if (counts.preserved > 0) parts.push(`${counts.preserved} preserved`);
+    if (counts.unavailable > 0) parts.push(`${counts.unavailable} unavailable`);
+    const summary = parts.length > 0 ? parts.join(" · ") : "No rows.";
+    if (view.error || view.loading) {
+      return { label: "Stale", tone: "warning", summary };
+    }
+    if (view.plan.rows.length === 0) {
+      return { label: "Empty", tone: "muted", summary };
+    }
+    if (counts.conflict > 0) return { label: "Conflicts", tone: "warning", summary };
+    if (counts.pending > 0) return { label: "Pending", tone: "warning", summary };
+    if (counts.unavailable > 0) return { label: "Unavailable", tone: "muted", summary };
+    if (counts.preserved > 0) return { label: "Preserved", tone: "warning", summary };
+    return { label: "Synced", tone: "ready", summary };
   }
   // Settings state.
   readonly settings = signal<SettingsResponse | null>(null);
@@ -838,6 +925,23 @@ export class AppComponent implements OnInit, OnDestroy {
    *  method with the same name, which the harness's
    *  transpile step rejected as ambiguous. */
   readonly startPending = signal(false);
+
+  /** Request captured by the in-flight `op_start` invoke. Cleared as soon
+   *  as the attempt rejects so "Starting…" disappears during recovery. */
+  readonly pendingRequest = signal<OperationRequest | null>(null);
+  /** Rejected Sync start attempt. Independent from `startPending` (which
+   *  keeps blocking retries while the recovery `op_current` settles). */
+  readonly syncFeedbackError = signal<SyncAttemptFailure | null>(null);
+  /** Job id visible when the in-flight `op_start` began. A different id
+   *  means the registry already published the new job snapshot, so the
+   *  pending "Starting…" hint yields to the real job state. */
+  private pendingBaseJobId: string | null = null;
+  /** Previous Sync result suppressed while a new attempt is pending or
+   *  rejected. Only a snapshot with a different job id can replace it. */
+  private hiddenSyncJobId: string | null = null;
+  /** Source of `jobError` so a retry clears only its own start-attempt
+   *  error and never removes cancel/status/editor errors. */
+  private jobErrorOwner: "start" | "cancel" | "status" | null = null;
 
   /** Cancel / status inflight flags. Each guards ONE
    *  wire call so the two flows cannot overlap
@@ -1255,6 +1359,8 @@ export class AppComponent implements OnInit, OnDestroy {
     this.subscribed.set(false);
     this.mutationsEnabled.set(false);
     this.connectionError.set(message);
+    this.pendingRequest.set(null);
+    this.pendingBaseJobId = null;
     this.startPending.set(false);
     this.cancelInflight.set(false);
     this.statusInflight.set(false);
@@ -1282,6 +1388,7 @@ export class AppComponent implements OnInit, OnDestroy {
     if (this.busy()) return;
     this.busy.set(true);
     try {
+      this.clearAttemptErrors();
       // Drop the current unlisten (if any) so the
       // retry can register a fresh one.
       if (this.currentUnlisten) {
@@ -1304,6 +1411,8 @@ export class AppComponent implements OnInit, OnDestroy {
       // flag reset here is the only place
       // that touches the old request's
       // bookkeeping.
+      this.pendingRequest.set(null);
+      this.pendingBaseJobId = null;
       this.startPending.set(false);
       this.cancelInflight.set(false);
       this.statusInflight.set(false);
@@ -1483,6 +1592,14 @@ export class AppComponent implements OnInit, OnDestroy {
     this.lastSeq = incoming;
     this.currentView.set(view);
     this.updateDiscoveredModels(view);
+    if (
+      view.job &&
+      view.job.id !== this.hiddenSyncJobId &&
+      this.syncFeedbackError() !== null
+    ) {
+      // A genuinely new snapshot supersedes the failed-attempt banner.
+      this.syncFeedbackError.set(null);
+    }
     return "accepted";
   }
 
@@ -2357,7 +2474,8 @@ export class AppComponent implements OnInit, OnDestroy {
   editorTitle(): string {
     const ctx = this.editContext();
     if (!ctx) return "Agent";
-    return ctx.original_name === null ? "New agent" : "Edit agent";
+    if (ctx.original_name === null) return "New agent";
+    return this.editDraft()?.name || ctx.original_name;
   }
 
   /** Header sub-line. Carries the agent's name
@@ -3094,7 +3212,7 @@ export class AppComponent implements OnInit, OnDestroy {
       // happens regardless of editor state). The
       // helper below normalises the wire-shape to a
       // stable string.
-      this.jobError.set(this.toOperationMessage(e));
+      this.setJobError(this.toOperationMessage(e), "cancel");
       await this.recoverFromOperationReject(myGen, myConn);
     } finally {
       if (myGen === this.generation && myConn === this.connectionGeneration) {
@@ -3138,7 +3256,7 @@ export class AppComponent implements OnInit, OnDestroy {
         this.markReloadRequired(this.toMessage(e));
         return;
       }
-      this.jobError.set(this.toOperationMessage(e));
+      this.setJobError(this.toOperationMessage(e), "status");
     } finally {
       if (myGen === this.generation && myConn === this.connectionGeneration) {
         this.statusInflight.set(false);
@@ -3192,6 +3310,17 @@ export class AppComponent implements OnInit, OnDestroy {
    *  single-threaded so two starts cannot overlap. */
   private async startRequest(request: OperationRequest): Promise<void> {
     if (this.startPending()) return;
+    const isSyncFeedback = this.isSyncFeedbackRequest(request);
+    // A new attempt clears only errors owned by the previous start
+    // attempt (and the Sync attempt panel); foreign cancel/status errors
+    // stay untouched. The previous Sync result is hidden until a new
+    // snapshot with a different job id arrives.
+    this.clearAttemptErrors();
+    this.pendingRequest.set(request);
+    this.pendingBaseJobId = isSyncFeedback ? (this.currentJob()?.id ?? null) : null;
+    if (isSyncFeedback) {
+      this.hiddenSyncJobId = this.currentJob()?.id ?? null;
+    }
     this.startPending.set(true);
     const myGen = this.generation;
     const myConn = this.connectionGeneration;
@@ -3222,7 +3351,19 @@ export class AppComponent implements OnInit, OnDestroy {
       // refuses starts with `OperationError::Busy`
       // / `FailedPreconditions` / `Spawn` that are
       // not editor concerns.
-      this.jobError.set(this.toOperationMessage(e));
+      const message = this.toOperationMessage(e);
+      const currentJob = this.currentJob();
+      const hasNewSnapshot =
+        currentJob !== null && currentJob.id !== this.pendingBaseJobId;
+      // Stop "Starting…" immediately, but keep `startPending` true:
+      // that flag owns the recovery block, not the attempt hint.
+      this.pendingRequest.set(null);
+      this.setJobError(message, "start");
+      if (isSyncFeedback && !hasNewSnapshot) {
+        this.syncFeedbackError.set({ message, request });
+      } else {
+        this.syncFeedbackError.set(null);
+      }
       // A failed `op_start` may have left the
       // registry in an unknown state. The
       // previous design cleared `startPending`
@@ -3247,9 +3388,33 @@ export class AppComponent implements OnInit, OnDestroy {
       await this.recoverFromOperationReject(myGen, myConn);
     } finally {
       if (myGen === this.generation && myConn === this.connectionGeneration) {
+        this.pendingRequest.set(null);
+        this.pendingBaseJobId = null;
         this.startPending.set(false);
         this.drainTerminalRefresh();
       }
+    }
+  }
+
+  private isSyncFeedbackRequest(request: OperationRequest): boolean {
+    return request.kind === "sync_agents" || request.kind === "install_skills";
+  }
+
+  private setJobError(
+    message: string,
+    owner: "start" | "cancel" | "status",
+  ): void {
+    this.jobError.set(message);
+    this.jobErrorOwner = owner;
+  }
+
+  /** Clear the previous start-attempt error when a new attempt or
+   *  connection Retry begins. Cancel/status errors are foreign and stay. */
+  private clearAttemptErrors(): void {
+    this.syncFeedbackError.set(null);
+    if (this.jobErrorOwner === "start") {
+      this.jobError.set(null);
+      this.jobErrorOwner = null;
     }
   }
 
@@ -3517,6 +3682,125 @@ export class AppComponent implements OnInit, OnDestroy {
   isJobRunning(): boolean {
     const job = this.currentJob();
     return job?.phase === "running";
+  }
+
+  /** Request of an in-flight `op_start` when it targets the Sync view.
+   *  Only the two Sync-view operations surface activity/result here so
+   *  tool installs and model discovery stay in their own views. */
+  syncFeedbackPending(): OperationRequest | null {
+    if (!this.startPending()) return null;
+    const request = this.pendingRequest();
+    if (!request) return null;
+    if (request.kind !== "sync_agents" && request.kind !== "install_skills") return null;
+    const job = this.currentJob();
+    if (job && job.id !== this.pendingBaseJobId) return null;
+    return request;
+  }
+
+  /** Latest registry job when it belongs to the Sync view. The backend
+   *  retains the terminal snapshot, so the real result stays visible
+   *  after completion. */
+  syncFeedbackJob(): JobSnapshot | null {
+    const job = this.currentJob();
+    if (!job) return null;
+    if (job.request.kind !== "sync_agents" && job.request.kind !== "install_skills") return null;
+    if (job.id === this.hiddenSyncJobId) return null;
+    return job;
+  }
+
+  syncFeedbackVisible(): boolean {
+    return (
+      this.syncFeedbackPending() !== null ||
+      this.syncFeedbackJob() !== null ||
+      this.syncFeedbackError() !== null
+    );
+  }
+
+  syncTargetLabel(target: SyncAgentTarget): string {
+    return target === "opencode" ? "OpenCode" : "Pi";
+  }
+
+  /** English presentation label for a wire operation kind. */
+  operationFeedbackLabel(kind: string): string {
+    switch (kind) {
+      case "sync_agents":
+        return "Sync agents";
+      case "install_skills":
+        return "Install skills";
+      case "install_tool":
+        return "Install tool";
+      case "discover_models":
+        return "Discover models";
+      default:
+        return kind;
+    }
+  }
+
+  /** Destination shown beside the activity indicator. Read from the
+   *  request payload only — never inferred from UI selection state. */
+  operationDestinationLabel(request: OperationRequest): string {
+    switch (request.kind) {
+      case "sync_agents":
+        return this.syncTargetLabel(request.target);
+      case "install_skills":
+        return "OpenCode";
+      case "install_tool":
+        return request.tool_id;
+      case "discover_models":
+        return "Configured providers";
+    }
+    return "Unknown";
+  }
+
+  /** English terminal label for a job. Unknown values round-trip
+   *  verbatim; a missing finish means the job is still running. */
+  syncFeedbackFinishLabel(finish: JobFinish | null): string {
+    switch (finish) {
+      case "completed":
+        return "Completed";
+      case "cancelled":
+        return "Cancelled";
+      case "failed":
+        return "Failed";
+      case null:
+        return "In progress";
+      default:
+        return String(finish);
+    }
+  }
+
+  /** Real progress text from the wire counters. No percentage is
+   *  derived when `total` is unknown or zero. */
+  syncFeedbackProgressText(job: JobSnapshot): string {
+    const progress = job.progress;
+    if (!progress) return "";
+    const parts: string[] = [];
+    if (progress.stage) parts.push(progress.stage);
+    if (progress.item) parts.push(progress.item);
+    if (progress.total !== null && progress.total !== undefined) {
+      parts.push(`${progress.processed} of ${progress.total}`);
+    } else {
+      parts.push(`${progress.processed} processed`);
+    }
+    return parts.join(" · ");
+  }
+
+  /** Outcome counts from the actual `JobReport` rows. Skipped rows are
+   *  counted separately from succeeded rows even when `ok` is true
+   *  (the backend contract marks intentional skips as ok). */
+  syncFeedbackOutcomeSummary(): string {
+    const rows = this.jobOutcomeRows();
+    if (rows.length === 0) return "No item outcomes reported.";
+    const skipped = rows.filter((row) => row.action.toLowerCase() === "skipped").length;
+    const failed = rows.filter((row) => !row.ok).length;
+    const succeeded = rows.filter(
+      (row) => row.ok && row.action.toLowerCase() !== "skipped",
+    ).length;
+    const parts: string[] = [];
+    if (succeeded > 0) parts.push(`${succeeded} succeeded`);
+    if (skipped > 0) parts.push(`${skipped} skipped`);
+    if (failed > 0) parts.push(`${failed} failed`);
+    return parts.join(" · ");
   }
 
   /** Render the active job's progress / terminal into a

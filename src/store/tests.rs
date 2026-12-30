@@ -118,6 +118,24 @@ fn paths_reject_empty_home() {
 }
 
 #[test]
+fn home_from_values_prefers_home_then_windows_userprofile() {
+    assert_eq!(
+        home_from_values(Some("/home/u"), Some("C:/Users/u"), true).as_deref(),
+        Some("/home/u")
+    );
+    assert_eq!(
+        home_from_values(None, Some("C:/Users/u"), true).as_deref(),
+        Some("C:/Users/u")
+    );
+    assert_eq!(
+        home_from_values(Some(""), Some("C:/Users/u"), true).as_deref(),
+        Some("C:/Users/u")
+    );
+    assert_eq!(home_from_values(None, Some("C:/Users/u"), false), None);
+    assert_eq!(home_from_values(None, None, true), None);
+}
+
+#[test]
 fn settings_default_canonical_dir_is_local_default() {
     // Without a `with_settings` call the canonical dir is the
     // historical local default. The runtime always re-points it

@@ -121,6 +121,11 @@ pub struct Paths {
     pub settings_file: PathBuf,
 }
 
+fn home_from_values(home: Option<&str>, userprofile: Option<&str>, windows: bool) -> Option<String> {
+    let non_empty = |value: Option<&str>| value.filter(|v| !v.is_empty()).map(str::to_owned);
+    non_empty(home).or_else(|| if windows { non_empty(userprofile) } else { None })
+}
+
 impl Paths {
     /// Resolve paths from explicit env values. `canonical_dir` is
     /// left as the local default `<agenthd_root>/agents`; the caller
@@ -155,10 +160,11 @@ impl Paths {
 
     /// Resolve paths from the current process environment.
     pub fn from_env() -> Result<Self> {
-        Self::resolve(
-            env::var("XDG_CONFIG_HOME").ok().as_deref(),
-            env::var("HOME").ok().as_deref(),
-        )
+        let xdg = env::var("XDG_CONFIG_HOME").ok();
+        let home_env = env::var("HOME").ok();
+        let userprofile = env::var("USERPROFILE").ok();
+        let home = home_from_values(home_env.as_deref(), userprofile.as_deref(), cfg!(windows));
+        Self::resolve(xdg.as_deref(), home.as_deref())
     }
 
     /// Re-point `canonical_dir` at the configured checkout's

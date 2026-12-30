@@ -1,16 +1,11 @@
-// Minimal invoke/listen transport shared by the Tauri desktop
-// window and the loopback web server (src-tauri/src/web.rs).
+// Minimal HTTP/SSE transport for the loopback web server
+// (src-tauri/src/web.rs).
 //
-// Desktop stays on Tauri IPC. A normal browser talks to the same
-// loopback origin: commands are `POST /api/<command>` with the
-// same JSON argument object, and `agenthd-operation` is the
-// `GET /events` SSE stream whose `message` payload is a
-// `CurrentView`.
+// The browser talks to the loopback origin: commands are
+// `POST /api/<command>` with the same JSON argument object, and
+// `agenthd-operation` is the `GET /events` SSE stream whose
+// `message` payload is a `CurrentView`.
 
-import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
-import { listen as tauriListen } from "@tauri-apps/api/event";
-
-/** Same shape as `@tauri-apps/api/event`'s `UnlistenFn`. */
 export type UnlistenFn = () => void;
 
 export interface ListenHooks {
@@ -48,7 +43,7 @@ const instanceHooks = new Set<ListenHooks>();
 const activeStops = new Set<() => void>();
 
 function instanceChangedMessage(current: string): string {
-  return `agenthd-web instance changed (${webInstance ?? "?"} -> ${current}); reload the page`;
+  return `agenthd instance changed (${webInstance ?? "?"} -> ${current}); reload the page`;
 }
 
 function markInstanceMismatch(current: string): string {
@@ -105,10 +100,11 @@ function httpError(body: unknown, fallback: string): unknown {
   return new Error(fallback);
 }
 
-async function webInvoke<T>(
+export async function invoke<T>(
   command: string,
-  args: Record<string, unknown>,
+  args?: Record<string, unknown>,
 ): Promise<T> {
+  const payload = args ?? {};
   if (webInstanceMismatch !== null) {
     throw new WebInstanceChangedError(webInstanceMismatch);
   }
@@ -121,7 +117,7 @@ async function webInvoke<T>(
   const response = await fetch(`/api/${encodeURIComponent(command)}`, {
     method: "POST",
     headers,
-    body: JSON.stringify(args),
+    body: JSON.stringify(payload),
   });
   const responseInstance = response.headers?.get?.(INSTANCE_HEADER) ?? null;
   if (responseInstance !== null) {
@@ -133,8 +129,7 @@ async function webInvoke<T>(
   }
   const text = await response.text();
   const body = parseBody(text);
-  // 400 carries `{ error: string }`; surface the string verbatim
-  // so callers see the same rejection payload as Tauri.
+  // 400 carries `{ error: string }`; surface the string verbatim.
   if (response.status === 400) {
     throw httpError(body, text || "HTTP 400");
   }
@@ -151,17 +146,7 @@ async function webInvoke<T>(
   return body as T;
 }
 
-export function invoke<T>(
-  command: string,
-  args?: Record<string, unknown>,
-): Promise<T> {
-  if (isTauri()) {
-    return tauriInvoke<T>(command, args);
-  }
-  return webInvoke<T>(command, args ?? {});
-}
-
-function webListen<T>(
+function subscribe<T>(
   handler: (event: { payload: T }) => void,
   hooks?: ListenHooks,
 ): Promise<UnlistenFn> {
@@ -236,7 +221,7 @@ function webListen<T>(
         settled = true;
         rejectListen(
           new WebInstanceChangedError(
-            webInstanceMismatch ?? "agenthd-web instance changed; reload the page",
+            webInstanceMismatch ?? "agenthd instance changed; reload the page",
           ),
         );
       }
@@ -345,12 +330,9 @@ function webListen<T>(
 }
 
 export function listen<T>(
-  event: string,
+  _event: string,
   handler: (event: { payload: T }) => void,
   hooks?: ListenHooks,
 ): Promise<UnlistenFn> {
-  if (isTauri()) {
-    return tauriListen<T>(event, handler);
-  }
-  return webListen<T>(handler, hooks);
+  return subscribe<T>(handler, hooks);
 }

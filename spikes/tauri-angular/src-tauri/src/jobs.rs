@@ -12,12 +12,11 @@
 //!
 //! Each consumes a [`agenthd::operation::CancelToken`] and a
 //! progress sink. The D3 work in this module is **only** the
-//! GUI's view: a process-global registry, a Tauri command
+//! GUI's view: a process-global registry, the HTTP/SSE
 //! surface that the frontend can drive, a single "current
 //! view" snapshot (`seq` + `JobSnapshot`) the frontend
 //! reconciles on every change, and an `agenthd-operation`
-//! event the backend emits outside the registry lock to the
-//! `main` window.
+//! event the backend emits outside the registry lock.
 //!
 //! Design rules (the spike does NOT relax any of these):
 //!
@@ -109,9 +108,8 @@
 //!   terminal retention, event-emission shape. The
 //!   fixtures build `Paths` via `Paths::resolve(...)`
 //!   inside a `tempfile::TempDir` — the same pattern every
-//!   other spike test uses — so the unit tests never touch
-//!   `HOME` / `XDG_CONFIG_HOME` and never spawn the Tauri
-//!   runtime. The thread-spawn-failure injection seam
+//!   other spike test uses - so the unit tests never touch
+//!   `HOME` / `XDG_CONFIG_HOME`. The thread-spawn-failure injection seam
 //!   (`OperationRegistry::with_thread_factory`) lets a
 //!   unit test force a `Failed` terminal without
 //!   exhausting real `std::thread::Builder` quotas.
@@ -129,8 +127,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(feature = "desktop")]
-use tauri::{AppHandle, Emitter, EventTarget, Runtime};
 
 /// Emit closure shared across the registry and the
 /// worker threads. `Arc<dyn Fn>` so the worker can take
@@ -144,15 +140,9 @@ pub type EmitFnArc = Arc<dyn Fn(&CurrentView) -> bool + Send + Sync>;
 /// delta) so a single reducer can rebuild the visible state.
 pub const OPERATION_EVENT: &str = "agenthd-operation";
 
-/// Window label the registry's events target. The spike's
-/// frontend runs inside the `main` window; emitting to a
-/// specific label keeps a future second window off the wire.
-pub const MAIN_WINDOW_LABEL: &str = "main";
-
-/// Monotonic-clock fallback for ids when the test runs without
-/// a Tauri runtime. The atomic counter is the source of
-/// truth; the timestamp is only used for the human-readable
-/// `created_at` field.
+/// Monotonic-clock fallback for ids. The atomic counter is the
+/// source of truth; the timestamp is only used for the
+/// human-readable `created_at` field.
 fn now_unix_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -586,11 +576,10 @@ impl RegistryInner {
     }
 }
 
-/// Process-global registry. The Tauri command layer grabs
-/// this once at boot and stores the `Arc` inside the
-/// `tauri::Builder::manage` state. Tests construct their
-/// own `Arc<OperationRegistry>` per test and bypass the
-/// `tauri::Builder` path entirely.
+/// Process-global registry. The HTTP server grabs
+/// this once at boot and stores the `Arc` in its shared
+/// state. Tests construct their own `Arc<OperationRegistry>`
+/// per test and bypass the server wiring entirely.
 pub struct OperationRegistry {
     inner: Mutex<RegistryInner>,
     /// Thread factory used to spawn worker threads. The
@@ -709,10 +698,9 @@ impl OperationRegistry {
         guard.active_id.clone()
     }
 
-    /// Decide whether a `CloseRequested` event should be
-    /// blocked. The `tauri::Builder::on_window_event`
-    /// callback delegates to this method; the decision is
-    /// taken under the registry lock so a race between
+    /// Decide whether a close request should be
+    /// blocked. The close path delegates to this method;
+    /// the decision is taken under the registry lock so a race between
     /// `start_operation` and a user click cannot let the
     /// window go away with the reservation still live.
     /// The window is allowed to close when no long job is
@@ -977,49 +965,16 @@ impl OperationRegistry {
     }
 }
 
-/// Emit closure factory: the production wiring builds a
-/// closure that targets the `main` window via
-/// `AppHandle::emit_to`. Tests build a closure that
-/// always returns `true` so the registry's bookkeeping
-/// is exercised without the IPC layer. The factory is
-/// generic over `R: Runtime` because `AppHandle<R>` is
-/// parameterised by the runtime; the resulting
-/// `EmitFnArc` is not. **The `AppHandle` is required** —
-/// the factory targets a real IPC channel; tests that
-/// want a no-op emit use [`noop_emit_fn`] directly. The
-/// `Option` shape this used to take was a no-op factory
-/// that silently dropped every event; the typed compiler
-/// is the regression guard against re-introducing it.
-#[cfg(feature = "desktop")]
-pub fn production_emit_fn<R: Runtime>(app: AppHandle<R>) -> EmitFnArc {
-    Arc::new(move |view: &CurrentView| {
-        match app.emit_to(
-            EventTarget::labeled(MAIN_WINDOW_LABEL),
-            OPERATION_EVENT,
-            view,
-        ) {
-            Ok(()) => true,
-            Err(e) => {
-                eprintln!(
-                    "agenthd-operation emit failed (seq={}, retaining snapshot): {e}",
-                    view.seq
-                );
-                false
-            }
-        }
-    })
-}
-
 /// Test emit closure factory: always returns `true`. The
 /// registry still installs / publishes / releases under
-/// its lock — only the actual IPC emit is bypassed.
+/// its lock - only the actual transport emit is bypassed.
 pub fn noop_emit_fn() -> EmitFnArc {
     Arc::new(|_view: &CurrentView| true)
 }
 
 /// Load `state.json` for a launch. The lib already pins
 /// the load contract in `State::load`; the helper is
-/// local so the Tauri command layer does not have to know
+/// local so the HTTP command layer does not have to know
 /// which file the registry reads.
 pub(super) fn load_state_for(paths: &agenthd::store::Paths) -> Result<State, OperationError> {
     State::load(&paths.state_file).map_err(|e| OperationError::FailedPreconditions {
@@ -1036,7 +991,7 @@ pub(super) fn load_state_for(paths: &agenthd::store::Paths) -> Result<State, Ope
 /// without holding a reservation.
 ///
 /// **Runtime-path bug (sync / skills).** Pre-fix, the
-/// Tauri command layer called `Paths::from_env()` and
+/// command layer called `Paths::from_env()` and
 /// `State::load` outside the registry's reservation; the
 /// resulting `Paths.canonical_dir` was the default
 /// `<agenthd_root>/agents`, never the configured
@@ -1103,7 +1058,7 @@ pub struct JobContext {
 
 /// Resolve a [`JobContext`] for the given `request`. The
 /// resolver runs AFTER `reserve_and_publish` so a slow /
-/// failing resolve never holds a reservation. The Tauri
+/// failing resolve never holds a reservation. The HTTP
 /// command layer passes `request_resolve_paths_state`
 /// (production: reads env + resolves `Ready` +
 /// `with_settings` + loads state) and the test layer
@@ -1192,7 +1147,7 @@ where
 
 /// Production wrapper: the factory is
 /// `agenthd::store::Paths::from_env()`. The wrapper is
-/// the entry point the Tauri command layer calls; the
+/// the entry point the HTTP command layer calls; the
 /// factory-injected variant exists for the discovery
 /// test seam.
 pub fn production_request_resolve_paths_state(
@@ -1388,10 +1343,10 @@ pub struct LongOutcome {
 /// spawned, so a frontend that wakes up from the
 /// `agenthd-operation` event cannot observe a stale
 /// `latest_snapshot` that misses the running job. The
-/// worker is `std::thread::Builder::spawn` — never
-/// `tokio::spawn`, never a Tauri-managed task — so the
-/// worker is independent of the runtime the rest of the
-/// spike uses. A `Builder::spawn` failure publishes a
+/// worker is `std::thread::Builder::spawn` - never
+/// `tokio::spawn` - so the worker is independent of the
+/// runtime the rest of the server uses. A `Builder::spawn`
+/// failure publishes a
 /// terminal `Failed` snapshot, releases the reservation,
 /// and emits the terminal view so the user sees the
 /// failure.
@@ -2082,11 +2037,11 @@ mod tests {
     //! Unit tests for the registry surface. Every test
     //! builds a `Paths` inside a `tempfile::TempDir` (the
     //! same pattern every other spike test uses) and
-    //! drives the registry directly — no Tauri runtime, no
-    //! real `AppHandle`, no events. The "event was emitted"
-    //! surface is the registry's `latest_snapshot` field;
-    //! a `None` `AppHandle` short-circuits the actual
-    //! emit but the registry state is still updated, so the
+    //! drives the registry directly - no transport runtime,
+    //! no event wiring. The "event was emitted" surface is
+    //! the registry's `latest_snapshot` field; the captured
+    //! emit records events while the registry state is
+    //! still updated, so the
     //! same assertions pin the contract on both the
     //! production path and the test path.
 

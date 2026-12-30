@@ -15,13 +15,14 @@ function fixture(t) {
     mkdirSync(dirname(join(sourceRoot, path)), { recursive: true });
     writeFileSync(join(sourceRoot, path), bytes);
   };
-  for (const path of ["Cargo.lock", "LICENSE", "src/lib.rs", "src/main.rs",
+  for (const path of ["Cargo.lock", "LICENSE", "src/lib.rs",
     "spikes/tauri-angular/package-lock.json", "spikes/tauri-angular/angular.json",
     "spikes/tauri-angular/tsconfig.json", "spikes/tauri-angular/tsconfig.app.json",
     "spikes/tauri-angular/src/index.html", "spikes/tauri-angular/src/main.ts",
-    "spikes/tauri-angular/src-tauri/Cargo.lock", "spikes/tauri-angular/src-tauri/build.rs",
-    "spikes/tauri-angular/src-tauri/tauri.conf.json", "spikes/tauri-angular/src-tauri/src/main.rs",
-    "spikes/tauri-angular/src-tauri/src/lib.rs"]) put(path);
+    "spikes/tauri-angular/scripts/run-web.mjs",
+    "spikes/tauri-angular/src-tauri/Cargo.lock",
+    "spikes/tauri-angular/src-tauri/src/lib.rs", "spikes/tauri-angular/src-tauri/src/jobs.rs",
+    "spikes/tauri-angular/src-tauri/src/web.rs", "spikes/tauri-angular/src-tauri/src/web_main.rs"]) put(path);
   put("Cargo.toml", '[package]\nversion = "0.1.0"\n');
   put("spikes/tauri-angular/src-tauri/Cargo.toml", '[package]\nversion = "0.1.0"\n');
   put("spikes/tauri-angular/package.json", '{"version":"0.1.0"}\n');
@@ -37,7 +38,7 @@ for (const { name, flags, encoded, expected } of [
   { name: "encoded caller flags and spaces", flags: "--cfg ignored_by_cargo", encoded: "--cfg\x1fcaller=\"with spaces\"", expected: ["--cfg", 'caller="with spaces"'] },
   { name: "empty encoded flags retain Cargo precedence", flags: "--cfg ignored_by_cargo", encoded: "", expected: [] },
 ]) {
-  test(`package-arch build exports remap for both binaries: ${name}`, (t) => {
+  test(`package-arch build exports remap for web binary: ${name}`, (t) => {
     const f = fixture(t);
     const srcdir = join(f.base, "build sources with spaces");
     const bin = join(f.base, "fake-bin");
@@ -59,9 +60,8 @@ appendFileSync(process.env.CAPTURE, JSON.stringify({ args: process.argv.slice(2)
     if (encoded !== undefined) env.CARGO_ENCODED_RUSTFLAGS = encoded;
     execFileSync("bash", ["-e", "-c", 'source "$1"; srcdir="$2"; build', "fixture", join(f.sourceRoot, "packaging/arch/PKGBUILD.in"), srcdir], { env });
     const calls = readFileSync(capture, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-    assert.equal(calls.length, 2);
-    assert.deepEqual(calls[0].args, ["build", "--release", "--locked", "--bin", "agenthd"]);
-    assert.deepEqual(calls[1].args, ["build", "--release", "--locked", "--manifest-path", "spikes/tauri-angular/src-tauri/Cargo.toml", "--bin", "agenthd-gui", "--features", "custom-protocol"]);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].args, ["build", "--release", "--locked", "--manifest-path", "spikes/tauri-angular/src-tauri/Cargo.toml", "--bin", "agenthd"]);
     for (const call of calls) {
       assert.deepEqual(call.flags, [...expected, `--remap-path-prefix=${srcdir}=/usr/src/debug/agenthd`]);
       assert.equal(call.plain, flags);
@@ -145,6 +145,7 @@ test("package-arch deterministic archive, actual SHA256, changed-source hash and
   assert.equal(readFileSync(first.artifacts[2], "utf8"), `${actual}  agenthd-0.1.0.tar.gz\n`);
   const recipe = readFileSync(first.artifacts[1], "utf8");
   assert.ok(recipe.includes(`sha256sums=('${actual}')`));
+  assert.ok(recipe.includes("pkgrel=2"));
   assert.ok(!recipe.includes("SKIP") && !recipe.includes("@SOURCE_SHA256@"));
   execFileSync("bash", ["-n", first.artifacts[1]]);
   f.put("src/lib.rs", "changed source\n");

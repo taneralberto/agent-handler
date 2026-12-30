@@ -2,21 +2,19 @@
 //
 // Component-state tests for the D3 long-job GUI reducer.
 // Tests the wire-shape contract and the reducer's
-// ordering rules WITHOUT booting Angular, Tauri IPC, or
+// ordering rules WITHOUT booting Angular, HTTP/SSE transport, or
 // the DOM. The component source is the real TS file;
 // the test harness transpiles it via
 // `typescript.transpileModule` and runs the transpiled
 // output inside a `node:vm` script with a stubbed
-// `@angular/core` / `@tauri-apps/api/core` /
-// `@tauri-apps/api/event` set of modules so the imports
-// resolve. The DTO helper (`./src/app/editor-dto.ts`)
+// `@angular/core` module and an injected invoke/listen
+// boundary so the imports resolve. The DTO helper (`./src/app/editor-dto.ts`)
 // is the ACTUAL file, transpiled and re-exported — no
 // mock, no copy. The same applies to the component:
 // the `AppComponent` class is the production class
 // with its production reducer; the harness only
-// controls the imports the reducer depends on
-// (`@tauri-apps/api/core.invoke`,
-// `@tauri-apps/api/event.listen`, `@angular/core.signal`).
+// controls the boundary the reducer depends on
+// (the injected invoke/listen and `@angular/core.signal`).
 //
 // Run via:
 //   node --experimental-strip-types --no-warnings --test \
@@ -45,10 +43,6 @@ const COMPONENT_TS = readFileSync(
 );
 const DTO_TS = readFileSync(
   resolvePath(__dirname, "src/app/editor-dto.ts"),
-  "utf8",
-);
-const TRANSPORT_TS = readFileSync(
-  resolvePath(__dirname, "src/app/transport.ts"),
   "utf8",
 );
 
@@ -132,7 +126,7 @@ class DeferredInvoke {
     this.planDefault = emptyPlan;
   }
   /** Install the controller into a `vm.Context` as
-   *  the `@tauri-apps/api/core` module's `invoke`
+   *  the injected `invoke` boundary
    *  export. The harness builds a stub module that
    *  exposes `invoke` as a function. */
   install() {
@@ -282,7 +276,7 @@ class DeferredInvoke {
   }
 }
 
-/** Deferred controller for `listen`. The Tauri
+/** Deferred controller for `listen`. The transport
  *  `listen()` returns an `UnlistenFn`; the harness
  *  captures the unlisten so a test can simulate
  *  late-cleanup (the listener resolves after
@@ -376,8 +370,7 @@ class DeferredListen {
  *  `AppComponent` class and the DTO helpers as a
  *  plain object. The component is a real production
  *  class; the harness only controls the imports the
- *  reducer depends on (`@tauri-apps/api/core.invoke`,
- *  `@tauri-apps/api/event.listen`,
+ *  reducer depends on (the injected `invoke`/`listen` boundary,
  *  `@angular/core.signal`).
  *
  *  `vm.SourceTextModule` is experimental and behind a
@@ -388,9 +381,8 @@ class DeferredListen {
  *  statements to read the DTO from a local variable
  *  the harness sets in the same closure. */
 async function loadHarness({ invoke, listen }) {
-  // Transpile the DTO, transport and component sources.
+  // Transpile the DTO and component sources.
   const dtoJs = transpile(DTO_TS, "editor-dto.ts");
-  const transportJs = transpile(TRANSPORT_TS, "transport.ts");
   const componentJs = transpile(COMPONENT_TS, "app.component.ts");
 
   // The harness's `signal` is a minimal stub. The
@@ -480,23 +472,19 @@ async function loadHarness({ invoke, listen }) {
     const DragDropModule = [];
     `;
 
-  // The Tauri stubs read from the harness's
-  // `globalThis` so the test can swap the
-  // implementations per-test. The deferred
-  // controllers expose `invoke` and `listen` as
-  // methods on a single object the harness binds to
-  // `__harnessInvoke` / `__harnessListen` before
-  // evaluating the script.
-  const tauriCoreStub = `
-    const tauriInvoke = async function(command, args) {
-      return await globalThis.__harnessInvoke(command, args);
-    };
-    const isTauri = function() { return true; };
-    `;
-  const tauriEventStub = `
-    const tauriListen = async function(name, handler) {
-      return await globalThis.__harnessListen(name, handler);
-    };
+  // The harness injects the HTTP/SSE transport boundary directly so
+  // tests can drive invoke/listen with deferred controllers. The
+  // production transport is covered by transport.test.mjs.
+  const transportStub = `
+    function invoke(command, args) {
+      return globalThis.__harnessInvoke(command, args);
+    }
+    function listen(name, handler) {
+      return globalThis.__harnessListen(name, handler);
+    }
+    function isWebInstanceChangedError(e) {
+      return !!(e && typeof e === "object" && e.name === "WebInstanceChangedError");
+    }
     `;
 
   // Strip the component's import statements (the
@@ -504,9 +492,6 @@ async function loadHarness({ invoke, listen }) {
   // closure; ESM `import` is not available in
   // `vm.runInContext`).
   const dtoNoImports = dtoJs
-    .replace(/^import .*?;\s*$/gm, "")
-    .replace(/^export\s+/gm, "");
-  const transportNoImports = transportJs
     .replace(/^import .*?;\s*$/gm, "")
     .replace(/^export\s+/gm, "");
   const componentNoImports = componentJs
@@ -521,10 +506,8 @@ async function loadHarness({ invoke, listen }) {
   const bootstrap = `
     "use strict";
     ${angularCoreStub}
-    ${tauriCoreStub}
-    ${tauriEventStub}
+    ${transportStub}
     ${dtoNoImports}
-    ${transportNoImports}
     ${componentNoImports}
     return {
       deepCopyDto,
@@ -3983,6 +3966,504 @@ test("operation-plan RefreshAll destroyed before Settings reply never starts lat
   assert.equal(harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan").length, 0);
 });
 
+function planRowForStatus(status) {
+  return {
+    name: status.replace(/\W+/g, "-"),
+    status,
+    source_path: "/configured/source",
+    target_path: "/actual/target",
+    source_hash: "source-hash",
+    target_hash: "target-hash",
+    owned_hash: "owned-hash",
+    reason: null,
+  };
+}
+
+test("operation-plan states: clear English labels, per-group summary and no false positives", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  // Real wire labels map to distinct states; unknown labels never count as synced/pending.
+  assert.deepEqual(plain(component.planRowStatus("up to date")), { label: "Synced", state: "synced" });
+  assert.deepEqual(plain(component.planRowStatus("not installed")), { label: "Pending install", state: "pending" });
+  assert.deepEqual(plain(component.planRowStatus("update available")), { label: "Update available", state: "pending" });
+  assert.deepEqual(plain(component.planRowStatus("conflict")), { label: "Conflict", state: "conflict" });
+  assert.deepEqual(plain(component.planRowStatus("preserve modified")), { label: "Preserved (modified)", state: "preserved" });
+  assert.deepEqual(plain(component.planRowStatus("unowned")), { label: "Unavailable (unowned)", state: "unavailable" });
+  assert.deepEqual(plain(component.planRowStatus("install")), { label: "Pending install", state: "pending" });
+  assert.deepEqual(plain(component.planRowStatus("adopt")), { label: "Pending adopt", state: "pending" });
+  assert.deepEqual(plain(component.planRowStatus("update")), { label: "Pending update", state: "pending" });
+  assert.deepEqual(plain(component.planRowStatus("remove")), { label: "Pending removal", state: "pending" });
+  assert.deepEqual(plain(component.planRowStatus("ghost")), { label: "Pending cleanup", state: "pending" });
+  assert.deepEqual(plain(component.planRowStatus("root label verbatim")), { label: "Unavailable", state: "unavailable" });
+
+  const planOf = (rows) => ({
+    kind: "sync_agents",
+    checkout_path: "/configured",
+    rows,
+  });
+  component.plans.set({
+    opencode: {
+      plan: planOf([planRowForStatus("up to date"), planRowForStatus("up to date"), planRowForStatus("update available")]),
+      error: null,
+      loading: false,
+    },
+    pi: {
+      plan: planOf([planRowForStatus("conflict"), planRowForStatus("up to date")]),
+      error: null,
+      loading: false,
+    },
+    skills: {
+      plan: { kind: "install_skills", checkout_path: "/configured", rows: [planRowForStatus("install"), planRowForStatus("ghost")] },
+      error: null,
+      loading: false,
+    },
+  });
+  assert.deepEqual(plain(component.planGroupStatus("opencode")), {
+    label: "Pending",
+    tone: "warning",
+    summary: "2 synced · 1 pending",
+  });
+  assert.deepEqual(plain(component.planGroupStatus("pi")), {
+    label: "Conflicts",
+    tone: "warning",
+    summary: "1 synced · 1 conflict",
+  });
+  assert.deepEqual(plain(component.planGroupStatus("skills")), {
+    label: "Pending",
+    tone: "warning",
+    summary: "2 pending",
+  });
+
+  // An unknown-only snapshot is unavailable, not synced or pending.
+  component.plans.set({
+    opencode: { plan: planOf([planRowForStatus("root label verbatim")]), error: null, loading: false },
+    pi: { plan: planOf([]), error: null, loading: false },
+    skills: { plan: null, error: null, loading: false },
+  });
+  assert.deepEqual(plain(component.planGroupStatus("opencode")), {
+    label: "Unavailable",
+    tone: "muted",
+    summary: "1 unavailable",
+  });
+  assert.deepEqual(plain(component.planGroupStatus("pi")), {
+    label: "Empty",
+    tone: "muted",
+    summary: "No rows.",
+  });
+  assert.deepEqual(plain(component.planGroupStatus("skills")), {
+    label: "Unavailable",
+    tone: "muted",
+    summary: "Plan not loaded.",
+  });
+
+  // Retained snapshot + error is stale; loading-without-snapshot is loading.
+  component.plans.set({
+    opencode: { plan: planOf([planRowForStatus("up to date")]), error: null, loading: false },
+    pi: { plan: null, error: null, loading: true },
+    skills: { plan: null, error: "state is malformed", loading: false },
+  });
+  component.plans.update((views) => ({
+    ...views,
+    opencode: { ...views.opencode, error: "refresh failed" },
+  }));
+  assert.deepEqual(plain(component.planGroupStatus("opencode")), {
+    label: "Stale",
+    tone: "warning",
+    summary: "1 synced",
+  });
+  assert.deepEqual(plain(component.planGroupStatus("pi")), {
+    label: "Loading",
+    tone: "muted",
+    summary: "Reading current plan…",
+  });
+  assert.deepEqual(plain(component.planGroupStatus("skills")), {
+    label: "Error",
+    tone: "danger",
+    summary: "Plan unavailable.",
+  });
+  component.ngOnDestroy();
+});
+
+test("static-template: plan rows expose group summaries and hide paths/hashes in closed accessible disclosures", () => {
+  const html = readFileSync(
+    resolvePath(__dirname, "src/app/app.component.html"),
+    "utf8",
+  );
+  assert.ok(html.includes("planGroupStatus(entry.id)"), "group summary badge must be rendered");
+  assert.ok(html.includes("planRowStatus(row.status)"), "row state must use the mapper");
+  const rowStart = html.indexOf('class="item-row plan-row"');
+  const rowEnd = html.indexOf("</li>", rowStart);
+  assert.ok(rowStart > 0 && rowEnd > rowStart, "plan row template must exist");
+  const row = html.slice(rowStart, rowEnd);
+  assert.ok(row.includes("<details"), "row details must use a disclosure");
+  assert.match(row, /<summary[^>]*>Details for \{\{ row\.name \}\}: paths and hashes<\/summary>/);
+  assert.equal(/<details[^>]*\bopen\b/.test(row), false, "row disclosures start closed");
+  const detailsIdx = row.indexOf("<details");
+  for (const field of [
+    "row.source_path",
+    "row.target_path",
+    "row.source_hash",
+    "row.target_hash",
+    "row.owned_hash",
+  ]) {
+    assert.ok(row.includes(field), `row must render ${field}`);
+    assert.ok(row.indexOf(field) > detailsIdx, `${field} must stay inside the disclosure`);
+  }
+  const checkoutIdx = html.indexOf("plan.checkout_path");
+  const checkoutDetails = html.lastIndexOf("<details", checkoutIdx);
+  assert.ok(checkoutDetails > 0, "checkout path must sit in a disclosure");
+  assert.ok(html.indexOf("<summary>Checkout path</summary>", checkoutDetails) > 0);
+  assert.equal(/<details[^>]*\bopen\b/.test(html.slice(checkoutDetails, checkoutIdx)), false, "checkout disclosure starts closed");
+});
+
+test("sync feedback: real destination/progress/outcome state without invented percentages", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  harness.invokeCtrl.enqueue("op_current", () => view("0", null));
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/x" },
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+  await component.ngOnInit();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(component.syncFeedbackVisible(), false);
+  // Pending start shows the captured request/destination before any job snapshot.
+  harness.invokeCtrl.enqueue("op_start", () => new Promise(() => {}));
+  await component.startSyncAgents("pi");
+  assert.equal(component.syncFeedbackPending(), null, "arming confirmation is not activity");
+  const pendingStart = component.startSyncAgents("pi");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(component.startPending(), true);
+  assert.equal(component.syncFeedbackVisible(), true);
+  assert.equal(component.operationFeedbackLabel(component.syncFeedbackPending().kind), "Sync agents");
+  assert.equal(component.operationDestinationLabel(component.syncFeedbackPending()), "Pi");
+  assert.equal(component.syncTargetLabel("opencode"), "OpenCode");
+
+  // A running snapshot takes over the pending hint as soon as its id differs.
+  harness.listenCtrl.fire(
+    "agenthd-operation",
+    view("1", snapshot({
+      id: "job-sync",
+      request: { kind: "sync_agents", target: "opencode" },
+      phase: "running",
+      progress: { stage: "applying", item: "scout", processed: 2, total: null },
+    })),
+  );
+  await new Promise((r) => setImmediate(r));
+  assert.equal(component.syncFeedbackPending(), null);
+  const running = component.syncFeedbackJob();
+  assert.equal(component.operationDestinationLabel(running.request), "OpenCode");
+  assert.equal(component.syncFeedbackProgressText(running), "applying · scout · 2 processed");
+  assert.equal(component.syncFeedbackProgressText(running).includes("%"), false);
+  assert.equal(component.syncFeedbackFinishLabel(null), "In progress");
+  // Known total reports counts, still no percentage.
+  const known = snapshot({
+    id: "job-sync",
+    request: { kind: "sync_agents", target: "opencode" },
+    phase: "running",
+    progress: { stage: "applying", item: null, processed: 3, total: 5 },
+  });
+  assert.equal(component.syncFeedbackProgressText(known), "applying · 3 of 5");
+  assert.equal(component.syncFeedbackProgressText(known).includes("%"), false);
+
+  // Terminal result keeps the real report rows; skipped ok rows are not successes.
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/x" },
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+  harness.invokeCtrl.enqueue("tool_catalog_status", () => ({ rows: [] }));
+  harness.invokeCtrl.enqueue("permission_keys", () => ({ keys: [] }));
+  const outcomes = [
+    { name: "scout", action: "installed", detail: "wrote 1 file", ok: true },
+    { name: "worker", action: "skipped", detail: "conflict", ok: true },
+    { name: "broken", action: "error", detail: "fs error", ok: false },
+  ];
+  harness.listenCtrl.fire(
+    "agenthd-operation",
+    view("2", snapshot({
+      id: "job-sync",
+      request: { kind: "sync_agents", target: "opencode" },
+      phase: "finished",
+      finish: "failed",
+      error: "one item failed",
+      report: { kind: "sync_agents", outcomes },
+    })),
+  );
+  await new Promise((r) => setImmediate(r));
+  assert.equal(component.syncFeedbackFinishLabel(component.syncFeedbackJob().finish), "Failed");
+  assert.equal(component.syncFeedbackOutcomeSummary(), "1 succeeded · 1 skipped · 1 failed");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.jobOutcomeRows())),
+    outcomes,
+  );
+  assert.equal(component.syncFeedbackJob().error, "one item failed");
+  assert.equal(component.syncFeedbackFinishLabel("cancelled"), "Cancelled");
+  assert.equal(component.syncFeedbackFinishLabel("completed"), "Completed");
+  assert.equal(component.operationDestinationLabel({ kind: "install_skills" }), "OpenCode");
+  component.ngOnDestroy();
+});
+
+test("static-template: sync confirmation and activity feedback are clear and accessible", () => {
+  const html = readFileSync(
+    resolvePath(__dirname, "src/app/app.component.html"),
+    "utf8",
+  );
+  assert.ok(html.includes('id="sync-confirm-hint"'));
+  assert.ok(html.includes("role=\"status\" aria-live=\"polite\""), "sync feedback must be announced");
+  assert.ok(html.includes("[attr.aria-describedby]=\"syncConfirmArmed() === 'opencode' ? 'sync-confirm-hint' : null\""));
+  assert.ok(html.includes("Confirm sync to {{ syncTargetLabel(armed) }}"));
+  assert.ok(html.includes("aria-label=\"Sync activity and result\""));
+  assert.ok(html.includes("syncFeedbackVisible()"));
+  assert.ok(html.includes("syncFeedbackPending()"));
+  assert.ok(html.includes("syncFeedbackJob()"));
+  assert.ok(html.includes("syncFeedbackOutcomeSummary()"));
+  assert.ok(html.includes("jobOutcomeRows()"));
+  assert.ok(html.includes("sync-spinner"), "running state must show an activity indicator");
+  assert.equal(html.includes("%"), false, "no percentage may be invented");
+  const feedbackStart = html.indexOf('class="sync-feedback"');
+  const feedbackEnd = html.indexOf("</section>", feedbackStart);
+  const feedback = html.slice(feedbackStart, feedbackEnd);
+  assert.ok(feedback.includes("@if (job.finish === 'failed' && job.error)"));
+  assert.ok(feedback.includes('role="alert"'), "failed job detail must keep alert semantics");
+  assert.ok(feedback.includes("@for (row of jobOutcomeRows(); track row.name)"), "real outcome rows must render");
+  assert.ok(feedback.includes("row.action") && feedback.includes("row.detail"), "outcome action/detail must render verbatim");
+  assert.ok(feedback.includes("@else if (syncFeedbackError(); as failure)"), "attempt error branch must exist");
+  assert.ok(feedback.includes("{{ failure.message }}") && feedback.includes("operationDestinationLabel(failure.request)"));
+});
+
+test("sync feedback P1: rejected start clears Starting, hides old success, blocks during recovery, retry shows new snapshot", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  harness.invokeCtrl.enqueue("op_current", () => view("0", null));
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x", status: { kind: "ready", checkout_path: "/x" },
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+  await component.ngOnInit();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // Previous successful result shown in the Sync panel.
+  const oldOutcomes = [{ name: "old", action: "installed", detail: "ok", ok: true }];
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x", status: { kind: "ready", checkout_path: "/x" },
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+  harness.invokeCtrl.enqueue("tool_catalog_status", () => ({ rows: [] }));
+  harness.invokeCtrl.enqueue("permission_keys", () => ({ keys: [] }));
+  const oldJob = snapshot({
+    id: "job-OLD",
+    request: { kind: "sync_agents", target: "opencode" },
+    phase: "finished",
+    finish: "completed",
+    report: { kind: "sync_agents", outcomes: oldOutcomes },
+  });
+  harness.listenCtrl.fire("agenthd-operation", view("1", oldJob));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(component.syncFeedbackJob().id, "job-OLD");
+
+  // New attempt: op_start rejects while the recovery op_current is pending.
+  harness.invokeCtrl.enqueue("op_start", () => new Promise(() => {}));
+  harness.invokeCtrl.enqueue("op_current", () => new Promise(() => {}));
+  await component.startSyncAgents("opencode");
+  assert.equal(component.syncFeedbackPending(), null, "arming alone is not activity");
+  const rejectedStart = component.startSyncAgents("opencode");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(component.startPending(), true);
+  assert.equal(component.syncFeedbackPending().kind, "sync_agents");
+  assert.equal(component.syncFeedbackJob(), null, "previous success is hidden while retrying");
+  assert.ok(harness.invokeCtrl.rejectPending(
+    (c) => c.command === "op_start",
+    { kind: "spawn", message: "IPC lost" },
+  ));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(component.startPending(), true, "recovery must keep blocking new starts");
+  assert.equal(component.syncFeedbackPending(), null, "Starting must disappear on rejection");
+  assert.equal(component.syncFeedbackJob(), null, "previous success stays hidden after rejection");
+  assert.match(component.jobError() ?? "", /IPC lost/);
+  assert.match(component.syncFeedbackError()?.message ?? "", /IPC lost/);
+  assert.equal(component.syncFeedbackVisible(), true, "attempt error replaces Starting");
+
+  // A click during recovery stays refused and preserves the attempt error.
+  await component.startSyncAgents("opencode");
+  await component.startSyncAgents("opencode");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(harness.invokeCtrl.recorder.filter((c) => c.command === "op_start").length, 1);
+  assert.match(component.syncFeedbackError()?.message ?? "", /IPC lost/);
+
+  // Recovery op_current succeeds with the previous successful job snapshot:
+  // it must still not be presented as the new result.
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x", status: { kind: "ready", checkout_path: "/x" },
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+  harness.invokeCtrl.enqueue("tool_catalog_status", () => ({ rows: [] }));
+  harness.invokeCtrl.enqueue("permission_keys", () => ({ keys: [] }));
+  assert.ok(harness.invokeCtrl.resolvePending(
+    (c) => c.command === "op_current",
+    view("2", oldJob),
+  ));
+  await rejectedStart;
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(component.startPending(), false);
+  assert.equal(component.busy(), false);
+  assert.equal(component.mutationsEnabled(), true);
+  assert.equal(component.syncFeedbackJob(), null, "old success is not a new result");
+  assert.match(component.syncFeedbackError()?.message ?? "", /IPC lost/);
+
+  // Retry: the previous start-attempt error clears on the new attempt.
+  harness.invokeCtrl.enqueue("op_start", () => new Promise(() => {}));
+  await component.startSyncAgents("opencode");
+  assert.match(component.jobError() ?? "", /IPC lost/, "arming alone does not clear the error");
+  const retryStart = component.startSyncAgents("opencode");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(component.jobError(), null, "previous start error clears on retry");
+  assert.equal(component.syncFeedbackError(), null);
+  assert.equal(component.syncFeedbackPending().kind, "sync_agents");
+  assert.equal(component.syncFeedbackJob(), null);
+
+  // A new snapshot arriving before op_start resolves takes priority over Starting.
+  const newOutcomes = [{ name: "new", action: "installed", detail: "ok", ok: true }];
+  harness.listenCtrl.fire("agenthd-operation", view("3", snapshot({
+    id: "job-NEW",
+    request: { kind: "sync_agents", target: "opencode" },
+    phase: "running",
+    progress: { stage: "applying", item: "new", processed: 1, total: 2 },
+  })));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(component.syncFeedbackPending(), null, "new snapshot takes priority over Starting");
+  assert.equal(component.syncFeedbackJob().id, "job-NEW");
+
+  // The late op_start reply lands the real terminal result of the new job.
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x", status: { kind: "ready", checkout_path: "/x" },
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+  harness.invokeCtrl.enqueue("tool_catalog_status", () => ({ rows: [] }));
+  harness.invokeCtrl.enqueue("permission_keys", () => ({ keys: [] }));
+  const newTerminal = snapshot({
+    id: "job-NEW",
+    request: { kind: "sync_agents", target: "opencode" },
+    phase: "finished",
+    finish: "completed",
+    report: { kind: "sync_agents", outcomes: newOutcomes },
+  });
+  assert.ok(harness.invokeCtrl.resolvePending(
+    (c) => c.command === "op_start",
+    { job_id: "job-NEW", view: view("4", newTerminal) },
+  ));
+  await retryStart;
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(component.startPending(), false);
+  assert.equal(component.syncFeedbackPending(), null);
+  assert.equal(component.syncFeedbackJob().id, "job-NEW");
+  assert.equal(component.syncFeedbackJob().finish, "completed");
+  assert.equal(component.syncFeedbackError(), null);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.jobOutcomeRows())),
+    newOutcomes,
+  );
+  component.ngOnDestroy();
+});
+
+test("sync feedback P1: new snapshot during rejection recovery takes priority over attempt error", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  harness.invokeCtrl.enqueue("op_current", () => view("0", null));
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x", status: { kind: "ready", checkout_path: "/x" },
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+  await component.ngOnInit();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  harness.invokeCtrl.enqueue("op_start", () => new Promise(() => {}));
+  harness.invokeCtrl.enqueue("op_current", () => new Promise(() => {}));
+  await component.startSyncAgents("opencode");
+  const start = component.startSyncAgents("opencode");
+  await new Promise((r) => setImmediate(r));
+  assert.ok(harness.invokeCtrl.rejectPending(
+    (c) => c.command === "op_start",
+    { kind: "spawn", message: "IPC lost" },
+  ));
+  await new Promise((r) => setImmediate(r));
+  assert.match(component.syncFeedbackError()?.message ?? "", /IPC lost/);
+
+  // A genuinely new job snapshot arrives while recovery is still pending.
+  harness.listenCtrl.fire("agenthd-operation", view("2", snapshot({
+    id: "job-NEW",
+    request: { kind: "sync_agents", target: "opencode" },
+    phase: "running",
+  })));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(component.syncFeedbackPending(), null);
+  assert.equal(component.syncFeedbackJob().id, "job-NEW");
+  assert.equal(component.syncFeedbackError(), null, "new snapshot supersedes the attempt error");
+
+  // Recovery echoes the previous successful snapshot (stale seq): ignored.
+  assert.ok(harness.invokeCtrl.resolvePending(
+    (c) => c.command === "op_current",
+    view("1", snapshot({
+      id: "job-OLD",
+      request: { kind: "sync_agents", target: "opencode" },
+      phase: "finished",
+      finish: "completed",
+    })),
+  ));
+  await start;
+  await new Promise((r) => setImmediate(r));
+  assert.equal(component.startPending(), false);
+  assert.equal(component.syncFeedbackJob().id, "job-NEW");
+  assert.match(component.jobError() ?? "", /IPC lost/, "contextual rejection alert stays available");
+  component.ngOnDestroy();
+});
+
+test("sync feedback P1: retry clears its own error without removing foreign cancel/status errors", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  harness.invokeCtrl.enqueue("op_current", () => view("0", null));
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x", status: { kind: "ready", checkout_path: "/x" },
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+  await component.ngOnInit();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  // Rejected start, clean recovery.
+  harness.invokeCtrl.enqueue("op_start", () => { throw { kind: "spawn", message: "IPC lost" }; });
+  harness.invokeCtrl.enqueue("op_current", () => view("0", null));
+  await component.startSyncAgents("opencode");
+  await component.startSyncAgents("opencode");
+  await new Promise((r) => setImmediate(r));
+  assert.match(component.syncFeedbackError()?.message ?? "", /IPC lost/);
+
+  // A foreign status-refresh failure replaces jobError with its own error.
+  harness.invokeCtrl.enqueue("op_current", () => { throw new Error("status unreachable"); });
+  await component.refreshJobStatus();
+  assert.equal(component.jobError(), "status unreachable");
+
+  // Retry start: its own attempt error clears, the foreign status error stays.
+  harness.invokeCtrl.enqueue("op_start", () => ({
+    job_id: "job-RETRY",
+    view: view("1", snapshot({
+      id: "job-RETRY",
+      request: { kind: "sync_agents", target: "opencode" },
+      phase: "running",
+    })),
+  }));
+  await component.startSyncAgents("opencode");
+  await component.startSyncAgents("opencode");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(component.syncFeedbackError(), null, "own start-attempt error cleared");
+  assert.equal(component.jobError(), "status unreachable", "foreign status error preserved");
+  assert.equal(component.syncFeedbackJob().id, "job-RETRY");
+  component.ngOnDestroy();
+});
+
 // ===========================================================================
 // View navigation. The sidebar introduces a single readonly
 // `activeView` signal driven by `setView`. Navigation must:
@@ -4021,7 +4502,7 @@ test("view navigation: setView flips readonly signal without IPC", async () => {
   // setView flips the signal.
   component.setView("sync");
   assert.equal(component.activeView(), "sync");
-  assert.equal(component.activeViewTitle(), "Sync & Plans");
+  assert.equal(component.activeViewTitle(), "Sync");
   component.setView("tools");
   assert.equal(component.activeViewTitle(), "Tools");
   component.setView("models");
@@ -4322,6 +4803,62 @@ test("static-a11y: permission <select> inside editor has a key-specific aria-lab
   assert.ok(block.includes('value="ask"'));
   assert.ok(block.includes('value="deny"'));
   assert.ok(block.includes('value="(unset)"'));
+});
+
+test("static-template: permissions is a closed native disclosure with real count, open indicator and compact bounded styles", () => {
+  const html = readFileSync(
+    resolvePath(__dirname, "src/app/app.component.html"),
+    "utf8",
+  );
+  const css = readFileSync(
+    resolvePath(__dirname, "src/app/app.component.css"),
+    "utf8",
+  );
+  const sharedCss = readFileSync(
+    resolvePath(__dirname, "src/styles.css"),
+    "utf8",
+  );
+  const start = html.indexOf('<div class="permissions">');
+  const detailsEnd = html.indexOf("</details>", start);
+  assert.ok(start > 0 && detailsEnd > start, "permissions disclosure must exist");
+  const block = html.slice(start, detailsEnd);
+
+  // Native <details> is closed by default (no `open` attribute) and exposes
+  // its state to assistive tech without custom ARIA.
+  const detailsTag = block.match(/<details\b[^>]*>/)?.[0] ?? "";
+  assert.match(detailsTag, /class="perm-disclosure"/);
+  assert.equal(/\sopen(?:\s|=|>)/.test(detailsTag), false,
+    "permissions disclosure must be closed by default");
+  const summary = block.match(/<summary\b[^>]*>[\s\S]*?<\/summary>/)?.[0] ?? "";
+  assert.ok(summary.includes(">Permissions</span>"),
+    "summary must use the visible Permissions label");
+  assert.ok(summary.includes("{{ editPermissionKeys().length }}"),
+    "summary counter must show the real number of draft permission keys");
+  assert.match(summary, /class="perm-chevron"[\s\S]*aria-hidden="true"/,
+    "summary must include a decorative open indicator");
+
+  // Existing permission actions, labels, values and lock conditions remain.
+  assert.ok(block.includes("@for (key of editPermissionKeys(); track key)"));
+  assert.ok(block.includes("[value]=\"d.permissions[key] || 'ask'\""));
+  assert.ok(block.includes("(change)=\"onEditPermissionChange(key, $any($event.target).value)\""));
+  assert.ok(block.includes("[attr.aria-label]=\"'Permission mode for ' + key\""));
+  assert.ok(block.includes("(click)=\"removePermissionKey(key)\""));
+  assert.ok(block.includes("[attr.aria-label]=\"'Remove permission ' + key\""));
+  assert.ok(block.includes('data-tooltip="Remove permission key"'));
+  assert.ok(block.includes("<label for=\"edit-agent-add-key\">add key:</label>"));
+  assert.ok(block.includes("(change)=\"addPermissionKey($any($event.target).value); $any($event.target).value = ''\""));
+  assert.ok(block.includes("[disabled]=\"editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()\""));
+  assert.ok(block.includes("availableKnownPermissionKeys().length === 0"));
+  for (const value of ["allow", "ask", "deny", "(unset)"]) {
+    assert.ok(block.includes(`value="${value}"`));
+  }
+
+  // Compact, bounded styles with a visible focus ring and wrapping long keys.
+  assert.match(css, /\.permissions \.perm-row\s*\{[\s\S]*?grid-template-columns:\s*minmax\(0,\s*1fr\) auto auto/);
+  assert.match(css, /\.permissions \.perm-add\s*\{[\s\S]*?flex-wrap:\s*wrap/);
+  assert.match(css, /\.permissions :focus-visible\s*\{[\s\S]*?outline:\s*2px solid var\(--accent\)/);
+  assert.match(css, /\.permissions \.perm-disclosure\[open\] \.perm-chevron\s*\{[\s\S]*?transform:\s*rotate\(180deg\)/);
+  assert.match(sharedCss, /\.perm-key\s*\{[\s\S]*?overflow-wrap:\s*anywhere/);
 });
 
 test("static-a11y: primary button background pair clears WCAG AA 4.5 with white text", () => {
@@ -5534,7 +6071,7 @@ test("discardEditor: non-dirty editor closes on Escape without confirmation", as
   assert.equal(component.editing(), null);
 });
 
-test("editorTitle: New agent when original_name is null, Edit agent otherwise", async () => {
+test("editorTitle: New agent for new drafts, agent name only for existing agents", async () => {
   const harness = await setup();
   const component = newComponent(harness);
   // No context yet: the helper returns the safe
@@ -5570,7 +6107,17 @@ test("editorTitle: New agent when original_name is null, Edit agent otherwise", 
     }),
   );
   await component.openEditor("scout");
-  assert.equal(component.editorTitle(), "Edit agent");
+  assert.equal(component.editorTitle(), "scout");
+  // The title follows the draft rename without repeating the name separately.
+  component.onEditName("renamed");
+  assert.equal(component.editorTitle(), "renamed");
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  const titleStart = html.indexOf('id="editor-dialog-title"');
+  const titleEnd = html.indexOf("</h3>", titleStart);
+  const titleBlock = html.slice(titleStart, titleEnd);
+  assert.ok(titleBlock.includes("editorTitle()"));
+  assert.equal(titleBlock.includes("d.name"), false, "editor title must not duplicate the agent name");
+  assert.ok(titleBlock.includes("isEditDirty()"), "dirty marker must remain in the title");
 });
 
 test("discoverModels: terminal does not overwrite draft model", async () => {
@@ -7173,7 +7720,7 @@ test("instance-restart: blocks actions and preserves the open draft until explic
   assert.equal(component.editDraft().prompt, "draft kept");
   assert.equal(component.activeJob(), true);
 
-  component["markReloadRequired"]("agenthd-web instance changed (old -> new); reload the page");
+  component["markReloadRequired"]("agenthd instance changed (old -> new); reload the page");
   assert.match(component.reloadRequired(), /instance changed/);
   assert.equal(component.mutationsEnabled(), false);
   assert.equal(component.streamHealthy(), false);

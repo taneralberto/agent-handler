@@ -10,7 +10,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -20,6 +20,7 @@ import {
   buildPlan,
   main,
   run,
+  installWebAssets,
   HELP_TEXT,
 } from "./install.mjs";
 
@@ -39,6 +40,11 @@ function fakeRepo() {
   mkdirSync(dist, { recursive: true });
   writeFileSync(join(dist, "index.html"), "<!doctype html><html></html>\n");
   return repo;
+}
+
+function makeDirLink(target, link) {
+  if (process.platform === "win32") symlinkSync(target, link, "junction");
+  else symlinkSync(target, link, "dir");
 }
 
 // Capturing runner: signature matches the installer's `run` helper
@@ -76,24 +82,38 @@ async function runMain({ repo, argv = [], runner, platformName, env = {} } = {})
   });
 }
 
-test("root npm install:global delegates to the paired installer with force and forwarded root", async (t) => {
+test("root npm install:global delegates to the web installer with force and forwarded root", async (t) => {
   const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   assert.equal(manifest.scripts["install:global"], "node scripts/install.mjs --force");
   assert.equal(manifest.private, true);
   const repo = fakeRepo();
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const root = join(repo, "portable root");
+  mkdirSync(join(root, "bin"), { recursive: true });
+  writeFileSync(join(root, "bin", "agenthd-gui.exe"), "old executable\n");
+  mkdirSync(join(root, "share", "agenthd", "web"), { recursive: true });
+  writeFileSync(join(root, "share", "agenthd", "web", "old-asset.txt"), "keep old asset\n");
+
   const argv = [...manifest.scripts["install:global"].split(" ").slice(2), "--root", root];
   assert.deepEqual(parseArgs(argv), { help: false, force: true, root });
   const runner = capturingRunner();
   assert.equal(await runMain({ repo, argv, runner, env: { CARGO_INSTALL_ROOT: "/ignored" } }), 0);
   const installs = runner.records.filter((record) => record.cmd === "cargo" && record.npmArgv[0] === "install");
-  assert.equal(installs.length, 2);
-  for (const install of installs) {
-    assert.equal(install.npmArgv[install.npmArgv.indexOf("--root") + 1], root);
-    assert.ok(install.npmArgv.includes("--force"));
-  }
-  assert.ok(installs[1].npmArgv.includes("custom-protocol"));
+  assert.equal(installs.length, 1);
+  const install = installs[0];
+  assert.equal(install.npmArgv[install.npmArgv.indexOf("--root") + 1], root);
+  assert.ok(install.npmArgv.includes("--force"));
+  assert.ok(install.npmArgv.includes("--locked"));
+  assert.equal(install.npmArgv[install.npmArgv.indexOf("--path") + 1], join(repo, "spikes", "tauri-angular", "src-tauri"));
+  assert.equal(install.npmArgv[install.npmArgv.indexOf("--bin") + 1], "agenthd");
+  assert.equal(install.npmArgv.includes("--features"), false);
+  assert.equal(install.npmArgv.includes("custom-protocol"), false);
+  assert.equal(install.npmArgv.includes("agenthd-gui"), false);
+
+  const web = join(root, "share", "agenthd", "web");
+  assert.equal(readFileSync(join(web, "index.html"), "utf8"), "<!doctype html><html></html>\n");
+  assert.equal(readFileSync(join(web, "old-asset.txt"), "utf8"), "keep old asset\n");
+  assert.equal(readFileSync(join(root, "bin", "agenthd-gui.exe"), "utf8"), "old executable\n");
 });
 
 // ---------- parser ----------
@@ -261,7 +281,7 @@ test("run: cargo is always spawned directly + shell:false, regardless of platfor
 
 // ---------- buildPlan ----------
 
-test("buildPlan: order is preflight -> package.json -> npm ci -> npm run build -> confirm dist -> CLI cargo -> GUI cargo", () => {
+test("buildPlan: order is preflight -> package.json -> npm ci -> npm run build -> confirm dist -> cargo agenthd -> web assets", () => {
   const repo = fakeRepo();
   const runner = capturingRunner();
   const plan = buildPlan({
@@ -342,9 +362,10 @@ test("buildPlan: npm phases hand off to run() with FIXED line (no --root) + empt
   assert.ok(buildPhase);
 });
 
-test("buildPlan: cargo CLI carries --bin agenthd and --root + --locked; GUI carries --bin agenthd-gui + --features custom-protocol + --root + --locked", async () => {
+test("buildPlan: cargo installs single agenthd web binary from src-tauri with --root, --locked, and copies assets to share/agenthd/web", async () => {
   const repo = fakeRepo();
   const records = [];
+  const copied = [];
   const r = (cmd, npmArgv, npmLine, opts) => {
     records.push({ cmd, npmArgv: npmArgv.slice(), cwd: opts.cwd, shell: !!opts.shell });
     return Promise.resolve({ code: 0, stdout: "", stderr: "" });
@@ -352,52 +373,49 @@ test("buildPlan: cargo CLI carries --bin agenthd and --root + --locked; GUI carr
   const plan = buildPlan({
     repoRootAbs: repo, installRootAbs: "/abs/root", force: false, run: r,
     platformName: process.platform, env: {},
+    installAssets: (source, destination) => copied.push({ source, destination }),
   });
-  await plan[plan.length - 2](); // CLI cargo
-  await plan[plan.length - 1](); // GUI cargo
+  await plan[plan.length - 2](); // cargo install
+  await plan[plan.length - 1](); // web assets
   const cargoInstalls = records.filter((x) => x.cmd === "cargo" && x.npmArgv[0] === "install");
-  assert.equal(cargoInstalls.length, 2);
-  const cli = cargoInstalls[0];
-  const gui = cargoInstalls[1];
-  assert.ok(cli.npmArgv.includes("--locked"));
-  assert.ok(gui.npmArgv.includes("--locked"));
-  assert.equal(cli.npmArgv[cli.npmArgv.indexOf("--root") + 1], "/abs/root");
-  assert.equal(gui.npmArgv[gui.npmArgv.indexOf("--root") + 1], "/abs/root");
-  assert.equal(cli.shell, false);
-  assert.equal(gui.shell, false);
-  // CLI-specific: --bin agenthd
-  assert.equal(cli.npmArgv[cli.npmArgv.indexOf("--bin") + 1], "agenthd");
-  // GUI-specific: --bin agenthd-gui + --features custom-protocol
-  assert.equal(gui.npmArgv[gui.npmArgv.indexOf("--bin") + 1], "agenthd-gui");
-  assert.equal(gui.npmArgv[gui.npmArgv.indexOf("--features") + 1], "custom-protocol");
+  assert.equal(cargoInstalls.length, 1);
+  const install = cargoInstalls[0];
+  assert.ok(install.npmArgv.includes("--locked"));
+  assert.equal(install.npmArgv[install.npmArgv.indexOf("--root") + 1], "/abs/root");
+  assert.equal(install.npmArgv[install.npmArgv.indexOf("--path") + 1], join(repo, "spikes", "tauri-angular", "src-tauri"));
+  assert.equal(install.npmArgv[install.npmArgv.indexOf("--bin") + 1], "agenthd");
+  assert.equal(install.npmArgv.includes("--features"), false);
+  assert.equal(install.npmArgv.includes("custom-protocol"), false);
+  assert.equal(install.shell, false);
+  assert.equal(copied.length, 1);
+  assert.equal(copied[0].source, join(repo, "spikes", "tauri-angular", "dist", "agenthd-tauri-angular-spike", "browser"));
+  assert.equal(copied[0].destination, join("/abs/root", "share", "agenthd", "web"));
 });
 
-test("buildPlan: --force forwarded to BOTH cargo installs only when set", async () => {
+test("buildPlan: --force forwarded to the single cargo install only when set", async () => {
   const repo = fakeRepo();
   const r = capturingRunner();
   const plan = buildPlan({
     repoRootAbs: repo, installRootAbs: "/abs/root", force: true, run: r,
     platformName: process.platform, env: {},
+    installAssets: () => {},
   });
   await plan[plan.length - 2]();
-  await plan[plan.length - 1]();
   const installs = r.records.filter((x) => x.cmd === "cargo" && x.npmArgv[0] === "install");
-  assert.equal(installs.length, 2);
+  assert.equal(installs.length, 1);
   assert.ok(installs[0].npmArgv.includes("--force"));
-  assert.ok(installs[1].npmArgv.includes("--force"));
 
   // Without force: none.
   const r2 = capturingRunner();
   const plan2 = buildPlan({
     repoRootAbs: repo, installRootAbs: "/abs/root", force: false, run: r2,
     platformName: process.platform, env: {},
+    installAssets: () => {},
   });
   await plan2[plan2.length - 2]();
-  await plan2[plan2.length - 1]();
   const installs2 = r2.records.filter((x) => x.cmd === "cargo" && x.npmArgv[0] === "install");
-  assert.equal(installs2.length, 2);
+  assert.equal(installs2.length, 1);
   assert.equal(installs2[0].npmArgv.includes("--force"), false);
-  assert.equal(installs2[1].npmArgv.includes("--force"), false);
 });
 
 // ---------- missing-dist abort (REAL test, not 0||1) ----------
@@ -482,18 +500,20 @@ test("main: preflight failure aborts before any cargo/npm", async () => {
   assert.equal(code, 1);
 });
 
-test("main: walks full plan on real win32 + simulated linux, both cargo installs observed with same --root, --bin, --features", async () => {
-  // Use a Windows-friendly root on win32 to avoid path.resolve turning
-  // "/abs/root" into "C:\\abs\\root" (which is fine semantically but
-  // fragile to compare against the input string).
-  const winRoot = process.platform === "win32" ? "C:\\abs\\root" : "/abs/root";
-  const rootArg = process.platform === "win32" ? "--root=C:\\abs\\root" : "--root=/abs/root";
-
-  // Real win32:
-  {
+test("main: walks full plan on real win32 + simulated linux with single cargo agenthd install and web assets", async (t) => {
+  const repos = [];
+  t.after(() => repos.forEach((repo) => rmSync(repo, { recursive: true, force: true })));
+  const platforms = [
+    { platformName: process.platform, root: (repo) => join(repo, "install-root") },
+    { platformName: "linux", root: (repo) => join(repo, "install-root-linux") },
+  ];
+  for (const { platformName, root } of platforms) {
     const repo = fakeRepo();
+    repos.push(repo);
+    const rootAbs = root(repo);
+    mkdirSync(join(rootAbs, "bin"), { recursive: true });
+    writeFileSync(join(rootAbs, "bin", "agenthd-gui"), "old companion\n");
     const r = capturingRunner([
-      { code: 0, stdout: "", stderr: "" },
       { code: 0, stdout: "", stderr: "" },
       { code: 0, stdout: "", stderr: "" },
       { code: 0, stdout: "", stderr: "" },
@@ -502,75 +522,47 @@ test("main: walks full plan on real win32 + simulated linux, both cargo installs
       { code: 0, stdout: "", stderr: "" },
     ]);
     const code = await main({
-      argv: [rootArg],
+      argv: ["--root", rootAbs],
       cwd: process.cwd(),
       env: {},
       runner: r,
       homedirFn: () => "/home/u",
-      platformName: process.platform,
+      platformName,
       repoRootAbs: repo,
     });
-    assert.equal(code, 0, `expected 0; records: ${JSON.stringify(r.records.map((x) => ({c: x.cmd, a: x.npmArgv[0], line: x.npmLine})))}`);
+    assert.equal(code, 0, `platform=${platformName} records=${JSON.stringify(r.records.map((x) => ({ c: x.cmd, a: x.npmArgv[0], line: x.npmLine })))}`);
     const installs = r.records.filter((x) => x.cmd === "cargo" && x.npmArgv[0] === "install");
-    assert.equal(installs.length, 2);
-    for (const ins of installs) {
-      assert.equal(ins.npmArgv[ins.npmArgv.indexOf("--root") + 1], winRoot);
-      assert.ok(ins.npmArgv.includes("--locked"));
-      assert.equal(ins.shell, false);
-    }
-    assert.equal(installs[0].npmArgv[installs[0].npmArgv.indexOf("--bin") + 1], "agenthd");
-    assert.equal(installs[1].npmArgv[installs[1].npmArgv.indexOf("--bin") + 1], "agenthd-gui");
-    assert.equal(installs[1].npmArgv[installs[1].npmArgv.indexOf("--features") + 1], "custom-protocol");
-  }
-
-  // Simulated linux (use absolute POSIX-style root regardless of host).
-  {
-    const repo = fakeRepo();
-    const linuxRoot = "/abs/root";
-    const r = capturingRunner([
-      { code: 0, stdout: "", stderr: "" },
-      { code: 0, stdout: "", stderr: "" },
-      { code: 0, stdout: "", stderr: "" },
-      { code: 0, stdout: "", stderr: "" },
-      { code: 0, stdout: "", stderr: "" },
-      { code: 0, stdout: "", stderr: "" },
-      { code: 0, stdout: "", stderr: "" },
-    ]);
-    const code = await main({
-      argv: ["--root", linuxRoot],
-      cwd: process.cwd(),
-      env: {},
-      runner: r,
-      homedirFn: () => "/home/u",
-      platformName: "linux",
-      repoRootAbs: repo,
-    });
-    assert.equal(code, 0);
-    const installs = r.records.filter((x) => x.cmd === "cargo" && x.npmArgv[0] === "install");
-    assert.equal(installs.length, 2);
-    // resolve("/work", "/abs/root") on win32 yields "C:\\abs\\root"; on
-    // linux it's "/abs/root". Assert the resolved value is what buildPlan
-    // actually forwarded -- which is whatever resolveInstallRoot produced.
-    // For the linux simulated case we expect literal "/abs/root".
-    if (process.platform !== "win32") {
-      assert.equal(installs[0].npmArgv[installs[0].npmArgv.indexOf("--root") + 1], linuxRoot);
-    }
+    assert.equal(installs.length, 1);
+    const ins = installs[0];
+    assert.equal(ins.npmArgv[ins.npmArgv.indexOf("--root") + 1], rootAbs);
+    assert.equal(ins.npmArgv[ins.npmArgv.indexOf("--bin") + 1], "agenthd");
+    assert.equal(ins.npmArgv[ins.npmArgv.indexOf("--path") + 1], join(repo, "spikes", "tauri-angular", "src-tauri"));
+    assert.ok(ins.npmArgv.includes("--locked"));
+    assert.equal(ins.npmArgv.includes("--features"), false);
+    assert.equal(ins.npmArgv.includes("custom-protocol"), false);
+    assert.equal(ins.shell, false);
+    assert.equal(
+      readFileSync(join(rootAbs, "share", "agenthd", "web", "index.html"), "utf8"),
+      "<!doctype html><html></html>\n"
+    );
+    assert.equal(readFileSync(join(rootAbs, "bin", "agenthd-gui"), "utf8"), "old companion\n");
     const npmCalls = r.records.filter((x) => x.cmd === "npm");
     assert.ok(npmCalls.length >= 2);
   }
 });
 
-test("main: npm failure aborts without running cargo", async () => {
+test("main: npm failure aborts without running cargo or copying assets", async (t) => {
   const repo = fakeRepo();
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const root = join(repo, "root");
   const r = capturingRunner([
     { code: 0, stdout: "", stderr: "" },
     { code: 0, stdout: "", stderr: "" },
     { code: 0, stdout: "", stderr: "" },
-    // npm ci FAILS
     { code: 1, stdout: "", stderr: "npm ci failed" },
   ]);
   const code = await main({
-    argv: ["--root", "/abs/root"],
+    argv: ["--root", root],
     cwd: process.cwd(),
     env: {},
     runner: r,
@@ -579,23 +571,24 @@ test("main: npm failure aborts without running cargo", async () => {
     repoRootAbs: repo,
   });
   assert.equal(code, 1);
-  const installs = r.records.filter((x) => x.cmd === "cargo" && x.npmArgv[0] === "install");
-  assert.equal(installs.length, 0);
+  assert.equal(r.records.filter((x) => x.cmd === "cargo" && x.npmArgv[0] === "install").length, 0);
+  assert.equal(existsSync(join(root, "share", "agenthd", "web")), false);
 });
 
-test("main: cargo CLI failure aborts without running cargo GUI", async () => {
+test("main: cargo install failure aborts without copying web assets", async (t) => {
   const repo = fakeRepo();
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const root = join(repo, "root");
   const r = capturingRunner([
     { code: 0, stdout: "", stderr: "" },
     { code: 0, stdout: "", stderr: "" },
     { code: 0, stdout: "", stderr: "" },
     { code: 0, stdout: "", stderr: "" },
     { code: 0, stdout: "", stderr: "" },
-    // cargo CLI fails
-    { code: 1, stdout: "", stderr: "CLI install failed" },
+    { code: 1, stdout: "", stderr: "web install failed" },
   ]);
   const code = await main({
-    argv: ["--root", "/abs/root"],
+    argv: ["--root", root],
     cwd: process.cwd(),
     env: {},
     runner: r,
@@ -604,23 +597,19 @@ test("main: cargo CLI failure aborts without running cargo GUI", async () => {
     repoRootAbs: repo,
   });
   assert.equal(code, 1);
-  const installs = r.records.filter((x) => x.cmd === "cargo" && x.npmArgv[0] === "install");
-  assert.equal(installs.length, 1);
+  assert.equal(r.records.filter((x) => x.cmd === "cargo" && x.npmArgv[0] === "install").length, 1);
+  assert.equal(existsSync(join(root, "share", "agenthd", "web")), false);
 });
 
-test("main: cargo GUI failure (CLI succeeded) aborts without claiming success", async () => {
+test("main: non-directory web destination is rejected before npm without overwriting the user file", async (t) => {
   const repo = fakeRepo();
-  const r = capturingRunner([
-    { code: 0, stdout: "", stderr: "" },
-    { code: 0, stdout: "", stderr: "" },
-    { code: 0, stdout: "", stderr: "" },
-    { code: 0, stdout: "", stderr: "" },
-    { code: 0, stdout: "", stderr: "" },
-    { code: 0, stdout: "", stderr: "" },
-    { code: 1, stdout: "", stderr: "GUI install failed" },
-  ]);
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const root = join(repo, "root");
+  mkdirSync(join(root, "share", "agenthd"), { recursive: true });
+  writeFileSync(join(root, "share", "agenthd", "web"), "user file\n");
+  const r = capturingRunner();
   const code = await main({
-    argv: ["--root", "/abs/root"],
+    argv: ["--root", root],
     cwd: process.cwd(),
     env: {},
     runner: r,
@@ -629,21 +618,148 @@ test("main: cargo GUI failure (CLI succeeded) aborts without claiming success", 
     repoRootAbs: repo,
   });
   assert.equal(code, 1);
+  assert.equal(r.records.length, 0, "no npm/cargo tool may run for an unsafe destination component");
+  assert.equal(readFileSync(join(root, "share", "agenthd", "web"), "utf8"), "user file\n");
+});
+
+test("installWebAssets copies nested assets, overwrites same-name files, and preserves stale files", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "install-assets-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = join(dir, "dist");
+  const destination = join(dir, "prefix", "share", "agenthd", "web");
+  mkdirSync(join(source, "assets"), { recursive: true });
+  mkdirSync(join(destination, "assets"), { recursive: true });
+  writeFileSync(join(source, "index.html"), "new index\n");
+  writeFileSync(join(source, "assets", "app.js"), "new app\n");
+  writeFileSync(join(destination, "index.html"), "old index\n");
+  writeFileSync(join(destination, "assets", "old.js"), "keep old\n");
+
+  installWebAssets(source, destination);
+
+  assert.equal(readFileSync(join(destination, "index.html"), "utf8"), "new index\n");
+  assert.equal(readFileSync(join(destination, "assets", "app.js"), "utf8"), "new app\n");
+  assert.equal(readFileSync(join(destination, "assets", "old.js"), "utf8"), "keep old\n");
+});
+
+test("installWebAssets rejects destination component and nested-subdir junctions without writing external targets", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "install-junction-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = join(dir, "dist");
+  mkdirSync(join(source, "assets"), { recursive: true });
+  writeFileSync(join(source, "index.html"), "new index\n");
+  writeFileSync(join(source, "assets", "app.js"), "new app\n");
+
+  // A junction/symlink at <prefix>/share must be refused before any write.
+  const externalShare = join(dir, "external-share");
+  mkdirSync(externalShare, { recursive: true });
+  const prefixShare = join(dir, "prefix-share");
+  mkdirSync(prefixShare, { recursive: true });
+  makeDirLink(externalShare, join(prefixShare, "share"));
+  assert.throws(
+    () => installWebAssets(source, join(prefixShare, "share", "agenthd", "web"), prefixShare),
+    /symlink or junction/,
+  );
+  assert.equal(existsSync(join(externalShare, "agenthd")), false);
+
+  // A junction/symlink at a nested destination subdir must also be refused.
+  const externalAssets = join(dir, "external-assets");
+  mkdirSync(externalAssets, { recursive: true });
+  writeFileSync(join(externalAssets, "keep.txt"), "outside\n");
+  const prefixNested = join(dir, "prefix-nested");
+  mkdirSync(join(prefixNested, "share", "agenthd", "web"), { recursive: true });
+  makeDirLink(externalAssets, join(prefixNested, "share", "agenthd", "web", "assets"));
+  assert.throws(
+    () => installWebAssets(source, join(prefixNested, "share", "agenthd", "web"), prefixNested),
+    /symlink or junction/,
+  );
+  assert.equal(existsSync(join(externalAssets, "app.js")), false);
+  assert.equal(readFileSync(join(externalAssets, "keep.txt"), "utf8"), "outside\n");
+});
+
+test("installWebAssets rejects hardlinked destination files and preserves the external hardlink target", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "install-hardlink-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = join(dir, "dist");
+  const prefix = join(dir, "prefix");
+  const destination = join(prefix, "share", "agenthd", "web");
+  const external = join(dir, "external");
+  mkdirSync(source, { recursive: true });
+  mkdirSync(destination, { recursive: true });
+  mkdirSync(external, { recursive: true });
+  writeFileSync(join(source, "index.html"), "new index\n");
+  writeFileSync(join(external, "victim.txt"), "external bytes\n");
+  const hardlinkedDestination = join(destination, "index.html");
+  linkSync(join(external, "victim.txt"), hardlinkedDestination);
+
+  assert.throws(
+    () => installWebAssets(source, destination, prefix),
+    /hard links|nlink/,
+  );
+  assert.equal(readFileSync(join(external, "victim.txt"), "utf8"), "external bytes\n");
+  assert.equal(readFileSync(hardlinkedDestination, "utf8"), "external bytes\n");
+});
+
+test("main rejects install roots inside Angular dist or aliasing the source before running npm or cargo", async (t) => {
+  const repo = fakeRepo();
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const dist = join(repo, "spikes", "tauri-angular", "dist", "agenthd-tauri-angular-spike", "browser");
+
+  // Direct root inside the Angular dist.
+  {
+    const root = join(dist, "install-root");
+    const r = capturingRunner();
+    const code = await main({
+      argv: ["--root", root], cwd: process.cwd(), env: {}, runner: r,
+      homedirFn: () => "/home/u", platformName: process.platform, repoRootAbs: repo,
+    });
+    assert.equal(code, 1);
+    assert.equal(r.records.length, 0, "no tool (including npm) may run for an overlapping root");
+  }
+
+  // Existing junction/symlink alias resolving into Angular dist.
+  {
+    const alias = join(repo, "dist-alias");
+    makeDirLink(dist, alias);
+    const root = join(alias, "alias-root");
+    const r = capturingRunner();
+    const code = await main({
+      argv: ["--root", root], cwd: process.cwd(), env: {}, runner: r,
+      homedirFn: () => "/home/u", platformName: process.platform, repoRootAbs: repo,
+    });
+    assert.equal(code, 1);
+    assert.equal(r.records.length, 0, "no tool (including npm) may run for an aliased overlapping root");
+  }
+
+  // Destination component alias resolving into the source dist.
+  {
+    const root = join(repo, "root-share-alias");
+    mkdirSync(root, { recursive: true });
+    makeDirLink(dist, join(root, "share"));
+    const r = capturingRunner();
+    const code = await main({
+      argv: ["--root", root], cwd: process.cwd(), env: {}, runner: r,
+      homedirFn: () => "/home/u", platformName: process.platform, repoRootAbs: repo,
+    });
+    assert.equal(code, 1);
+    assert.equal(r.records.length, 0, "no tool (including npm) may run when source and destination overlap");
+  }
 });
 
 // ---------- HELP_TEXT contract ----------
 
-test("HELP_TEXT: documents --root precedence, --force semantics (Cargo native update), .cargo/config.toml, no atomicity claim", () => {
+test("HELP_TEXT: documents web-only install, assets destination, URL, --root precedence, --force scope/conflict, no destructive behavior", () => {
   assert.match(HELP_TEXT, /--root > CARGO_INSTALL_ROOT > CARGO_HOME > \$HOME\/\.cargo/);
   assert.match(HELP_TEXT, /--force/);
   assert.match(HELP_TEXT, /Atomicity is not promised/);
-  assert.match(HELP_TEXT, /never launches the GUI/);
-  assert.match(HELP_TEXT, /never writes\s+agenthd settings/);
+  assert.match(HELP_TEXT, /single web binary/);
+  assert.match(HELP_TEXT, /share\/agenthd\/web/);
+  assert.match(HELP_TEXT, /http:\/\/127\.0\.0\.1:14721/);
+  assert.match(HELP_TEXT, /never launches the server/);
+  assert.match(HELP_TEXT, /never\s+removed or modified/);
   assert.match(HELP_TEXT, /\.cargo\/config\.toml/, "HELP_TEXT must reference .cargo/config.toml, not Cargo.toml");
-  // --force text aligned with Cargo's native update semantics, NOT a
-  // false "when bytes match" claim and NOT a "binary without feature"
-  // requirement.
-  assert.match(HELP_TEXT, /same package without --force/);
-  assert.doesNotMatch(HELP_TEXT, /when bytes match/, "old false claim 'when bytes match' must be removed");
-  assert.doesNotMatch(HELP_TEXT, /built without --features custom-protocol/, "old false claim about feature mismatch must be removed");
+  assert.match(HELP_TEXT, /only replaces the destination agenthd/);
+  assert.match(HELP_TEXT, /never removes or modifies other/);
+  assert.match(HELP_TEXT, /Without --force, cargo may refuse with an overwrite/);
+  assert.doesNotMatch(HELP_TEXT, /custom-protocol/);
+  assert.doesNotMatch(HELP_TEXT, /paired build/);
 });

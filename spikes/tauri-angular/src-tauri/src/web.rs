@@ -1,5 +1,5 @@
-//! Web (Axum + SSE) server for the same command surface the
-//! Tauri desktop exposes. Only compiled with `--features web`.
+//! Web (Axum + SSE) server for the HTTP command surface.
+//! Compiled by the default build (`web` feature is enabled by default).
 //!
 //! ## Security contract
 //!
@@ -24,7 +24,7 @@
 //!
 //! ## Wire contract
 //!
-//! The 14 Tauri commands are exposed as `POST /api/<command>`
+//! The 14 backend commands are exposed as `POST /api/<command>`
 //! with the same JS argument names the frontend passes to
 //! `invoke` (`checkoutPath`, `jobId`, `name`, `context`,
 //! `agent`, `request`), parsed as a JSON object body.
@@ -32,19 +32,19 @@
 //! `Result<T, String>` errors return HTTP 400 with
 //! `{ "error": <message> }`, and `OperationError` errors
 //! return HTTP 409 with the serialized `OperationError`
-//! (same `kind` tag as the Tauri rejection). Read-only
-//! commands that never error on the desktop (`settings_status`,
-//! `list_agents`) keep their in-band `error` field.
+//! (same `kind` tag). Read-only commands that never error
+//! (`settings_status`, `list_agents`) keep their in-band
+//! `error` field.
 //!
 //! Job progress streams as SSE on `GET /events`, emitting the
-//! same `CurrentView` JSON the `agenthd-operation` Tauri event
-//! carries, with an `id:` line equal to the view's `seq`.
+//! same `CurrentView` JSON as `agenthd-operation`, with an
+//! `id:` line equal to the view's `seq`.
 //! On connect the server replays the registry's current view
 //! first, so a reconnecting client re-syncs from the snapshot
 //! rather than waiting for the next tick. The `EmitFnArc`
 //! broadcast sink fans each view out to every open stream;
 //! `op_current` / `op_status` / `op_cancel` keep working as
-//! plain POSTs exactly as on the desktop.
+//! plain POSTs.
 
 use crate::jobs::{
     cancel_operation, current_operation, guarded_short, operation_status,
@@ -182,14 +182,14 @@ fn check_expected_instance(req: &Request, instance: &str) -> Option<Response> {
     };
     if values.next().is_some() {
         return Some(err_operation(OperationError::FailedPreconditions {
-            message: "multiple agenthd-web instance headers".into(),
+            message: "multiple agenthd instance headers".into(),
         }));
     }
     let expected = match value.to_str() {
         Ok(value) => value,
         Err(_) => {
             return Some(err_operation(OperationError::FailedPreconditions {
-                message: "malformed agenthd-web instance header".into(),
+                message: "malformed agenthd instance header".into(),
             }))
         }
     };
@@ -197,7 +197,7 @@ fn check_expected_instance(req: &Request, instance: &str) -> Option<Response> {
         return None;
     }
     Some(err_operation(OperationError::FailedPreconditions {
-        message: "agenthd-web instance changed; reload the page".into(),
+        message: "agenthd instance changed; reload the page".into(),
     }))
 }
 
@@ -374,7 +374,7 @@ fn from_env_paths() -> Result<Paths, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Command handlers: one per Tauri command, same JS arg names.
+// Command handlers: one per backend command, same JS arg names.
 // ---------------------------------------------------------------------------
 
 async fn cmd_operation_plan(State(_s): State<WebState>, req: Request) -> Response {
@@ -433,8 +433,8 @@ async fn cmd_apply_checkout(State(s): State<WebState>, req: Request) -> Response
         Ok(v) => v,
         Err(r) => return r,
     };
-    // Env-read inside the guarded closure, exactly as the Tauri
-    // command, so the busy guard covers the full path.
+    // Env-read inside the guarded closure so the busy guard
+    // covers the full path.
     match guarded_short(s.registry.as_ref(), checkout_path, |input| {
         let paths = from_env_paths()?;
         compose_apply_checkout(&paths, &input)
@@ -830,7 +830,7 @@ pub async fn serve(port: u16, dist: PathBuf) {
         instance: new_instance_id(),
     };
     let app = build_router(state);
-    eprintln!("agenthd-web: listening on http://127.0.0.1:{port}");
+    eprintln!("agenthd: listening on http://127.0.0.1:{port}");
     axum::serve(listener, app).await.expect("serve");
 }
 

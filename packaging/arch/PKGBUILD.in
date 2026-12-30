@@ -1,12 +1,12 @@
 # Local source snapshot only; generate PKGBUILD with scripts/package-arch.mjs.
 pkgname=agenthd
 pkgver=0.1.0
-pkgrel=1
-pkgdesc='Agent definitions manager: CLI and companion GUI'
+pkgrel=2
+pkgdesc='Agent definitions manager: local web GUI'
 arch=('x86_64')
 license=('MIT')
-depends=('gtk3' 'webkit2gtk-4.1' 'dbus' 'glibc' 'gcc-libs')
-makedepends=('cargo' 'nodejs' 'npm' 'pkgconf')
+depends=('glibc' 'gcc-libs')
+makedepends=('cargo' 'nodejs' 'npm')
 source=("agenthd-${pkgver}.tar.gz")
 sha256sums=('@SOURCE_SHA256@')
 
@@ -27,14 +27,16 @@ build() {
   test -f dist/agenthd-tauri-angular-spike/browser/index.html
 
   cd "$srcdir/agenthd-$pkgver"
-  cargo build --release --locked --bin agenthd
   cargo build --release --locked \
     --manifest-path spikes/tauri-angular/src-tauri/Cargo.toml \
-    --bin agenthd-gui --features custom-protocol
+    --bin agenthd
 }
 
 package() {
   install -Dm755 "$srcdir/cargo-target/release/agenthd" "$pkgdir/usr/bin/agenthd"
-  install -Dm755 "$srcdir/cargo-target/release/agenthd-gui" "$pkgdir/usr/bin/agenthd-gui"
   install -Dm644 "$srcdir/agenthd-$pkgver/LICENSE" "$pkgdir/usr/share/licenses/agenthd/LICENSE"
+  install -d "$pkgdir/usr/share/agenthd/web"
+  cp -r "$srcdir/agenthd-$pkgver/spikes/tauri-angular/dist/agenthd-tauri-angular-spike/browser/." \
+    "$pkgdir/usr/share/agenthd/web/"
+  chmod -R u=rwX,go=rX "$pkgdir/usr/share/agenthd/web"
 }
