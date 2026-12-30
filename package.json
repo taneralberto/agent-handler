@@ -4,6 +4,7 @@
   "private": true,
   "license": "MIT",
   "scripts": {
-    "install:global": "node scripts/install.mjs --force"
+    "install:global": "node scripts/install.mjs --force",
+    "web": "npm --prefix spikes/tauri-angular run web"
   }
 }

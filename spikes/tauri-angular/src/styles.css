@@ -1,10 +1,15 @@
-/* Global stylesheet for the agenthd GUI spike.
-   Dark slate surfaces with a blue accent; system fonts;
-   no remote assets, no font loads. Defines only the
-   layout primitives + the shared controls (button, input,
-   select, table) the AppComponent re-uses. Component-local
-   rules live in `src/app/app.component.css`. */
+@import "tailwindcss";
+@import "@spartan-ng/brain/hlm-tailwind-preset.css";
 
+/* Global stylesheet for the agenthd GUI spike.
+   Tailwind CSS 4 + the official Spartan Helm preset run on
+   top of the existing dark slate tokens; system fonts; no
+   remote assets, no font loads. Defines the layout primitives
+   + the shared controls (button, input, select, table) the
+   AppComponent re-uses. Component-local rules live in
+   `src/app/app.component.css`. */
+
+@layer base {
 :root {
   /* Slate surfaces — darker for nav, lighter for content.
      Anchored to keep contrast consistent across hosts that
@@ -15,8 +20,8 @@
   --slate-border: #2d3743;
   --slate-border-strong: #3d4856;
   --slate-text: #e6edf3;
-  --slate-text-muted: #8b97a7;
-  --slate-text-dim: #6b7686;
+  --slate-text-muted: #9aa7b7;
+  --slate-text-dim: #8491a1;
 
   /* Blue accent — actions, focus rings, active nav, links. */
   --accent: #4493f8;
@@ -42,8 +47,32 @@
   --warning: #d29922;
   --success: #56d364;
 
-  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+  /* Spartan Helm semantic tokens mapped onto the existing dark
+     slate palette. `--primary` and `--accent` intentionally reuse
+     the existing tokens above so legacy views and Helm controls
+     share the same blue accent. */
+  --background: var(--slate-bg);
+  --foreground: var(--slate-text);
+  --card: var(--slate-bg-elev);
+  --card-foreground: var(--slate-text);
+  --popover: var(--slate-bg-elev);
+  --popover-foreground: var(--slate-text);
+  --primary-foreground: #ffffff;
+  --secondary: var(--slate-bg-elev-2);
+  --secondary-foreground: var(--slate-text);
+  --muted: var(--slate-bg-elev-2);
+  --muted-foreground: var(--slate-text-muted);
+  --accent-foreground: var(--slate-bg);
+  --destructive: var(--danger);
+  --border: var(--slate-border);
+  --input: var(--slate-border-strong);
+  --ring: var(--accent);
+  --radius: 0.5rem;
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
     "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  font-family: var(--font-sans);
   color-scheme: dark;
 }
 
@@ -75,12 +104,11 @@ body {
    `900x700` / WebKit baseline unchanged on hosts that
    have not implemented `dvh`. The shell is a vertical
    flex column on mobile so the sidebar collapses to
-   the top and the workspace (which now hosts the
-   persistent activity panel) keeps its own scroll
+   the top and the workspace keeps its own scroll
    region. */
 .app-shell {
   display: grid;
-  grid-template-columns: 210px 1fr;
+  grid-template-columns: 220px minmax(0, 1fr);
   grid-template-rows: 1fr;
   height: 100vh;
   height: 100dvh;
@@ -98,146 +126,12 @@ body {
 }
 
 /* ============================================================
-   Sidebar
-   ============================================================ */
-
-.sidebar {
-  background: var(--slate-bg-elev);
-  border-right: 1px solid var(--slate-border);
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  overflow-y: auto;
-}
-
-.sidebar-brand {
-  padding: 1rem 1rem 0.75rem 1rem;
-  border-bottom: 1px solid var(--slate-border);
-}
-
-.sidebar-brand h1 {
-  margin: 0;
-  font-size: 1rem;
-  font-weight: 600;
-  color: var(--slate-text);
-  letter-spacing: -0.01em;
-}
-
-.sidebar-brand p {
-  margin: 0.25rem 0 0 0;
-  font-size: 0.75rem;
-  color: var(--slate-text-muted);
-}
-
-.sidebar-nav {
-  padding: 0.5rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.125rem;
-  list-style: none;
-  margin: 0;
-}
-
-.sidebar-nav button {
-  appearance: none;
-  background: transparent;
-  border: 1px solid transparent;
-  color: var(--slate-text-muted);
-  text-align: left;
-  padding: 0.5rem 0.625rem;
-  border-radius: 0.375rem;
-  font: inherit;
-  font-size: 0.85rem;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  transition: background-color 80ms ease, color 80ms ease;
-}
-
-.sidebar-nav button:hover {
-  background: var(--slate-bg-elev-2);
-  color: var(--slate-text);
-}
-
-.sidebar-nav button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
-.sidebar-nav button[aria-current="page"] {
-  background: var(--accent-soft);
-  color: var(--slate-text);
-  font-weight: 500;
-}
-
-.sidebar-nav .nav-icon {
-  flex: 0 0 auto;
-  width: 16px;
-  height: 16px;
-  color: var(--slate-text-dim);
-}
-
-.sidebar-nav button[aria-current="page"] .nav-icon {
-  color: var(--accent);
-}
-
-.sidebar-nav .nav-label {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.sidebar-nav .nav-count {
-  flex: 0 0 auto;
-  font-size: 0.7rem;
-  background: var(--slate-bg-elev-2);
-  color: var(--slate-text-muted);
-  border-radius: 999px;
-  padding: 0.05rem 0.45rem;
-  font-variant-numeric: tabular-nums;
-}
-
-.sidebar-nav button[aria-current="page"] .nav-count {
-  background: var(--accent);
-  color: var(--slate-bg);
-}
-
-.sidebar-footer {
-  margin-top: auto;
-  padding: 0.625rem 0.75rem;
-  border-top: 1px solid var(--slate-border);
-  font-size: 0.7rem;
-  color: var(--slate-text-dim);
-}
-
-@media (max-width: 760px) {
-  .sidebar {
-    border-right: none;
-    border-bottom: 1px solid var(--slate-border);
-  }
-
-  .sidebar-nav {
-    flex-direction: row;
-    overflow-x: auto;
-    gap: 0.25rem;
-    padding: 0.5rem;
-  }
-
-  .sidebar-nav button {
-    white-space: nowrap;
-  }
-
-  .sidebar-footer {
-    display: none;
-  }
-}
-
-/* ============================================================
    Main workspace
    ============================================================ */
 
 .workspace {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
@@ -250,125 +144,36 @@ body {
      (Chromium flexbox intrinsic min-size). */
 }
 
-.workspace-header {
-  display: flex;
-  align-items: center;
-  gap: 1rem;
-  padding: 0.75rem 1.25rem;
-  border-bottom: 1px solid var(--slate-border);
-  background: var(--slate-bg-elev);
-  flex: 0 0 auto;
-}
-
-.workspace-titles {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.workspace-crumbs {
-  display: flex;
-  align-items: center;
-  gap: 0.375rem;
-  font-size: 0.7rem;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--slate-text-dim);
-  margin: 0 0 0.125rem 0;
-}
-
-.workspace-crumbs .crumb {
-  color: var(--slate-text-dim);
-}
-
-.workspace-crumbs .crumb-sep {
-  color: var(--slate-text-dim);
-  opacity: 0.6;
-}
-
-.workspace-crumbs .crumb-current {
-  color: var(--accent);
-}
-
-.workspace-titles h2 {
-  margin: 0;
-  font-size: 1.1rem;
-  font-weight: 600;
-  color: var(--slate-text);
-  letter-spacing: -0.01em;
-}
-
-.workspace-titles p {
-  margin: 0.125rem 0 0 0;
-  font-size: 0.8rem;
-  color: var(--slate-text-muted);
-}
-
-.workspace-meta {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  font-size: 0.75rem;
-  color: var(--slate-text-muted);
-  font-variant-numeric: tabular-nums;
-  flex: 0 0 auto;
-}
-
-.workspace-meta .badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-  background: var(--slate-bg-elev-2);
-  border: 1px solid var(--slate-border);
-  padding: 0.15rem 0.5rem;
-  border-radius: 999px;
-  font-size: 0.7rem;
-  white-space: nowrap;
-}
-
-.workspace-meta .badge.badge-warning {
-  background: rgba(210, 153, 34, 0.15);
-  border-color: rgba(210, 153, 34, 0.4);
-  color: var(--warning);
-}
-
-.workspace-meta .badge.badge-danger {
-  background: var(--danger-soft);
-  border-color: rgba(244, 112, 103, 0.4);
-  color: var(--danger);
-}
-
-.workspace-meta .badge.badge-accent {
-  background: var(--accent-soft);
-  border-color: rgba(68, 147, 248, 0.4);
-  color: var(--accent);
-}
-
 .workspace-content {
   flex: 1 1 auto;
   overflow-y: auto;
-  padding: 1rem 1.25rem 2rem 1.25rem;
+  overflow-x: hidden;
+  padding: 1rem 1.25rem 1.5rem 1.25rem;
   min-width: 0;
   /* `min-height: 0` is mandatory so the flex child can
      shrink below its intrinsic content height; without
      it Chromium / WebKit let the column grow past the
-     visible viewport and the activity panel would be
-     pushed off-screen. */
+     visible viewport. The scroll container remains
+     bounded by `.workspace` (overflow: hidden +
+     flex 1 1 auto). */
   min-height: 0;
-  /* Leave room for the persistent activity panel below
-     so the bottom card is never hidden behind it. The
-     padding tracks the panel's measured height on
-     common viewports; the scroll container itself
-     remains bounded by `.workspace` (overflow: hidden
-     + flex 1 1 auto). */
 }
 
 /* Each "view" is a logical block of related sections. Hidden
-   views are kept mounted (so drafts, open editors and the
-   in-flight job panel survive navigation) but display nothing. */
+   views are kept mounted (so drafts and open editors survive
+   navigation) but display nothing. */
 [hidden] {
   display: none !important;
+}
+
+.view {
+  min-width: 0;
+}
+
+@media (max-width: 760px) {
+  .workspace-content {
+    padding: 0.75rem 0.75rem 1rem 0.75rem;
+  }
 }
 
 /* ============================================================
@@ -393,6 +198,24 @@ body {
   background: var(--slate-bg-elev-2);
 }
 
+.view .card {
+  min-width: 0;
+}
+
+.view .card:last-child {
+  margin-bottom: 0;
+}
+
+.view .card-header {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.view .card-header h3 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .card-header h3 {
   margin: 0;
   font-size: 0.9rem;
@@ -411,6 +234,16 @@ body {
   padding: 1rem;
 }
 
+@media (max-width: 760px) {
+  .view .card-header {
+    padding: 0.625rem 0.75rem;
+  }
+
+  .view .card-body {
+    padding: 0.75rem;
+  }
+}
+
 .card-footer {
   padding: 0.625rem 1rem;
   border-top: 1px solid var(--slate-border);
@@ -427,10 +260,14 @@ body {
   align-items: center;
 }
 
-.card-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-  gap: 1rem;
+.view-card .card-actions {
+  justify-content: flex-end;
+}
+
+@media (max-width: 760px) {
+  .view-card .card-actions {
+    justify-content: flex-start;
+  }
 }
 
 .meta-text {
@@ -574,105 +411,11 @@ textarea {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
-.form-grid {
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: 0.5rem 0.875rem;
-  align-items: center;
-}
-
-@media (max-width: 760px) {
-  .form-grid {
-    grid-template-columns: 1fr;
-    align-items: stretch;
-  }
-}
-
-.form-row {
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: 0.5rem 0.875rem;
-  align-items: center;
-}
-
-@media (max-width: 760px) {
-  .form-row {
-    grid-template-columns: 1fr;
-  }
-}
-
-.form-actions {
-  display: flex;
-  gap: 0.5rem;
-  flex-wrap: wrap;
-  align-items: center;
-  margin-top: 0.5rem;
-}
-
-/* ============================================================
-   Tables
-   ============================================================ */
-
-.table-wrap {
-  overflow-x: auto;
-  border: 1px solid var(--slate-border);
-  border-radius: 0.375rem;
-  background: var(--slate-bg);
-}
-
-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 0.82rem;
-}
-
-table th,
-table td {
-  padding: 0.5rem 0.75rem;
-  text-align: left;
-  border-bottom: 1px solid var(--slate-border);
-  vertical-align: top;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-table th {
-  background: var(--slate-bg-elev-2);
-  font-weight: 600;
-  color: var(--slate-text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  font-size: 0.7rem;
-}
-
-table tbody tr:last-child td {
-  border-bottom: none;
-}
-
-table tbody tr:hover {
-  background: var(--slate-bg-elev-2);
-}
-
-table tbody tr.selected {
-  background: var(--accent-softer);
-}
-
-table code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.78rem;
-  color: var(--accent-hover);
-  background: transparent;
-}
-
 /* ============================================================
    Lists / agents
    ============================================================ */
 
-ul.agents,
-ul.plan-rows,
-ul.outcomes,
-ul.discovered,
-ul.status-list {
+ul.agents {
   list-style: none;
   padding: 0;
   margin: 0;
@@ -680,19 +423,34 @@ ul.status-list {
   gap: 0.5rem;
 }
 
+ul.agents {
+  gap: 0.55rem;
+}
+
 ul.agents li {
   padding: 0.75rem;
   border: 1px solid var(--slate-border);
-  border-radius: 0.375rem;
+  border-radius: 0.5rem;
   background: var(--slate-bg);
   display: flex;
   flex-direction: column;
-  gap: 0.375rem;
+  gap: 0.5rem;
+  min-width: 0;
+  transition: border-color 80ms ease, background-color 80ms ease;
 }
 
+ul.agents li:hover {
+  border-color: var(--slate-border-strong);
+}
+
+ul.agents li:focus-within,
 ul.agents li.editing {
   border-color: var(--accent);
   background: var(--accent-softer);
+}
+
+ul.agents li.editing {
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
 ul.agents li header {
@@ -717,12 +475,287 @@ ul.agents .description {
   font-size: 0.85rem;
   color: var(--slate-text);
   line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 ul.agents .row-actions {
   display: flex;
   gap: 0.375rem;
   margin-top: 0.25rem;
+}
+
+/* ---- Shared card toolbar / search / rows / icon buttons ---- */
+
+.agents-toolbar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.75rem;
+  padding: 0.55rem 0.625rem;
+  border: 1px solid var(--slate-border);
+  border-radius: 0.5rem;
+  background: var(--slate-bg);
+}
+
+.view-toolbar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.75rem;
+  padding: 0.55rem 0.625rem;
+  border: 1px solid var(--slate-border);
+  border-radius: 0.5rem;
+  background: var(--slate-bg);
+}
+
+.agent-search {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.app-search-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.agent-search label,
+.app-search-field > label {
+  margin: 0;
+  font-size: 0.72rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--slate-text-muted);
+}
+
+.agent-search-control,
+.app-search-control {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.app-search-icon {
+  position: absolute;
+  left: 0.625rem;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 1rem;
+  height: 1rem;
+  color: var(--slate-text-dim);
+  pointer-events: none;
+}
+
+.agent-search-control input,
+.app-search-control input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: inherit;
+}
+
+.agent-search-control input::-webkit-search-cancel-button,
+.app-search-control input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+}
+
+.agent-search-clear,
+.app-search-clear {
+  position: absolute;
+  right: 0.25rem;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 0;
+  line-height: 1;
+}
+
+.agents-count {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--slate-text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.agents-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  border: 1px dashed var(--slate-border-strong);
+  border-radius: 0.5rem;
+  background: var(--slate-bg);
+}
+
+.agents-empty .empty {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.item-row {
+  border: 1px solid var(--slate-border);
+  border-radius: 0.5rem;
+  background: var(--slate-bg);
+  padding: 0.75rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.icon-action {
+  padding: 0;
+  line-height: 1;
+}
+
+/* Mobile tool inventory: stacked rows with readable field labels. */
+.tool-cell::before {
+  content: attr(data-label);
+  display: none;
+  font-family: var(--font-sans);
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--slate-text-muted);
+}
+
+@media (width < 48rem) {
+  .tool-cell::before {
+    display: block;
+  }
+}
+
+/* Accessible hover/focus tooltip for icon-only actions. */
+[data-tooltip] {
+  position: relative;
+}
+
+[data-tooltip]::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  top: calc(100% + 0.375rem);
+  right: 0;
+  z-index: 30;
+  width: max-content;
+  max-width: min(16rem, 70vw);
+  padding: 0.25rem 0.45rem;
+  border: 1px solid var(--slate-border-strong);
+  border-radius: 0.25rem;
+  background: var(--slate-bg-elev-2);
+  color: var(--slate-text);
+  font-size: 0.7rem;
+  font-weight: 500;
+  line-height: 1.3;
+  text-align: left;
+  white-space: normal;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-2px);
+  transition: opacity 80ms ease, transform 80ms ease, visibility 80ms ease;
+  pointer-events: none;
+}
+
+[data-tooltip]:hover::after,
+[data-tooltip]:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+
+[data-tooltip][data-tooltip-placement="top"]::after {
+  top: auto;
+  bottom: calc(100% + 0.375rem);
+  transform: translateY(2px);
+}
+
+[data-tooltip][data-tooltip-placement="top"]:hover::after,
+[data-tooltip][data-tooltip-placement="top"]:focus-visible::after {
+  transform: translateY(0);
+}
+
+[data-tooltip][data-tooltip-placement="left"]::after {
+  top: 50%;
+  right: calc(100% + 0.375rem);
+  transform: translate(2px, -50%);
+}
+
+[data-tooltip][data-tooltip-placement="left"]:hover::after,
+[data-tooltip][data-tooltip-placement="left"]:focus-visible::after {
+  transform: translate(0, -50%);
+}
+
+[data-tooltip][data-tooltip-placement="right"]::after {
+  top: 50%;
+  right: auto;
+  left: calc(100% + 0.375rem);
+  transform: translate(-2px, -50%);
+}
+
+[data-tooltip][data-tooltip-placement="right"]:hover::after,
+[data-tooltip][data-tooltip-placement="right"]:focus-visible::after {
+  transform: translate(0, -50%);
+}
+
+.agent-row .agent-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.agent-row .agent-description {
+  font-size: 0.85rem;
+  color: var(--slate-text);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.agent-row .agent-meta {
+  font-size: 0.78rem;
+  color: var(--slate-text-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  flex: 1 1 8rem;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-row .agent-actions {
+  display: flex;
+  gap: 0.375rem;
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+.agent-row .agent-actions button {
+  min-height: 2rem;
+}
+
+@media (max-width: 760px) {
+  .agents-toolbar,
+  .view-toolbar {
+    align-items: stretch;
+  }
+
+  .agent-search,
+  .app-search-field {
+    flex-basis: 100%;
+  }
+
+  .agents-count {
+    white-space: normal;
+  }
 }
 
 /* ============================================================
@@ -779,252 +812,41 @@ ul.agents .row-actions {
   margin: 0.5rem 0;
 }
 
-.stale-banner {
-  background: rgba(210, 153, 34, 0.10);
-  border: 1px solid rgba(210, 153, 34, 0.35);
-  color: var(--warning);
-  padding: 0.5rem 0.75rem;
-  border-radius: 0.375rem;
-  font-size: 0.82rem;
-  margin-bottom: 0.75rem;
-}
-
-.error-banner {
-  background: var(--danger-soft);
-  border: 1px solid rgba(244, 112, 103, 0.35);
-  color: var(--danger);
-  padding: 0.5rem 0.75rem;
-  border-radius: 0.375rem;
-  font-size: 0.82rem;
-  margin-bottom: 0.75rem;
-}
-
 /* ============================================================
-   Persistent Actividad footer panel.
+   Minimal contextual operation/connection alert.
 
-   Rendered as the LAST flex child of `.workspace`, AFTER
-   the scroll container (`.workspace-content`). The flex
-   parent gives the panel `flex: 0 0 auto` and the content
-   `flex: 1 1 auto` so the panel always sits at the bottom
-   of the visible workspace and the page content scrolls
-   above it. The panel is mounted on every view, including
-   readiness=false / startPending / when the active view is
-   hidden — Cancel, Refresh status, Retry connection and
-   the "Ver detalles" link stay reachable on every view.
-
-   The pill / dot / running-animation rules previously lived
-   under `.global-status`; the selectors were widened to
-   `.global-status` + `.activity-panel` so the older
-   hooks keep working (the old block above the workspace
-   was removed in this slice but the rules stay defensive
-   for any caller / test that may still reference the
-   class name).
+   Rendered only while a job is running or an error/reload needs
+   attention; at rest it is absent so the workspace keeps its
+   full height.
    ============================================================ */
 
-.activity-panel {
+.context-strip {
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;
   gap: 0.375rem;
   padding: 0.5rem 1.25rem;
   background: var(--slate-bg-elev);
-  border-top: 1px solid var(--slate-border);
-  font-size: 0.8rem;
-  color: var(--slate-text-muted);
-  /* `min-height: 0` keeps the flex parent honest on
-     Chromium when the disclosures inside grow tall. */
-  min-height: 0;
+  border-bottom: 1px solid var(--slate-border);
+  min-width: 0;
 }
 
-.activity-panel .activity-summary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.activity-panel .activity-state-label {
-  font-weight: 600;
-  color: var(--slate-text);
-  letter-spacing: -0.005em;
-  text-transform: none;
-  margin-right: 0.25rem;
-}
-
-.activity-panel .activity-state-value {
-  /* Allows the running / finished state text to wrap on
-     narrow viewports instead of overflowing the panel. */
+.context-strip .error,
+.context-strip .warning {
+  margin: 0;
   overflow-wrap: anywhere;
 }
 
-.activity-panel .activity-actions {
+.context-strip-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.375rem;
-  margin-left: auto;
-  align-items: center;
-}
-
-.activity-panel .activity-actions button {
-  padding: 0.2rem 0.55rem;
-  font-size: 0.75rem;
-}
-
-.activity-panel .activity-actions button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.activity-panel details.activity-disclosure {
-  border: 1px solid var(--slate-border);
-  background: var(--slate-bg);
-  border-radius: 0.375rem;
-  padding: 0.25rem 0.5rem;
-  font-size: 0.78rem;
-}
-
-.activity-panel details.activity-disclosure > summary {
-  cursor: pointer;
-  list-style: none;
-  color: var(--slate-text);
-  padding: 0.15rem 0.25rem;
-  /* The disclosure marker is removed; the rotated caret
-     below communicates the open state without forcing a
-     platform-specific icon. */
-}
-
-.activity-panel details.activity-disclosure > summary::-webkit-details-marker {
-  display: none;
-}
-
-.activity-panel details.activity-disclosure > summary::before {
-  content: "▸";
-  display: inline-block;
-  margin-right: 0.4rem;
-  color: var(--slate-text-muted);
-  transition: transform 120ms ease;
-}
-
-.activity-panel details.activity-disclosure[open] > summary::before {
-  transform: rotate(90deg);
-}
-
-.activity-panel details.activity-disclosure > summary:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.activity-panel details.activity-disclosure > .activity-disclosure-body {
-  padding: 0.5rem 0.25rem 0.5rem 0.5rem;
-  display: flex;
-  flex-direction: column;
   gap: 0.5rem;
-  color: var(--slate-text-muted);
-}
-
-.activity-panel .activity-disclosure-body .kv {
-  margin: 0;
-  font-size: 0.78rem;
-}
-
-.activity-panel .activity-disclosure-body .meta-text {
-  margin: 0;
-  font-size: 0.78rem;
-  color: var(--slate-text-muted);
-}
-
-.activity-panel .activity-disclosure-body .error {
-  margin: 0;
-  font-size: 0.78rem;
-  /* Long stack-trace-like connection errors wrap inside
-     the disclosure instead of overflowing the panel. */
-  overflow-wrap: anywhere;
 }
 
 @media (max-width: 760px) {
-  .activity-panel .activity-actions {
-    margin-left: 0;
-    width: 100%;
+  .context-strip {
+    padding: 0.5rem 0.75rem;
   }
-  .activity-panel .activity-summary {
-    flex-direction: column;
-    align-items: flex-start;
-  }
-}
-
-/* Legacy global-status class hooks (kept for any test
-   that may still match the class name; the original
-   rules now apply to the activity-panel as well). */
-.global-status .pill,
-.activity-panel .pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.375rem;
-  padding: 0.15rem 0.5rem;
-  border-radius: 999px;
-  background: var(--slate-bg-elev-2);
-  border: 1px solid var(--slate-border);
-  font-size: 0.75rem;
-  white-space: nowrap;
-  /* Errors / finish text inside a pill must wrap instead
-     of pushing the pill off the panel. */
-  overflow-wrap: anywhere;
-  max-width: 100%;
-}
-
-.global-status .pill.pill-running,
-.activity-panel .pill.pill-running {
-  border-color: rgba(68, 147, 248, 0.5);
-  background: var(--accent-softer);
-  color: var(--accent-hover);
-}
-
-.global-status .pill.pill-failed,
-.global-status .pill.pill-error,
-.activity-panel .pill.pill-failed,
-.activity-panel .pill.pill-error {
-  border-color: rgba(244, 112, 103, 0.5);
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-
-.global-status .pill.pill-warn,
-.activity-panel .pill.pill-warn {
-  border-color: rgba(210, 153, 34, 0.5);
-  background: rgba(210, 153, 34, 0.10);
-  color: var(--warning);
-}
-
-.global-status .pill-dot,
-.activity-panel .pill-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-}
-
-.global-status .pill.pill-running .pill-dot,
-.activity-panel .pill.pill-running .pill-dot {
-  animation: pulse 1.2s ease-in-out infinite;
-}
-
-@keyframes pulse {
-  0%, 100% { opacity: 0.5; }
-  50% { opacity: 1; }
-}
-
-.global-status .pill-actions,
-.activity-panel .pill-actions {
-  display: flex;
-  gap: 0.375rem;
-  margin-left: auto;
-  align-items: center;
-}
-
-.global-status .pill-actions button,
-.activity-panel .pill-actions button {
-  padding: 0.2rem 0.5rem;
-  font-size: 0.75rem;
 }
 
 /* ============================================================
@@ -1085,70 +907,467 @@ ul.agents .row-actions {
 }
 
 /* ============================================================
-   Plan rows
+   Agent editor dialog layout — main form + contextual sidebar.
+
+   The dialog header and footer are fixed flex children; only
+   `.editor-card .card-body` scrolls, so Save/Discard and the
+   notices stay visible on short viewports without overlapping
+   the form. The main column gives the prompt the dominant
+   writing area; model, fallbacks and permissions move into
+   the contextual sidebar. A single column stacks them on
+   narrow/mobile viewports.
    ============================================================ */
 
-ul.plan-rows li {
-  margin-block: 0.5rem;
-  padding: 0.5rem 0.75rem;
+.editor-card .card-body {
+  padding: 1rem;
+}
+
+.editor-header {
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 0.75rem;
+  min-height: 3.25rem;
+  padding: 0.75rem 1rem;
+  background: var(--slate-bg-elev-2);
+  border-bottom: 1px solid var(--slate-border);
+}
+
+.editor-header h3 {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.editor-header h3 .meta {
+  margin-left: 0;
+}
+
+.editor-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(280px, 0.95fr);
+  gap: 1rem;
+  align-items: start;
+  min-width: 0;
+}
+
+.editor-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.editor-main .row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.editor-main .row > label {
+  margin: 0;
+  padding-top: 0;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--slate-text-muted);
+}
+
+.editor-main .row > input,
+.editor-main .row > select,
+.editor-main .row > textarea {
+  width: 100%;
+  min-width: 0;
+}
+
+.editor-main .prompt-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.editor-main .prompt-row > label {
+  padding-top: 0;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--slate-text-muted);
+}
+
+.editor-main .prompt-row textarea {
+  width: 100%;
+  flex: 1 1 auto;
+  min-height: clamp(12rem, 34vh, 24rem);
+  padding: 0.625rem 0.75rem;
+  line-height: 1.5;
+}
+
+.editor-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+  padding-left: 1rem;
+  border-left: 1px solid var(--slate-border);
+}
+
+.editor-sidebar > * + * {
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--slate-border);
+}
+
+.editor-sidebar .row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.editor-sidebar .row > label {
+  margin: 0;
+  padding: 0;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--slate-text-muted);
+}
+
+.editor-sidebar .permissions {
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  min-width: 0;
+}
+
+.editor-sidebar .permissions h4 {
+  margin: 0 0 0.5rem 0;
+  font-size: 0.72rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--slate-text-muted);
+}
+
+.editor-sidebar .perm-row {
+  grid-template-columns: minmax(0, 1fr) max-content max-content;
+}
+
+.editor-sidebar .perm-row select {
+  width: auto;
+  min-width: 5.25rem;
+}
+
+.editor-sidebar .perm-add {
+  min-width: 0;
+}
+
+.editor-sidebar .perm-add label {
+  margin: 0;
+  white-space: nowrap;
+}
+
+.editor-sidebar .perm-add select {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+
+/* ---- Ordered model chain + single add picker ----
+   The chain is one CDK drop list: the first row is the
+   primary model (or the inherit placeholder), the remaining
+   rows are fallbacks numbered 1..n. The add picker uses the
+   same grouped catalog and writes only when the user clicks
+   Add model. */
+
+.model-row .model-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.model-row .model-chain {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  min-width: 0;
+}
+
+.model-chain-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  padding: 0.45rem 0.5rem;
   border: 1px solid var(--slate-border);
   border-radius: 0.375rem;
   background: var(--slate-bg);
-  overflow-wrap: anywhere;
 }
 
-/* ============================================================
-   Outcomes / discovered
-   ============================================================ */
-
-ul.outcomes li {
-  display: grid;
-  grid-template-columns: max-content max-content 1fr;
-  gap: 0.5rem 0.75rem;
-  align-items: baseline;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.8rem;
-  padding: 0.25rem 0.5rem;
+.model-chain-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 1.5rem;
+  height: 1.5rem;
   border-radius: 0.25rem;
+  cursor: grab;
+  color: var(--slate-text-dim);
+  user-select: none;
+}
+
+.model-chain-handle svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.model-chain-handle:hover {
   background: var(--slate-bg-elev-2);
-  overflow-wrap: anywhere;
+  color: var(--slate-text-muted);
 }
 
-ul.outcomes li.bad {
-  color: var(--danger);
-}
-
-ul.outcomes li .name {
-  font-weight: 600;
+.model-chain-handle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
   color: var(--slate-text);
 }
 
-ul.outcomes li.bad .name {
-  color: var(--danger);
-}
-
-ul.discovered {
+.model-chain-main {
   display: flex;
-  flex-wrap: wrap;
-  gap: 0.375rem;
+  flex-direction: column;
+  gap: 0.125rem;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
-ul.discovered li {
-  margin: 0;
+.model-chain-role {
+  font-size: 0.65rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--slate-text-muted);
 }
 
-.discovered-item {
+.model-chain-item:first-child .model-chain-role {
+  color: var(--accent);
+}
+
+.model-chain-value {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.78rem;
-  padding: 0.25rem 0.5rem;
+  color: var(--slate-text);
+  overflow-wrap: anywhere;
+}
+
+.model-chain-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex: 0 0 auto;
+}
+
+.model-chain-actions button {
+  padding: 0;
+  line-height: 1;
+}
+
+.model-chain-actions button svg,
+.perm-row button svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.model-chain.cdk-drop-list-dragging .model-chain-item:not(.cdk-drag-placeholder) {
+  transition: transform 250ms cubic-bezier(0, 0, 0.2, 1);
+}
+
+.model-chain-item.cdk-drag-preview {
+  border: 1px solid var(--accent);
   border-radius: 0.375rem;
+  background: var(--slate-bg-elev);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+}
+
+.model-chain-item.cdk-drag-placeholder {
+  opacity: 0.4;
+}
+
+.model-chain-item.cdk-drag-animating {
+  transition: transform 250ms cubic-bezier(0, 0, 0.2, 1);
+}
+
+.model-row .model-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  min-width: 0;
+}
+
+.model-row .model-picker > label,
+.model-row .model-variant > label {
+  margin: 0;
+  padding: 0;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--slate-text-muted);
+}
+
+.model-row .model-search,
+.model-row .model-custom,
+.model-row .model-select,
+.model-row .model-variant-select {
+  width: 100%;
+  min-width: 0;
+}
+
+.model-row .model-select {
+  min-height: 7rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.model-row .model-variant {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.model-row .model-variant-select,
+.model-row .model-select {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.model-row .model-empty {
+  margin: 0;
+  color: var(--slate-text-muted);
+  font-size: 0.78rem;
+}
+
+.model-row .model-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+/* ---- Editor notices + footer ---- */
+
+.editor-notices {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.4rem;
+  max-height: 30%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0.55rem 1rem;
+  background: var(--slate-bg-elev-2);
+  border-top: 1px solid var(--slate-border-strong);
+  box-shadow: 0 -6px 12px -6px rgba(0, 0, 0, 0.45);
+}
+
+.editor-notices .error,
+.editor-notices .warning {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.editor-notices button {
+  flex: 0 0 auto;
+}
+
+.editor-footer-left {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.editor-footer-left .danger {
+  border-color: rgba(244, 112, 103, 0.5);
+}
+
+.editor-footer-left .danger:focus-visible {
+  outline-color: var(--danger);
+}
+
+.editor-footer-right {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+@media (max-width: 860px) {
+  .editor-layout {
+    grid-template-columns: 1fr;
+    gap: 0.75rem;
+  }
+
+  .editor-main {
+    gap: 0.625rem;
+  }
+
+  .editor-main .row {
+    gap: 0.3rem;
+  }
+
+  .editor-main .prompt-row textarea {
+    min-height: 10rem;
+  }
+
+  .editor-sidebar {
+    padding-left: 0;
+    padding-top: 0.75rem;
+    border-left: none;
+    border-top: 1px solid var(--slate-border);
+  }
+
+  .editor-card .card-body {
+    padding: 0.75rem;
+  }
+
+  .editor-notices {
+    padding: 0.5rem 0.75rem;
+    max-height: 35%;
+  }
+}
+
+@media (max-width: 760px) {
+  .editor-card .editor-footer {
+    padding: 0.5rem 0.75rem;
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 560px) {
+  .editor-footer-left,
+  .editor-footer-right {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .editor-footer-right {
+    justify-content: flex-end;
+  }
 }
 
 /* Explicit blur fallback: never filter the workspace ancestor or its dialog. */
 .app-shell.editor-modal-open > .sidebar,
 .app-shell.editor-modal-open > .workspace > .workspace-header,
 .app-shell.editor-modal-open > .workspace > .workspace-content,
-.app-shell.editor-modal-open > .workspace > .activity-panel {
+.app-shell.editor-modal-open > .workspace > .context-strip {
   filter: blur(4px);
 }
 
@@ -1164,4 +1383,6 @@ ul.discovered li {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
 }

@@ -219,6 +219,32 @@ into the same cargo root and stops there; Arch packages, `.deb` /
 per-platform packaging are explicitly **out of scope** for this
 slice and remain gate-of-Fase-6 (D4 pendiente) work.
 
+### Web mode (sin Tauri)
+
+Para usar la GUI en un navegador normal contra un servidor loopback
+sin compilar Tauri ni requerir GTK/WebKit:
+
+```sh
+npm run web            # desde la raíz del repo (delega en spikes/tauri-angular)
+```
+
+El comando hace `npm run build` del frontend y lanza el binario
+`agenthd-web` (`cargo run --no-default-features --features web`),
+que sirve el `dist/` real y la API por `POST /api/<command>` +
+SSE `/events` en `http://127.0.0.1:14721` (`AGENTHD_WEB_PORT`
+configurable). El frontend conserva Tauri IPC en escritorio y usa
+el adaptador de navegador (`src/app/transport.ts`) para comandos,
+errores 400/409 y eventos `CurrentView`; `listen` espera el
+handshake SSE real, cierra mutaciones al desconectar y las reabre
+solo tras reconexión + `op_current`. El servidor identifica su
+instancia en HTTP/SSE y un reinicio bloquea acciones remotas
+(conservando borradores) hasta recarga explícita. El CSP de
+`web.rs` no permite scripts inline, por lo que el build de Angular
+no inyecta CSS crítico como script inline. No instala nada en el
+host.
+Detalle y límites: `spikes/tauri-angular/README.md` → "Modo web
+(sin Tauri)".
+
 ### Empty checkout
 
 An empty `agents/` directory is intentional: a freshly cloned checkout

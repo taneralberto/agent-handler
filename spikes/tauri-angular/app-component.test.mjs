@@ -47,6 +47,10 @@ const DTO_TS = readFileSync(
   resolvePath(__dirname, "src/app/editor-dto.ts"),
   "utf8",
 );
+const TRANSPORT_TS = readFileSync(
+  resolvePath(__dirname, "src/app/transport.ts"),
+  "utf8",
+);
 
 /** Transpile a TS source to ESM JavaScript. The compiler
  *  options are kept minimal: target ES2022 (Node 22
@@ -384,8 +388,9 @@ class DeferredListen {
  *  statements to read the DTO from a local variable
  *  the harness sets in the same closure. */
 async function loadHarness({ invoke, listen }) {
-  // Transpile the DTO and component sources.
+  // Transpile the DTO, transport and component sources.
   const dtoJs = transpile(DTO_TS, "editor-dto.ts");
+  const transportJs = transpile(TRANSPORT_TS, "transport.ts");
   const componentJs = transpile(COMPONENT_TS, "app.component.ts");
 
   // The harness's `signal` is a minimal stub. The
@@ -466,6 +471,13 @@ async function loadHarness({ invoke, listen }) {
     // for any production reference that may
     // survive transpilation.
     const ElementRef = class { constructor(nativeElement) { this.nativeElement = nativeElement; } };
+    // Helm component import arrays are Angular metadata only;
+    // the DOM-less harness never renders the template.
+    const HlmBadgeImports = [];
+    const HlmButtonImports = [];
+    const HlmCardImports = [];
+    const HlmInputImports = [];
+    const DragDropModule = [];
     `;
 
   // The Tauri stubs read from the harness's
@@ -476,12 +488,13 @@ async function loadHarness({ invoke, listen }) {
   // `__harnessInvoke` / `__harnessListen` before
   // evaluating the script.
   const tauriCoreStub = `
-    const invoke = async function(command, args) {
+    const tauriInvoke = async function(command, args) {
       return await globalThis.__harnessInvoke(command, args);
     };
+    const isTauri = function() { return true; };
     `;
   const tauriEventStub = `
-    const listen = async function(name, handler) {
+    const tauriListen = async function(name, handler) {
       return await globalThis.__harnessListen(name, handler);
     };
     `;
@@ -491,6 +504,9 @@ async function loadHarness({ invoke, listen }) {
   // closure; ESM `import` is not available in
   // `vm.runInContext`).
   const dtoNoImports = dtoJs
+    .replace(/^import .*?;\s*$/gm, "")
+    .replace(/^export\s+/gm, "");
+  const transportNoImports = transportJs
     .replace(/^import .*?;\s*$/gm, "")
     .replace(/^export\s+/gm, "");
   const componentNoImports = componentJs
@@ -508,6 +524,7 @@ async function loadHarness({ invoke, listen }) {
     ${tauriCoreStub}
     ${tauriEventStub}
     ${dtoNoImports}
+    ${transportNoImports}
     ${componentNoImports}
     return {
       deepCopyDto,
@@ -864,7 +881,12 @@ test("all editor public mutations refuse busy, pending, active job and disconnec
     const harness = await setup();
     const component = newComponent(harness);
     await openCrudEditor(harness, component);
-    const draft = component.editDraft();
+    const draft = {
+      ...component.editDraft(),
+      model: "other/model",
+      fallback_models: ["manual/fallback"],
+    };
+    component.editDraft.set(draft);
     const calls = harness.invokeCtrl.recorder.length;
     if (gate === "busy") component.busy.set(true);
     if (gate === "pending") component.startPending.set(true);
@@ -884,12 +906,12 @@ test("all editor public mutations refuse busy, pending, active job and disconnec
     component.addPermissionKey("write");
     component.removePermissionKey("bash");
     component.applyDiscoveredModel("other/model");
-    component.onModelVariantChange("other/model#variant");
-    component.fallbackSelection.set("other/model");
-    component.fallbackCustomInput.set("manual/fallback");
-    component.addSelectedFallback();
-    component.addManualFallback();
-    component.removeFallback(0);
+    component.onModelSelectChange("other/model#variant");
+    component.onModelCustomInput("manual/fallback");
+    component.addSelectedModel();
+    component.moveModel(0, 1);
+    component.dropModel({ previousIndex: 0, currentIndex: 1 });
+    component.removeModelAt(0);
     component.discoveryVariantChoice.set({ "other/model": "other/model#variant" });
     component.applyDiscoveryGroup("other/model");
     assert.equal(harness.invokeCtrl.recorder.length, calls, gate);
@@ -1937,28 +1959,18 @@ test("static-template: editor dialog is hoisted outside all per-view blocks and 
     dialogOpen > wcOpen,
     "editor <dialog> must be rendered AFTER .workspace-content (not nested inside the scroll container)",
   );
-  // The dialog must be AFTER the JOB view's closing
-  // tag. The JOB view is the last per-view block; if
-  // the dialog lived inside it, switching activeView
-  // to "agents" would hide the dialog too. The
-  // strict outside-views contract is the fix for the
-  // "editor lost on list failure / row disappearance
-  // / nav" failure mode the directive calls out.
-  const jobViewStart = html.indexOf(
-    `<div class="view" [hidden]="activeView() !== 'job'">`,
+  // The dialog must be AFTER every per-view block. If
+  // it lived inside one, switching activeView would
+  // hide the dialog too. The strict outside-views
+  // contract is the fix for the "editor lost on list
+  // failure / row disappearance / nav" failure mode
+  // the directive calls out.
+  assert.equal(
+    html.includes(`activeView() !== 'job'`),
+    false,
+    "the Actividad/job view block must be removed",
   );
-  assert.ok(jobViewStart > 0, "job view block must exist");
-  // The JOB view's closing </div> is the next
-  // closing tag after its opening <div class="view">.
-  // We scan for the matching `</div>` by counting
-  // opens / closes from the JOB view start — but a
-  // simpler approach: the JOB view is the LAST per-
-  // view block, so the dialog's index past the JOB
-  // view's start is sufficient. We additionally
-  // assert the dialog's index is past every other
-  // per-view block's start, so the dialog is
-  // definitively outside all of them.
-  for (const id of ["agents", "sync", "tools", "models", "settings", "job"]) {
+  for (const id of ["agents", "sync", "tools", "models", "settings"]) {
     const viewStart = html.indexOf(
       `<div class="view" [hidden]="activeView() !== '${id}'">`,
     );
@@ -1981,7 +1993,7 @@ test("static-template: editor dialog is hoisted outside all per-view blocks and 
   );
   // The editor block must NOT be inside the agents
   // list `agents()` `@for` (the legacy failure mode).
-  const forStart = html.indexOf("@for (a of agents();");
+  const forStart = html.indexOf("@for (a of filteredAgents();");
   const forEnd = html.indexOf("</ul>", forStart);
   assert.ok(
     editorStart > forEnd,
@@ -3851,7 +3863,7 @@ test("operation-plan read-only inventory preserves wire labels and renders paths
     assert.ok(html.includes(`row.${field}`), `renders wire ${field}`);
   }
   assert.ok(html.includes("STALE — retained previous snapshot"));
-  assert.ok(html.includes("not an executable plan"));
+  assert.ok(!html.includes("not an executable plan"));
   assert.ok(html.includes("No plan rows in this snapshot."));
   assert.ok(!html.includes("Target writes to the\n      configured checkout"));
   component.ngOnDestroy();
@@ -4016,8 +4028,11 @@ test("view navigation: setView flips readonly signal without IPC", async () => {
   assert.equal(component.activeViewTitle(), "Models");
   component.setView("settings");
   assert.equal(component.activeViewTitle(), "Settings");
-  component.setView("job");
-  assert.equal(component.activeViewTitle(), "Actividad");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.views.map((v) => v.id))),
+    ["agents", "sync", "tools", "models", "settings"],
+    "sidebar exposes exactly the five remaining views",
+  );
   // setView back to agents.
   component.setView("agents");
   assert.equal(component.activeView(), "agents");
@@ -4082,7 +4097,6 @@ test("view navigation: never an open editor draft", async () => {
   component.setView("sync");
   component.setView("tools");
   component.setView("settings");
-  component.setView("job");
   component.setView("agents");
   // Draft, context, original snapshot, dirty flag, editActionConfirm
   // are all preserved verbatim.
@@ -4118,7 +4132,6 @@ test("view navigation: list and metadata refresh on nav NOT triggered", async ()
   component.setView("tools");
   component.setView("models");
   component.setView("settings");
-  component.setView("job");
   component.setView("agents");
   // No wire calls were issued.
   assert.equal(harness.invokeCtrl.recorder.length, wireBaseline);
@@ -4159,20 +4172,23 @@ test("view navigation: badge / count helpers", async () => {
   assert.equal(JSON.stringify(component.activeViewBadge()), JSON.stringify({ label: "stale", tone: "warning" }));
   component.setView("agents");
   assert.equal(component.activeViewBadge(), null);
-  // Push a running job; the job view shows running.
+  // A running job no longer has a dedicated sidebar view or
+  // header badge; it only enables the contextual Cancel action.
   harness.listenCtrl.fire("agenthd-operation", view("1", snapshot({ id: "job-X", phase: "running" })));
   await new Promise((r) => setImmediate(r));
-  component.setView("job");
-  assert.equal(JSON.stringify(component.activeViewBadge()), JSON.stringify({ label: "running", tone: "accent" }));
-  assert.equal(component.viewBadgeCount("job"), 1);
-  // Terminal failure.
+  assert.equal(component.activeJob(), true);
+  assert.equal(component.activeViewBadge(), null);
+  assert.equal(component.viewBadgeCount("agents"), 2);
+  // Terminal failure with an error keeps the error detail
+  // available for the contextual alert, without reviving a view.
   harness.listenCtrl.fire("agenthd-operation", view(
     "2",
-    snapshot({ id: "job-X", phase: "finished", finish: "failed" }),
+    snapshot({ id: "job-X", phase: "finished", finish: "failed", error: "sync failed" }),
   ));
   await new Promise((r) => setImmediate(r));
-  assert.equal(JSON.stringify(component.activeViewBadge()), JSON.stringify({ label: "failed", tone: "danger" }));
-  assert.equal(component.viewBadgeWarning("job"), true);
+  assert.equal(component.activeJob(), false);
+  assert.equal(component.jobFailureError(), "sync failed");
+  assert.equal(component.activeViewBadge(), null);
 });
 
 test("view navigation: settings / list errors surface as global sidebar warnings so failures are not lost on nav", async () => {
@@ -4370,306 +4386,148 @@ test("static-a11y: primary button background pair clears WCAG AA 4.5 with white 
 });
 
 // ===========================================================================
-// Persistent Actividad footer panel. The bottom panel is the
-// single source of truth for:
-//   * activity / connection / mutation pills
-//   * Cancel, Refresh status, Retry connection, Ver detalles
-//     actions
-// It must:
-//   1. be rendered OUTSIDE `.workspace-content` (the scroll
-//      container) and OUTSIDE every per-view block so it is
-//      visible on every view, including readiness=false /
-//      startPending / hidden views;
-//   2. sit BELOW the scroll container in the DOM order
-//      (i.e. after `.workspace-content`) so the layout is
-//      sticky-bottom;
-//   3. keep the Cancel button visible-but-disabled while
-//      idle (no active job) and the connection error pill
-//      visible-while-not-behind-a-disclosure when set;
-//   4. expose the "Ver detalles" button that calls
-//      `setView('job')` so the existing detail view remains
-//      the authoritative per-job destination;
-//   5. keep `currentView` / `activeView` / draft / confirm /
-//      activeJob state untouched on nav — the footer is a
-//      pure read of existing signals, no new IPC, no new
-//      timers / auto-hide / auto-discard / resets.
+// Removed Actividad surface. The sidebar no longer has a job view,
+// there is no persistent footer, and the editor has no activity block.
+// Only minimal contextual controls remain: Cancel while executing and
+// error / Retry when the connection or operation needs attention.
 // ===========================================================================
 
-test("static-template: actividad panel is mounted below workspace-content and outside every per-view block", () => {
+test("static-template: Actividad view and persistent footer are removed", () => {
   const html = readFileSync(
     resolvePath(__dirname, "src/app/app.component.html"),
     "utf8",
   );
-  // The panel must exist. We search for the literal
-  // `activity-panel` class name and the opening `<footer`
-  // tag that carries it; the template also contains an
-  // unrelated `<footer class="card-footer">` inside the
-  // card grid, so we anchor on the activity-panel class
-  // rather than the bare tag.
-  const panelClassIdx = html.indexOf('class="activity-panel"');
-  assert.ok(panelClassIdx > 0, "activity-panel class must exist in the template");
-  // Walk back to the opening `<footer` of the activity
-  // panel. The class attribute is on its own line; the
-  // `<footer` tag is the previous non-whitespace token.
-  const footerOpenIdx = html.lastIndexOf("<footer", panelClassIdx);
-  assert.ok(footerOpenIdx > 0, "activity-panel must be inside a <footer> element");
-  // Find the closing `>` of the opening tag (the next `>`
-  // that is not inside an attribute value).
-  const footerTagEnd = html.indexOf(">", panelClassIdx);
-  assert.ok(footerTagEnd > 0, "activity-panel <footer> tag must close");
-  const footerTag = html.slice(footerOpenIdx, footerTagEnd + 1);
-  assert.ok(
-    /class\s*=\s*"[^"]*\bactivity-panel\b/.test(footerTag),
-    "activity-panel <footer> must carry the activity-panel class",
-  );
-  assert.match(
-    footerTag,
-    /role="contentinfo"/,
-    "activity-panel must expose role=contentinfo for assistive tech",
-  );
-  // From here on, `panelStart` is the true activity-panel
-  // <footer> opening.
-  const panelStart = footerOpenIdx;
-  // The panel must be AFTER `.workspace-content`'s opening
-  // tag — i.e. it sits BELOW the scroll container in the
-  // DOM, not above it (the legacy placement was the top of
-  // `.workspace` and is now forbidden).
-  const wcOpen = html.indexOf('<div class="workspace-content">');
-  assert.ok(wcOpen > 0, "workspace-content must exist");
-  assert.ok(
-    panelStart > wcOpen,
-    "activity-panel must be rendered AFTER .workspace-content (sticky-bottom layout)",
-  );
-  // The panel must be OUTSIDE the JOB view (`[hidden]` arm)
-  // so it is not hidden when the per-view is `hidden`. The
-  // JOB view starts with `<div class="view" [hidden]="activeView() !== 'job'">`.
-  const jobViewStart = html.indexOf(
-    `<div class="view" [hidden]="activeView() !== 'job'">`,
-  );
-  assert.ok(jobViewStart > 0, "job view block must exist");
-  const jobViewEnd = html.indexOf("</div>", jobViewStart);
-  // The footer must come AFTER the JOB view's closing
-  // div, i.e. it is a sibling of the per-view blocks.
-  assert.ok(
-    panelStart > jobViewEnd,
-    "activity-panel must be outside the per-view blocks so it stays visible on hidden views",
-  );
-  // The panel must be INSIDE `.workspace` (a child of
-  // `<section class="workspace">`) — confirmed by the
-  // placement before `</section>`.
-  const sectionClose = html.indexOf("</section>", panelStart);
-  assert.ok(
-    sectionClose > panelStart,
-    "activity-panel must close before </section> (it is a child of .workspace)",
-  );
-  // The activity-state pill must be the literal "Actividad"
-  // label and the idle text must be "Sin operaciones en
-  // curso" — the spec's contract for the new footer.
-  assert.match(html, /Sin operaciones en curso/);
-  assert.match(html, /class="activity-state-label">Actividad</);
-  // The connection error pill must be present-and-visible
-  // (not gated behind a `<details>` open state) so failures
-  // are not lost on nav. The diagnostic summary MAY be a
-  // native `<details>`, but the error text itself is always
-  // shown via the pill.
-  const errPillIdx = html.indexOf('class="pill pill-error"');
-  assert.ok(errPillIdx > 0, "connection error pill must exist in the activity panel");
-  assert.ok(errPillIdx > wcOpen, "connection error pill must live in the activity panel (below workspace-content)");
-  // The "Ver detalles" button must call `setView('job')` so
-  // it reuses the existing detail view id without rewiring
-  // navigation.
-  assert.match(
-    html,
-    /\(click\)="setView\('job'\)"[\s\S]{0,200}data-testid="activity-ver-detalles"/,
-    "Ver detalles must call setView('job') and be reachable from the footer",
-  );
-  // The Cancel button is the same method used in the
-  // legacy top panel; it must remain visible at all times
-  // (the spec only allows `disabled` while idle, never
-  // `hidden`).
-  const cancelIdx = html.indexOf('(click)="cancelActiveJob()"');
-  assert.ok(cancelIdx > 0, "cancel button must exist in the activity panel");
-  assert.ok(cancelIdx > wcOpen, "cancel button must live in the activity panel");
-  assert.match(
-    html.slice(cancelIdx, cancelIdx + 400),
-    /Cancelar/,
-    "Cancel button label must be present and reachable",
-  );
-  // The Refresh status + Retry connection actions are also
-  // expected (they were present in the legacy top panel and
-  // must not have been removed by the move).
-  assert.ok(html.indexOf('(click)="refreshJobStatus()"') > 0, "refreshJobStatus action must remain wired");
-  assert.ok(html.indexOf('(click)="retryConnection()"') > 0, "retryConnection action must remain wired");
-});
-
-test("static-template: activity panel is the only place the global cancel / status buttons live (no duplicate top panel)", () => {
-  const html = readFileSync(
-    resolvePath(__dirname, "src/app/app.component.html"),
-    "utf8",
-  );
-  // The legacy `.global-status` block was the top-of-
-  // workspace panel. It must NOT be mounted anymore (the new
-  // design moves the whole panel to the bottom). The CSS
-  // still carries the class as a legacy hook, but the
-  // template must not render it.
-  const topPanelIdx = html.indexOf('<div class="global-status"');
+  // The dedicated job view is gone; only the five operational views remain.
   assert.equal(
-    topPanelIdx,
-    -1,
-    "legacy top-of-workspace .global-status must be removed; the bottom .activity-panel replaces it",
+    html.includes(`activeView() !== 'job'`),
+    false,
+    "no Actividad/job per-view block may remain",
   );
-  // The activity panel must own the always-visible summary
-  // actions: Cancel, Refresh status, Ver detalles. Retry
-  // connection also lives in the activity panel's
-  // connection disclosure; the JOB view's per-view
-  // connection card is allowed to keep its own Retry
-  // button (it's a separate, large content area, not a
-  // duplicate of the bottom panel).
-  //
-  // The editor <dialog> ALSO exposes Cancel + Refresh
-  // status (a compact ACTIVE activity section inside the
-  // modal: a native <dialog> backdrop is `inert`, so the
-  // bottom panel is not interactive while the editor is
-  // open — the in-modal copy is the single source of
-  // truth for those actions while the modal is open).
-  // We accept EXACTLY TWO wirings of cancel /
-  // refreshJobStatus: one in the activity panel,
-  // one in the editor dialog. Any other placement
-  // is a bug.
-  const cancelCount = (html.match(/\(click\)="cancelActiveJob\(\)"/g) ?? []).length;
-  const refreshCount = (html.match(/\(click\)="refreshJobStatus\(\)"/g) ?? []).length;
-  const verDetallesCount = (html.match(/data-testid="activity-ver-detalles"/g) ?? []).length;
-  assert.equal(
-    cancelCount,
-    2,
-    "cancel must be wired exactly twice (activity panel summary + editor dialog)",
-  );
-  assert.equal(
-    refreshCount,
-    2,
-    "refresh status must be wired exactly twice (activity panel summary + editor dialog)",
-  );
-  assert.equal(
-    verDetallesCount,
-    1,
-    "Ver detalles must be wired exactly once (in the activity panel summary)",
-  );
-  // The editor <dialog> opening tag is the marker for
-  // the second wiring; we assert the second
-  // cancelActiveJob lives INSIDE the dialog (i.e. its
-  // index is past the dialog's opening `<dialog` tag
-  // and before its closing `</dialog>` tag). The same
-  // goes for refreshJobStatus.
-  const dialogOpen = html.indexOf('<dialog\n      #editorDialog');
-  assert.ok(dialogOpen > 0, "editor <dialog #editorDialog> must exist");
-  const dialogClose = html.indexOf("</dialog>", dialogOpen);
-  assert.ok(dialogOpen > 0 && dialogClose > dialogOpen, "editor <dialog> must exist");
-  const cancelIdxs = [
-    ...html.matchAll(/\(click\)="cancelActiveJob\(\)"/g),
-  ].map((m) => m.index ?? -1);
-  const refreshIdxs = [
-    ...html.matchAll(/\(click\)="refreshJobStatus\(\)"/g),
-  ].map((m) => m.index ?? -1);
-  // Exactly one cancelActiveJob lives in the activity
-  // panel (before the <dialog>) and exactly one lives
-  // in the editor dialog (after the <dialog> open).
-  const cancelInPanel = cancelIdxs.filter((i) => i < dialogOpen).length;
-  const cancelInDialog = cancelIdxs.filter((i) => i > dialogOpen && i < dialogClose).length;
-  const refreshInPanel = refreshIdxs.filter((i) => i < dialogOpen).length;
-  const refreshInDialog = refreshIdxs.filter((i) => i > dialogOpen && i < dialogClose).length;
-  assert.equal(cancelInPanel, 1, "cancel: one wiring in activity panel");
-  assert.equal(cancelInDialog, 1, "cancel: one wiring in editor dialog");
-  assert.equal(refreshInPanel, 1, "refreshJobStatus: one wiring in activity panel");
-  assert.equal(refreshInDialog, 1, "refreshJobStatus: one wiring in editor dialog");
-  // Cancel + Refresh + Ver detalles must live inside the
-  // activity-panel block, not above `.workspace-content`
-  // (the legacy top-panel placement). We locate the
-  // activity panel start and the workspace-content open
-  // tag, and check that each wiring is below the
-  // workspace-content.
-  const panelClassIdx = html.indexOf('class="activity-panel"');
-  const panelStart = panelClassIdx > 0
-    ? html.lastIndexOf("<footer", panelClassIdx)
-    : -1;
-  const wcOpen = html.indexOf('<div class="workspace-content">');
-  assert.ok(panelStart > 0 && wcOpen > 0, "panel + workspace-content must exist");
-  assert.ok(panelStart > wcOpen, "panel must sit below workspace-content in DOM order");
-  for (const wiring of [
-    'data-testid="activity-ver-detalles"',
+  for (const removed of [
+    'class="activity-panel"',
+    'data-testid="activity-panel"',
+    "activity-disclosure",
+    "activity-ver-detalles",
+    "Sin operaciones en curso",
+    "Resumen de la última operación",
+    "Diagnóstico de conexión",
+    "setView('job')",
+    'aria-label="Actividad"',
   ]) {
-    const idx = html.indexOf(wiring);
-    assert.ok(idx > 0, `${wiring} must be wired somewhere in the template`);
-    assert.ok(
-      idx > wcOpen && idx < html.length,
-      `${wiring} must be wired below .workspace-content (in the activity panel), not above it`,
+    assert.equal(
+      html.includes(removed),
+      false,
+      `obsolete activity surface must be removed: ${removed}`,
     );
   }
+  // The only footer left is the editor dialog's fixed action footer; no
+  // persistent role=contentinfo strip may remain beside the workspace.
+  const footerCount = (html.match(/<footer\b/g) ?? []).length;
+  assert.equal(footerCount, 1, "only the editor card footer may remain");
+  assert.match(html, /<footer class="card-footer editor-footer">/);
+  assert.equal(html.includes('role="contentinfo"'), false);
+  // The workspace content is still the single scroll container.
+  const wcOpen = html.indexOf('<div class="workspace-content">');
+  assert.ok(wcOpen > 0, ".workspace-content must exist");
 });
 
-test("static-template: actividad panel renders an idle label even with no currentView", async () => {
-  // No IPC, no bootstrap, no listeners — the component is
-  // in its empty post-construct state. The activity panel
-  // must still expose an "Actividad · Sin operaciones en
-  // curso" state (the only requirement is that the
-  // component's getters tolerate a null `currentView` and
-  // do not throw, which is the same fail-closed contract
-  // the existing tests already enforce for the JOB view).
+test("static-template: contextual Cancel and Retry are minimal and properly gated", () => {
+  const html = readFileSync(
+    resolvePath(__dirname, "src/app/app.component.html"),
+    "utf8",
+  );
+  const cancelWiring = '(click)="cancelActiveJob()"';
+  const retryWiring = '(click)="retryConnection()"';
+  const cancelIdxs = [...html.matchAll(/\(click\)="cancelActiveJob\(\)"/g)].map((m) => m.index ?? -1);
+  const retryIdxs = [...html.matchAll(/\(click\)="retryConnection\(\)"/g)].map((m) => m.index ?? -1);
+  assert.equal(cancelIdxs.length, 2, "Cancel is wired once in the workspace strip and once in the modal");
+  assert.equal(retryIdxs.length, 2, "Retry is wired once in the workspace strip and once in the modal");
+  for (const idx of cancelIdxs) {
+    const before = html.slice(Math.max(0, idx - 500), idx);
+    assert.ok(
+      before.includes("@if (activeJob())"),
+      "each Cancel button must be gated by activeJob() so it appears only while executing",
+    );
+    assert.ok(
+      html.slice(idx, idx + 300).includes("Cancelar"),
+      "Cancel button label must remain Cancelar",
+    );
+  }
+  for (const idx of retryIdxs) {
+    const before = html.slice(Math.max(0, idx - 500), idx);
+    assert.ok(
+      before.includes("@if (connectionRetryAvailable())"),
+      "each Retry button must be gated by connectionRetryAvailable()",
+    );
+    assert.ok(
+      html.slice(idx, idx + 300).includes("Reintentar"),
+      "Retry button label must remain Reintentar",
+    );
+  }
+  // Refresh status and Ver detalles belonged to the removed footer/view.
+  assert.equal(html.includes('(click)="refreshJobStatus()"'), false);
+  assert.equal(html.includes("Ver detalles"), false);
+  // Context strip only exists when operation/connection context needs it.
+  const stripStart = html.indexOf('<div class="context-strip"');
+  assert.ok(stripStart > 0, "contextual operation strip must exist");
+  const stripGate = html.slice(Math.max(0, stripStart - 220), stripStart);
+  assert.match(
+    stripGate,
+    /@if \(activeJob\(\) \|\| jobError\(\) \|\| jobFailureError\(\) \|\| connectionError\(\) \|\| reloadRequired\(\)\)/,
+    "context strip must render only for running/error/reload states",
+  );
+  assert.ok(stripStart > html.indexOf("</header>"), "context strip must follow the header");
+  assert.ok(
+    stripStart < html.indexOf('<div class="workspace-content">'),
+    "context strip must sit above the workspace scroll container",
+  );
+  // Important errors remain visible with alert semantics.
+  const stripEnd = html.indexOf('<div class="workspace-content">', stripStart);
+  const strip = html.slice(stripStart, stripEnd);
+  for (const token of [
+    "@if (jobError(); as err)",
+    "@if (jobFailureError(); as err)",
+    "@if (connectionError(); as err)",
+    "@if (reloadRequired())",
+  ]) {
+    assert.ok(strip.includes(token), `context strip must surface ${token}`);
+  }
+  assert.ok(strip.includes('role="alert"'), "context errors must be announced as alerts");
+  // No summary/indicators at rest in the strip.
+  assert.equal(strip.includes("listener"), false);
+  assert.equal(strip.includes("mutaciones"), false);
+  assert.equal(strip.includes("Sin operaciones"), false);
+});
+
+test("contextual operation helpers: only expose retry/error when applicable", async () => {
   const harness = await setup();
   const component = newComponent(harness);
-  // No `enqueue` calls — the component sits with
-  // `currentView() === null` and `activeView() === "agents"`.
-  // `currentJob()` is therefore null. The activity helpers
-  // must not throw.
+  // Empty post-construct state must not throw or show contextual errors.
   assert.equal(component.currentJob(), null);
   assert.equal(component.activeJob(), false);
-  // `activityOperationLabel` and `activityFinishLabel` are
-  // presentational: they translate wire identifiers and
-  // must not throw on unknown / null values.
+  assert.equal(component.jobFailureError(), null);
+  assert.equal(component.connectionRetryAvailable(), false);
+  assert.equal(component.connectionError(), null);
+  assert.equal(component.reloadRequired(), null);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.views.map((v) => v.id))),
+    ["agents", "sync", "tools", "models", "settings"],
+  );
+  // Presentational label helpers remain tolerant of unknown values.
   assert.equal(component.activityOperationLabel("sync_agents"), "Sincronizar agentes");
-  assert.equal(component.activityOperationLabel("install_skills"), "Instalar habilidades");
-  assert.equal(component.activityOperationLabel("install_tool"), "Instalar herramienta");
-  assert.equal(component.activityOperationLabel("discover_models"), "Descubrir modelos");
-  // Unknown kinds round-trip verbatim (no lossy translation).
   assert.equal(component.activityOperationLabel("nope"), "nope");
-  // Finish labels.
-  assert.equal(component.activityFinishLabel("completed"), "completada");
   assert.equal(component.activityFinishLabel("failed"), "falló");
-  assert.equal(component.activityFinishLabel("cancelled"), "cancelada");
-  assert.equal(component.activityFinishLabel("running"), "en curso");
   assert.equal(component.activityFinishLabel("phase-not-yet-finished"), "phase-not-yet-finished");
-  // The Cancel button is reachable (the wiring exists in
-  // the template) but is disabled because there is no
-  // active job. We assert the source-side condition that
-  // gates the button — the template binds
-  // `[disabled]="cancelInflight() || !activeJob() || !isJobRunning()"`,
-  // so the gate is `activeJob() && isJobRunning()`. With
-  // no current job, both are `false` and the button is
-  // disabled. The activity panel does NOT hide the button
-  // — it stays visible (label "Cancelar") for the user
-  // to discover.
-  assert.equal(component.isJobRunning(), false);
-  // The "Ver detalles" button must call `setView('job')`,
-  // which is the same view id the sidebar already targets;
-  // calling it does not change the route, only the active
-  // view signal — and it preserves the draft / confirm /
-  // activeJob state. We assert that calling it from the
-  // activity panel is a no-op for the open editor draft.
-  // (We don't open an editor here — we just confirm the
-  // signal flips and no IPC fires.)
-  const wireBefore = harness.invokeCtrl.recorder.length;
-  component.setView("job");
-  assert.equal(component.activeView(), "job");
-  assert.equal(harness.invokeCtrl.recorder.length, wireBefore, "setView('job') must not issue any IPC");
-  // And navigating away must not reset the activity
-  // panel's helpers — they continue to work.
-  component.setView("agents");
-  assert.equal(component.activityOperationLabel("sync_agents"), "Sincronizar agentes");
+  // Retry appears for a connection error, disappears for reload-required.
+  component.connectionError.set("listener failed");
+  assert.equal(component.connectionRetryAvailable(), true);
+  component.reloadRequired.set("instance changed");
+  assert.equal(component.connectionRetryAvailable(), false);
 });
 
-test("static-template: bottom panel keeps Cancel + Refresh reachable on hidden views and during startPending", async () => {
+test("contextual controls stay independent of the active view and pending starts", async () => {
   const harness = await setup();
   const component = newComponent(harness);
-  // Bootstrap so the component is healthy.
   harness.invokeCtrl.enqueue("op_current", () => view("0", null));
   harness.invokeCtrl.enqueue("settings_status", () => ({
     settings_file: "/x",
@@ -4681,29 +4539,12 @@ test("static-template: bottom panel keeps Cancel + Refresh reachable on hidden v
   await component.ngOnInit();
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
-  // No active job, no connection error, no startPending.
+  // No active job -> no cancel context.
   assert.equal(component.activeJob(), false);
-  assert.equal(component.connectionError(), null);
-  // The HTML template's [disabled] gate on Cancel is
-  // `cancelInflight() || !activeJob() || !isJobRunning()`.
-  // With no active job, the button is disabled — but the
-  // template does NOT use [hidden] on it, so it is always
-  // rendered. The activity panel's `Ver detalles` button
-  // is always rendered and never disabled.
-  // Switch to a hidden view (we choose Settings, which is
-  // a non-JOB view). The activity panel must still be
-  // reachable — the panel lives outside the per-view
-  // blocks, so the [hidden] on the JOB view does not
-  // affect it.
-  component.setView("settings");
-  // The signal flipped; no IPC.
-  assert.equal(component.activeView(), "settings");
-  // The Cancel gate still depends only on `activeJob()` /
-  // `isJobRunning()` — it is NOT gated on the active view
-  // or any per-view flag.
   assert.equal(component.isJobRunning(), false);
-  // Push a running job through the listener so we can
-  // verify the gate flips without nav.
+  component.setView("settings");
+  assert.equal(component.activeView(), "settings");
+  // Running job enables the contextual Cancel regardless of the active view.
   harness.listenCtrl.fire(
     "agenthd-operation",
     view("1", snapshot({ id: "job-A", phase: "running" })),
@@ -4711,25 +4552,23 @@ test("static-template: bottom panel keeps Cancel + Refresh reachable on hidden v
   await new Promise((r) => setImmediate(r));
   assert.equal(component.activeJob(), true);
   assert.equal(component.isJobRunning(), true);
-  // The activity helpers must keep working while the JOB
-  // view is hidden behind a different activeView.
-  assert.equal(component.activityOperationLabel("sync_agents"), "Sincronizar agentes");
-  // Navigate to a non-JOB view; the activity panel must
-  // still surface the running job. The component-level
-  // state (currentJob) is shared across views, so the
-  // helpers keep returning the right value.
   component.setView("tools");
   assert.equal(component.activeView(), "tools");
   assert.equal(component.activeJob(), true);
-  // And the activity's `Ver detalles` button just calls
-  // setView('job') — re-verify.
+  // Navigation is still pure local state; no IPC.
   const before = harness.invokeCtrl.recorder.length;
-  component.setView("job");
-  assert.equal(component.activeView(), "job");
+  component.setView("sync");
+  assert.equal(component.activeView(), "sync");
   assert.equal(harness.invokeCtrl.recorder.length, before);
+  // A pending start without a running snapshot does not enable Cancel.
+  harness.listenCtrl.fire("agenthd-operation", view("2", null));
+  await new Promise((r) => setImmediate(r));
+  component.startPending.set(true);
+  assert.equal(component.activeJob(), false);
+  assert.equal(component.isJobRunning(), false);
 });
 
-test("static-template: layout — workspace uses 100dvh with a 100vh fallback and the activity panel sits below the scroll container", () => {
+test("static-template: layout — workspace uses 100dvh fallback and no footer panel consumes space", () => {
   const css = readFileSync(
     resolvePath(__dirname, "src/styles.css"),
     "utf8",
@@ -4741,35 +4580,29 @@ test("static-template: layout — workspace uses 100dvh with a 100vh fallback an
   const shellBlock = css.slice(shellIdx, css.indexOf("}", shellIdx));
   assert.match(shellBlock, /height:\s*100vh/, "app-shell must keep the 100vh fallback");
   assert.match(shellBlock, /height:\s*100dvh/, "app-shell must use 100dvh when available");
-  // The activity panel must be `flex: 0 0 auto` so it
-  // does not stretch the workspace column and pushes the
-  // scroll container instead of overlaying it.
-  const panelIdx = css.indexOf(".activity-panel {");
-  assert.ok(panelIdx > 0, ".activity-panel rule must exist");
-  const panelBlock = css.slice(panelIdx, css.indexOf("}", panelIdx));
-  assert.match(
-    panelBlock,
-    /flex:\s*0\s+0\s+auto/,
-    "activity-panel must be flex: 0 0 auto (sticky-bottom, not overlay)",
-  );
-  // The scroll container must keep `min-height: 0` so
-  // Chromium lets it shrink below its intrinsic content.
+  // The workspace itself must flex-fill the shell on mobile so the
+  // removed footer does not leave an empty band below the content.
+  const workspaceIdx = css.indexOf(".workspace {");
+  assert.ok(workspaceIdx > 0, ".workspace rule must exist");
+  const workspaceBlock = css.slice(workspaceIdx, css.indexOf("}", workspaceIdx));
+  assert.match(workspaceBlock, /flex:\s*1\s+1\s+auto/);
+  // The persistent panel is gone; the scroll container fills the
+  // workspace and keeps `min-height: 0` for flex shrinkage.
+  assert.equal(css.includes(".activity-panel"), false, "activity-panel styles must be removed");
+  assert.equal(css.includes(".editor-activity"), false, "editor-activity styles must be removed");
   const wcIdx = css.indexOf(".workspace-content {");
   assert.ok(wcIdx > 0, ".workspace-content rule must exist");
   const wcBlock = css.slice(wcIdx, css.indexOf("}", wcIdx));
-  assert.match(
-    wcBlock,
-    /min-height:\s*0/,
-    "workspace-content must keep min-height: 0 for the flex scroll container",
-  );
-  // The activity panel must enforce `overflow-wrap: anywhere`
-  // on its pills so long error strings wrap inside the
-  // footer instead of overflowing.
-  const pillRule = /\.global-status \.pill,\s*\n\s*\.activity-panel \.pill\s*\{[\s\S]*?overflow-wrap:\s*anywhere/;
-  assert.ok(
-    pillRule.test(css),
-    "activity-panel pills must wrap long error strings (overflow-wrap: anywhere)",
-  );
+  assert.match(wcBlock, /flex:\s*1\s+1\s+auto/);
+  assert.match(wcBlock, /min-height:\s*0/);
+  // The minimal contextual strip is non-growing and only rendered
+  // conditionally, so at rest it leaves no gap.
+  const stripIdx = css.indexOf(".context-strip {");
+  assert.ok(stripIdx > 0, ".context-strip rule must exist");
+  const stripBlock = css.slice(stripIdx, css.indexOf("}", stripIdx));
+  assert.match(stripBlock, /flex:\s*0\s+0\s+auto/);
+  assert.match(stripBlock, /min-width:\s*0/);
+  assert.match(css, /\.context-strip \.error,[\s\S]*?overflow-wrap:\s*anywhere/);
   // The [hidden] enforcement must remain global so the
   // per-view `hidden` attribute truly removes the block.
   assert.match(css, /\[hidden\]\s*\{[\s\S]*?display:\s*none\s*!important/);
@@ -4875,10 +4708,9 @@ test("static-a11y: primary button rule uses the dedicated primary tokens (no lef
 //     the template.
 //   * Static template: the dialog has aria-labelledby
 //     + an accessible close button title.
-//   * Static template: dialog body has a
-//     data-testid="editor-activity" section so the
-//     Cancel + Refresh wiring is reachable in the
-//     production DOM.
+//   * Static template: the dialog omits the activity
+//     block and keeps only contextual Cancel/Retry/error
+//     controls plus the fixed footer.
 //   * The editor <dialog> is opened/closed via the
 //     ViewChild ElementRef (the test asserts the
 //     field exists and is `undefined` when the
@@ -4945,47 +4777,32 @@ test("modelOptions: sentinel keys never collide with real model ids", async () =
   const harness = await setup();
   const component = newComponent(harness);
   component.mutationsEnabled.set(true);
-  // The sentinel keys are private. We assert the
-  // externally visible contract: the
-  // `modelOptionKey()` mapping for the canonical
-  // cases. The draft model is always added to the
-  // option list (so a typed manual model is
-  // preserved verbatim AND visible in the
-  // select), so the `__custom__` sentinel is only
-  // emitted by `onModelSelectChange` (the user
-  // picking "Custom..." from the select), not by
-  // `modelOptionKey()` reading the current draft.
-  // That keeps the select bound to a real option
-  // value (or Inherit) and avoids the select
-  // misrepresenting the current draft.
-  component.editDraft.set({
-    name: "x", description: "", mode: "subagent", model: null,
-    prompt: "", permissions: {},
-  });
-  assert.equal(component.modelOptionKey(), "__inherit__");
-  component.editDraft.set({
-    name: "x", description: "", mode: "subagent", model: "",
-    prompt: "", permissions: {},
-  });
-  assert.equal(component.modelOptionKey(), "__inherit__");
-  // The draft model is added to the option list
-  // (even when it is not in the discovered cache
-  // or any agent's model), so the key is the
-  // actual model id, not a sentinel. This is the
-  // "preserve current selected option" contract:
-  // the typed value is always visible in the
-  // select.
+  const toJSON = (v) => JSON.parse(JSON.stringify(v));
+  component.discoveredModels.set(["prov/a", "prov/a#high"]);
   component.editDraft.set({
     name: "x", description: "", mode: "subagent", model: "manual/unknown",
-    prompt: "", permissions: {},
+    fallback_models: ["manual/fallback"], prompt: "", permissions: {},
   });
-  assert.equal(component.modelOptionKey(), "manual/unknown");
-  // The "Custom..." sentinel is only emitted when
-  // the user PICKS the Custom option from the
-  // select — at which point the helper seeds the
-  // custom input from the current draft so the
-  // user can keep editing. We assert that path
-  // separately in `onModelSelectChange`.
+  const opts = component.modelOptions();
+  assert.ok(!opts.includes("__inherit__"));
+  assert.ok(!opts.includes("__custom__"));
+  // Sentinels are selection-only: an empty Custom selection cannot be
+  // added, and Inherit becomes model=null without entering fallbacks.
+  component.onModelSelectChange("__custom__");
+  component.onModelCustomInput("");
+  assert.equal(component.modelSelectionValid(), false);
+  component.addSelectedModel();
+  assert.equal(component.editDraft().model, "manual/unknown");
+  assert.deepEqual(toJSON(component.fallbackModels()), ["manual/fallback"]);
+  component.onModelSelectChange("__inherit__");
+  assert.equal(component.modelSelectionValid(), true);
+  component.addSelectedModel();
+  assert.equal(component.editDraft().model, null);
+  assert.deepEqual(toJSON(component.editDraft().fallback_models), [
+    "manual/unknown", "manual/fallback",
+  ]);
+  assert.ok(!component.editDraft().fallback_models.includes("__inherit__"));
+  assert.ok(!component.editDraft().fallback_models.includes("__custom__"));
 });
 
 test("filteredModelGroups: case-insensitive base filter never auto-selects", async () => {
@@ -5021,6 +4838,53 @@ test("filteredModelGroups: case-insensitive base filter never auto-selects", asy
   component.onModelSearchInput("");
   assert.deepEqual(toJSON(component.filteredModelOptions()), [
     "Prov/A", "manual/unknown", "other/x", "prov/b",
+  ]);
+});
+
+test("filteredModelGroups: all whitespace-separated terms match base in any order", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const toJSON = (v) => JSON.parse(JSON.stringify(v));
+  component.discoveredModels.set([
+    "openai/gpt-6.3-astra",
+    "openai/gpt-6.3-astra#high",
+    "openai/gpt-4",
+    "anthropic/claude-3",
+  ]);
+  const assertBothFilters = (term, expectedEditor, expectedDiscovery) => {
+    component.onModelSearchInput(term);
+    component.onDiscoverySearchInput(term);
+    assert.deepEqual(
+      toJSON(component.filteredModelGroups().map((group) => group.base)),
+      expectedEditor,
+    );
+    assert.deepEqual(
+      toJSON(component.filteredDiscoveryGroups().map((group) => group.base)),
+      expectedDiscovery,
+    );
+  };
+  // Empty / whitespace-only shows everything with variants and order intact.
+  assertBothFilters(
+    "",
+    ["anthropic/claude-3", "openai/gpt-4", "openai/gpt-6.3-astra"],
+    ["openai/gpt-6.3-astra", "openai/gpt-4", "anthropic/claude-3"],
+  );
+  assertBothFilters(
+    "   ",
+    ["anthropic/claude-3", "openai/gpt-4", "openai/gpt-6.3-astra"],
+    ["openai/gpt-6.3-astra", "openai/gpt-4", "anthropic/claude-3"],
+  );
+  // Terms in any order, mixed case and punctuation preserved.
+  assertBothFilters("astra openai 6.3", ["openai/gpt-6.3-astra"], ["openai/gpt-6.3-astra"]);
+  assertBothFilters("OPENAI   ASTRA", ["openai/gpt-6.3-astra"], ["openai/gpt-6.3-astra"]);
+  // Every term is required: a missing term excludes the row.
+  assertBothFilters("astra openai 7.0", [], []);
+  assertBothFilters("astra anthropic", [], []);
+  // Variants remain nested under the matched base.
+  component.onModelSearchInput("astra openai 6.3");
+  assert.deepEqual(toJSON(component.filteredModelGroups()), [
+    { base: "openai/gpt-6.3-astra", variants: ["openai/gpt-6.3-astra#high"] },
   ]);
 });
 
@@ -5073,8 +4937,6 @@ test("modelGroups: one catalog row per base with variants nested", async () => {
   component.mutationsEnabled.set(true);
   const toJSON = (v) => JSON.parse(JSON.stringify(v));
   component.discoveredModels.set(["prov/a", "prov/a#high", "prov/a#low", "prov/b"]);
-  // The visible list has exactly one row per base; variants do
-  // not get their own rows.
   assert.deepEqual(
     toJSON(component.filteredModelGroups()),
     [
@@ -5082,59 +4944,55 @@ test("modelGroups: one catalog row per base with variants nested", async () => {
       { base: "prov/b", variants: [] },
     ],
   );
-  // Filtering by the base keeps the base row and its nested
-  // variants reachable.
   component.onModelSearchInput("prov/a");
   assert.deepEqual(
     toJSON(component.filteredModelGroups()),
     [{ base: "prov/a", variants: ["prov/a#high", "prov/a#low"] }],
   );
-  // Showing a saved variant never rewrites it: the base is the
-  // select value, while the variant selector preserves the
-  // exact selector.
+  // Selecting the add picker never rewrites the draft; Add is explicit.
   component.editDraft.set({
     name: "x", description: "", mode: "subagent", model: "prov/a#low",
     fallback_models: [], prompt: "", permissions: {},
   });
-  assert.equal(component.modelOptionKey(), "prov/a");
+  component.onModelSelectChange("prov/a");
+  component.onModelVariantChange("prov/a#low");
+  assert.equal(component.modelSelection(), "prov/a#low");
   assert.equal(component.modelVariantSelection(), "prov/a#low");
   assert.equal(component.editDraft().model, "prov/a#low");
+  assert.equal(component.isModelCustomActive(), false);
 });
-
-test("onModelVariantChange: variants are limited to the selected base and the default resets it", async () => {
+test("add picker: variants are limited to the selected base and writing waits for Add", async () => {
   const harness = await setup();
   const component = newComponent(harness);
   component.mutationsEnabled.set(true);
-  component.discoveredModels.set(["prov/a", "prov/a#high", "prov/b", "prov/b#other"]);
   const toJSON = (v) => JSON.parse(JSON.stringify(v));
-  // The model field is mode-independent: the same picker
-  // writes the selector for a primary and for a subagent.
+  component.discoveredModels.set(["prov/a", "prov/a#high", "prov/b", "prov/b#other"]);
   for (const mode of ["primary", "subagent"]) {
     component.editDraft.set({
-      name: "x", description: "", mode, model: "prov/a",
+      name: "x", description: "", mode, model: null,
       fallback_models: [], prompt: "", permissions: {},
     });
+    component.onModelSelectChange("prov/a");
     assert.deepEqual(toJSON(component.modelVariantOptions()), ["prov/a#high"]);
-    // Picking the variant writes the selector that OpenCode
-    // expects (`provider/model#variant`).
     component.onModelVariantChange("prov/a#high");
+    assert.equal(component.modelSelection(), "prov/a#high");
+    assert.equal(component.modelVariantSelection(), "prov/a#high");
+    assert.equal(component.editDraft().model, null);
+    // A variant of a different model is refused for the current base.
+    component.onModelVariantChange("prov/b#other");
+    assert.equal(component.modelSelection(), "prov/a#high");
+    // Choosing the base/default keeps it as the selection.
+    component.onModelVariantChange("prov/a");
+    assert.equal(component.modelSelection(), "prov/a");
+    // The variant is written only when Add runs.
+    component.onModelVariantChange("prov/a#high");
+    component.addSelectedModel();
     assert.equal(component.editDraft().model, "prov/a#high");
     assert.equal(component.editDraft().mode, mode);
-    // The select highlights the base; the variant selector
-    // shows the exact variant.
-    assert.equal(component.modelOptionKey(), "prov/a");
-    assert.equal(component.modelVariantSelection(), "prov/a#high");
-    assert.equal(component.isModelCustomActive(), false);
-    // A variant of a different model is refused.
-    component.onModelVariantChange("prov/b#other");
-    assert.equal(component.editDraft().model, "prov/a#high");
-    // Choosing the base/default resets the saved variant.
-    component.onModelVariantChange("prov/a");
-    assert.equal(component.editDraft().model, "prov/a");
+    assert.deepEqual(toJSON(component.fallbackModels()), []);
   }
 });
-
-test("model search narrows to a base, then the variant selector writes that variant", async () => {
+test("model search narrows to a base, then the variant selector adds that variant", async () => {
   const harness = await setup();
   const component = newComponent(harness);
   component.mutationsEnabled.set(true);
@@ -5148,64 +5006,65 @@ test("model search narrows to a base, then the variant selector writes that vari
   assert.equal(rows.length, 1);
   assert.equal(rows[0].base, "prov/a");
   component.onModelSelectChange(rows[0].base);
-  assert.equal(component.editDraft().model, "prov/a");
+  assert.equal(component.editDraft().model, null);
   component.onModelVariantChange(rows[0].variants[1]);
+  assert.equal(component.modelSelection(), "prov/a#low");
+  assert.equal(component.editDraft().model, null);
+  component.addSelectedModel();
   assert.equal(component.editDraft().model, "prov/a#low");
 });
-
-test("fallback picker: shared catalog adds bases and variants in order", async () => {
+test("model chain: single search adds bases, variants and custom values in order", async () => {
   const harness = await setup();
   const component = newComponent(harness);
   component.mutationsEnabled.set(true);
   const toJSON = (v) => JSON.parse(JSON.stringify(v));
   component.discoveredModels.set(["prov/a", "prov/a#high", "prov/a#low", "prov/b"]);
   component.editDraft.set({
-    name: "x", description: "", mode: "subagent", model: "prov/a",
+    name: "x", description: "", mode: "subagent", model: null,
     fallback_models: [], prompt: "", permissions: {},
   });
-  // The fallback picker is the same grouped catalog: search
-  // filters base selectors, not variants.
-  component.onFallbackSearchInput("prov/a");
+  component.onModelSearchInput("prov/a");
   assert.deepEqual(
-    toJSON(component.filteredFallbackGroups()),
+    toJSON(component.filteredModelGroups()),
     [{ base: "prov/a", variants: ["prov/a#high", "prov/a#low"] }],
   );
-  // Add the base of another model after clearing the filter (a
-  // base hidden by the filter is not eligible for Add).
-  component.onFallbackSearchInput("");
-  component.onFallbackSelectChange("prov/b");
-  component.addSelectedFallback();
-  // Add a variant of the currently selected base.
-  component.onFallbackSelectChange("prov/a");
-  component.onFallbackVariantChange("prov/a#high");
-  component.addSelectedFallback();
-  // Adding the same selector again does not duplicate it.
-  component.addSelectedFallback();
-  // Return that row to its default base and append it.
-  component.onFallbackVariantChange("prov/a");
-  component.addSelectedFallback();
+  component.onModelSearchInput("");
+  // First real model becomes primary because the draft is inherited.
+  component.onModelSelectChange("prov/b");
+  component.addSelectedModel();
+  assert.equal(component.editDraft().model, "prov/b");
+  assert.deepEqual(toJSON(component.fallbackModels()), []);
+  // Subsequent catalog adds append numbered fallbacks in order.
+  component.onModelSelectChange("prov/a");
+  component.onModelVariantChange("prov/a#high");
+  component.addSelectedModel();
+  // Re-adding the same selector is a no-op (no duplicate).
+  component.addSelectedModel();
+  component.onModelVariantChange("prov/a");
+  component.addSelectedModel();
+  // Custom input is validated and written only on Add.
+  component.onModelSelectChange("__custom__");
+  component.onModelCustomInput("manual/only#v");
+  component.addSelectedModel();
+  assert.equal(component.modelCustomInput(), "");
   assert.deepEqual(toJSON(component.fallbackModels()), [
-    "prov/b", "prov/a#high", "prov/a",
+    "prov/a#high", "prov/a", "manual/only#v",
   ]);
-  // Manual selectors are preserved verbatim.
-  component.onFallbackCustomInput("manual/only#v");
-  component.addManualFallback();
-  assert.equal(component.fallbackCustomInput(), "");
-  assert.deepEqual(toJSON(component.fallbackModels()), [
+  assert.deepEqual(toJSON(component.modelChain()), [
     "prov/b", "prov/a#high", "prov/a", "manual/only#v",
   ]);
-  // Remove one row at a time, including a variant.
-  component.removeFallback(1);
-  assert.deepEqual(toJSON(component.fallbackModels()), [
+  // Removing rows preserves every other value and its order.
+  component.removeModelAt(1);
+  assert.deepEqual(toJSON(component.modelChain()), [
     "prov/b", "prov/a", "manual/only#v",
   ]);
-  component.removeFallback(2);
-  component.removeFallback(1);
-  component.removeFallback(0);
+  component.removeModelAt(2);
+  component.removeModelAt(1);
+  component.removeModelAt(0);
+  assert.equal(component.editDraft().model, null);
   assert.deepEqual(toJSON(component.fallbackModels()), []);
 });
-
-test("fallback editor: open preserves ids, variants and duplicate rows; save round-trips them", async () => {
+test("model chain editor: open preserves primary, variants and duplicate rows; save round-trips them", async () => {
   const harness = await setup();
   const component = newComponent(harness);
   component.mutationsEnabled.set(true);
@@ -5238,7 +5097,11 @@ test("fallback editor: open preserves ids, variants and duplicate rows; save rou
     ["prov/b#low", "manual/x", "manual/x"],
   );
   // Removing one duplicate keeps the other one untouched.
-  component.removeFallback(2);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.modelChain())),
+    ["prov/a#high", "prov/b#low", "manual/x", "manual/x"],
+  );
+  component.removeModelAt(3);
   assert.deepEqual(
     JSON.parse(JSON.stringify(component.editDraft().fallback_models)),
     ["prov/b#low", "manual/x"],
@@ -5253,22 +5116,59 @@ test("fallback editor: open preserves ids, variants and duplicate rows; save rou
   assert.equal(component.editing(), null);
 });
 
-test("fallback editor: discard cancels the draft and zero fallbacks is allowed", async () => {
+test("model chain: save persists primary and ordered fallbacks through the DTO", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  harness.invokeCtrl.enqueue("load_agent_for_edit", () => ({
+    agent: {
+      name: "scout", description: "original", mode: "subagent",
+      model: "prov/a", fallback_models: ["prov/b#low", "manual/x"],
+      prompt: "body", permissions: { bash: "ask" },
+    },
+    context: {
+      checkout_path: "/configured", original_name: "scout",
+      prior_hash: "a".repeat(64),
+    },
+  }));
+  await component.openEditor("scout");
+  component.moveModel(1, -1);
+  component.moveModel(2, -1);
+  assert.equal(component.editDraft().model, "prov/b#low");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.editDraft().fallback_models)),
+    ["manual/x", "prov/a"],
+  );
+  const draft = component.editDraft();
+  harness.invokeCtrl.enqueue("save_agent_edit", (args) => {
+    const sent = JSON.parse(JSON.stringify(args.agent));
+    assert.equal(sent.model, "prov/b#low");
+    assert.deepEqual(sent.fallback_models, ["manual/x", "prov/a"]);
+    assert.ok(!sent.fallback_models.includes("__inherit__"));
+    assert.deepEqual(sent, JSON.parse(JSON.stringify(draft)));
+    return "scout";
+  });
+  crudRefresh(harness, component);
+  await component.saveEditor();
+  assert.equal(component.editing(), null);
+});
+
+test("model chain editor: discard cancels the draft and zero fallbacks is allowed", async () => {
   const harness = await setup();
   const component = newComponent(harness);
   await openCrudEditor(harness, component);
-  component.onFallbackCustomInput("manual/fallback");
-  component.addManualFallback();
+  component.onEditModel("prov/primary");
+  component.onModelSelectChange("__custom__");
+  component.onModelCustomInput("manual/fallback");
+  component.addSelectedModel();
+  assert.deepEqual(JSON.parse(JSON.stringify(component.fallbackModels())), ["manual/fallback"]);
   assert.equal(component.isEditDirty(), true);
-  // First Discard only arms the inline confirmation.
   await component.discardEditor();
   assert.equal(component.editing(), "scout");
   assert.equal(component.dirtyConfirmArmed(), true);
-  // Second Discard drops the fallback change with the draft.
   await component.discardEditor();
   assert.equal(component.editing(), null);
   assert.equal(component.editDraft(), null);
-  // A second editor can be saved with no fallbacks at all.
   await openCrudEditor(harness, component);
   assert.deepEqual(JSON.parse(JSON.stringify(component.fallbackModels())), []);
   const draft = component.editDraft();
@@ -5280,7 +5180,6 @@ test("fallback editor: discard cancels the draft and zero fallbacks is allowed",
   await component.saveEditor();
   assert.equal(component.editing(), null);
 });
-
 test("discovery view: grouped base rows + explicit apply of a chosen variant", async () => {
   const harness = await setup();
   const component = newComponent(harness);
@@ -5354,170 +5253,138 @@ test("modelSearchTerm: typing does not mutate the draft", async () => {
   assert.deepEqual(component.editDraft(), before);
 });
 
-test("onModelSelectChange: routes through onEditModel for inherit / custom / known", async () => {
+test("add picker: catalog, custom and inherit selections write only on Add", async () => {
   const harness = await setup();
   const component = newComponent(harness);
   component.mutationsEnabled.set(true);
+  const toJSON = (v) => JSON.parse(JSON.stringify(v));
   component.discoveredModels.set(["prov/a", "prov/b"]);
   component.editDraft.set({
     name: "x", description: "", mode: "subagent", model: "typed/model",
-    prompt: "", permissions: {},
+    fallback_models: [], prompt: "", permissions: {},
   });
-  // Picking "Inherit" sets the draft model to null.
-  component.onModelSelectChange("__inherit__");
-  assert.equal(component.editDraft().model, null);
-  // Picking a known model id sets the draft model
-  // to that id.
   component.onModelSelectChange("prov/a");
-  assert.equal(component.editDraft().model, "prov/a");
-  // Picking "Custom..." seeds the custom input
-  // from the current draft so the user can keep
-  // editing it. The Custom input is now the
-  // active surface for the model — the helper
-  // surfaces this via the `modelCustomInput`
-  // signal. `isModelCustomActive` is the flag the
-  // template uses to reveal the Custom input.
+  assert.equal(component.modelSelection(), "prov/a");
+  assert.equal(component.editDraft().model, "typed/model");
+  assert.equal(component.modelSelectionValid(), true);
+  component.addSelectedModel();
+  assert.equal(component.editDraft().model, "typed/model");
+  assert.deepEqual(toJSON(component.fallbackModels()), ["prov/a"]);
   component.onModelSelectChange("__custom__");
-  assert.equal(component.modelCustomInput(), "prov/a");
-  assert.equal(component.editDraft().model, "prov/a");
-  // The Custom sentinel stays "active" only
-  // until the user picks a real option. We mark
-  // the active state via a separate signal so
-  // the template can render the free-text input.
-  // The current implementation re-evaluates from
-  // the draft state on every render, so the
-  // sentinel is treated as the LAST user pick.
-  // The Custom input is shown whenever the user
-  // explicitly picked the Custom option (i.e. the
-  // custom input was last set to a non-empty
-  // value).
+  assert.equal(component.isModelCustomActive(), true);
   component.onModelCustomInput("manual/id");
-  assert.equal(component.editDraft().model, "manual/id");
-  assert.equal(component.modelCustomInput(), "manual/id");
-  // Picking "Inherit" from a Custom state clears
-  // the custom input (the next time the user
-  // picks Custom again, the input is re-seeded
-  // from the new draft model).
+  assert.equal(component.editDraft().model, "typed/model");
+  assert.equal(component.modelSelectionValid(), true);
+  component.addSelectedModel();
+  assert.equal(component.modelCustomInput(), "");
+  assert.deepEqual(toJSON(component.fallbackModels()), ["prov/a", "manual/id"]);
+  // Inherit becomes primary while preserving the old primary as fallback,
+  // and the sentinel is never serialized into fallback_models.
   component.onModelSelectChange("__inherit__");
+  assert.equal(component.modelSelectionValid(), true);
+  component.addSelectedModel();
   assert.equal(component.editDraft().model, null);
+  assert.deepEqual(toJSON(component.fallbackModels()), [
+    "typed/model", "prov/a", "manual/id",
+  ]);
+  assert.ok(!component.editDraft().fallback_models.includes("__inherit__"));
 });
-
-test("isModelCustomActive: true when the user picked the Custom option", async () => {
+test("add picker: Custom input is revealed only while Custom is selected", async () => {
   const harness = await setup();
   const component = newComponent(harness);
   component.mutationsEnabled.set(true);
   component.discoveredModels.set(["prov/a"]);
-  // No draft, no Custom pick: not custom.
   assert.equal(component.isModelCustomActive(), false);
-  // Draft with a model in the option list: not custom.
-  component.editDraft.set({
-    name: "x", description: "", mode: "subagent", model: "prov/a",
-    prompt: "", permissions: {},
-  });
-  assert.equal(component.isModelCustomActive(), false);
-  // After the user picks "Custom..." from the
-  // select, the Custom input is revealed. The
-  // flag is sticky until the user picks a
-  // different option.
   component.onModelSelectChange("__custom__");
   assert.equal(component.isModelCustomActive(), true);
-  // Picking a real option clears the custom state.
+  component.onModelCustomInput("manual/id");
   component.onModelSelectChange("prov/a");
   assert.equal(component.isModelCustomActive(), false);
-  // Picking "Inherit" also clears the custom state.
-  component.onModelSelectChange("__custom__");
-  assert.equal(component.isModelCustomActive(), true);
+  assert.equal(component.modelSelection(), "prov/a");
   component.onModelSelectChange("__inherit__");
   assert.equal(component.isModelCustomActive(), false);
 });
-
-test("modelOptionKey: stays __custom__ while Custom is active, even with a known draft", async () => {
-  // Regression: previously `modelOptionKey()` ignored
-  // `modelCustomActive` and returned the real model
-  // id whenever the draft matched an option. That
-  // caused the select to silently flip back to the
-  // known id and hide the Custom input even though
-  // the user had explicitly picked Custom.
+test("model chain: moveModel and dropModel reorder primary and numbered fallbacks", async () => {
   const harness = await setup();
   const component = newComponent(harness);
   component.mutationsEnabled.set(true);
-  component.discoveredModels.set(["prov/a", "prov/b"]);
-  // Start from a draft whose model is in the
-  // option list — this is the case that used to
-  // break.
+  const toJSON = (v) => JSON.parse(JSON.stringify(v));
   component.editDraft.set({
     name: "x", description: "", mode: "subagent", model: "prov/a",
+    fallback_models: ["prov/b#low", "manual/x", "manual/x"],
     prompt: "", permissions: {},
   });
-  // User picks Custom — the select must show
-  // `__custom__` (NOT the coincidentally-matching
-  // `prov/a`).
-  component.onModelSelectChange("__custom__");
-  assert.equal(component.isModelCustomActive(), true);
-  assert.equal(component.modelOptionKey(), "__custom__");
-  // Typing a manual id in the Custom input keeps
-  // the Custom sentinel selected. The draft
-  // carries the manual id verbatim; the select
-  // stays on `__custom__`.
-  component.onModelCustomInput("manual/id");
-  assert.equal(component.editDraft().model, "manual/id");
-  assert.equal(component.modelOptionKey(), "__custom__");
-  // Even when the manual id happens to match a
-  // discovered model, the active flag still
-  // wins — the user explicitly picked Custom, the
-  // select must reflect that pick.
-  component.onModelCustomInput("prov/b");
-  assert.equal(component.editDraft().model, "prov/b");
-  assert.equal(component.modelOptionKey(), "__custom__");
+  assert.deepEqual(toJSON(component.modelChain()), [
+    "prov/a", "prov/b#low", "manual/x", "manual/x",
+  ]);
+  // Move fallback 1 up to primary; old primary becomes fallback 1.
+  component.moveModel(1, -1);
+  assert.equal(component.editDraft().model, "prov/b#low");
+  assert.deepEqual(toJSON(component.fallbackModels()), [
+    "prov/a", "manual/x", "manual/x",
+  ]);
+  // Move a middle fallback down; duplicates and order stay intact.
+  component.moveModel(1, 1);
+  assert.equal(component.editDraft().model, "prov/b#low");
+  assert.deepEqual(toJSON(component.fallbackModels()), [
+    "manual/x", "prov/a", "manual/x",
+  ]);
+  // CDK drop event uses the same chain reorder.
+  component.dropModel({ previousIndex: 0, currentIndex: 2 });
+  assert.equal(component.editDraft().model, "manual/x");
+  assert.deepEqual(toJSON(component.fallbackModels()), [
+    "prov/a", "prov/b#low", "manual/x",
+  ]);
 });
-
-test("modelOptionKey: chooseInherit / chooseKnown clear Custom and return the right key", async () => {
-  // Regression: explicit named mutators must reset
-  // the sticky `modelCustomActive` flag and route
-  // through the same `onEditModel` path the
-  // select-change handler uses. The select's
-  // `[value]` binding then reads the right key.
+test("model chain: inherit primary preserves values and never serializes a sentinel", async () => {
   const harness = await setup();
   const component = newComponent(harness);
   component.mutationsEnabled.set(true);
-  component.discoveredModels.set(["prov/a", "prov/b"]);
-  // Start with a manual id the user typed into
-  // the Custom input.
+  const toJSON = (v) => JSON.parse(JSON.stringify(v));
+  component.discoveredModels.set(["prov/a", "prov/b", "prov/c"]);
   component.editDraft.set({
-    name: "x", description: "", mode: "subagent", model: "manual/id",
-    prompt: "", permissions: {},
+    name: "x", description: "", mode: "subagent", model: "prov/a",
+    fallback_models: ["prov/b", "manual/x"], prompt: "", permissions: {},
   });
-  component.onModelSelectChange("__custom__");
-  assert.equal(component.isModelCustomActive(), true);
-  assert.equal(component.modelOptionKey(), "__custom__");
-  // chooseKnown clears the flag and sets the
-  // draft to the chosen id. The select reads
-  // back the real model id.
-  component.chooseKnown("prov/a");
-  assert.equal(component.isModelCustomActive(), false);
-  assert.equal(component.editDraft().model, "prov/a");
-  assert.equal(component.modelOptionKey(), "prov/a");
-  // Re-arm Custom then chooseInherit: flag is
-  // cleared, draft model is null, select reads
-  // back `__inherit__`.
-  component.onModelSelectChange("__custom__");
-  assert.equal(component.isModelCustomActive(), true);
-  component.chooseInherit();
-  assert.equal(component.isModelCustomActive(), false);
+  component.onModelSelectChange("__inherit__");
+  component.addSelectedModel();
   assert.equal(component.editDraft().model, null);
-  assert.equal(component.modelOptionKey(), "__inherit__");
-  // Direct calls without a Custom pick in
-  // between also work — they set the known id
-  // or null model and the select reflects the
-  // change.
-  component.chooseKnown("prov/b");
-  assert.equal(component.editDraft().model, "prov/b");
-  assert.equal(component.modelOptionKey(), "prov/b");
-  component.chooseInherit();
+  assert.deepEqual(toJSON(component.fallbackModels()), [
+    "prov/a", "prov/b", "manual/x",
+  ]);
+  assert.deepEqual(toJSON(component.modelChain()), [
+    null, "prov/a", "prov/b", "manual/x",
+  ]);
+  // Inherit is already primary: Add is disabled and a repeated call is a no-op.
+  assert.equal(component.modelSelectionValid(), false);
+  component.addSelectedModel();
+  assert.deepEqual(toJSON(component.modelChain()), [
+    null, "prov/a", "prov/b", "manual/x",
+  ]);
+  // Adding a real model while inherited promotes it without dropping fallbacks.
+  component.onModelSelectChange("prov/c");
+  component.addSelectedModel();
+  assert.equal(component.editDraft().model, "prov/c");
+  assert.deepEqual(toJSON(component.fallbackModels()), [
+    "prov/a", "prov/b", "manual/x",
+  ]);
+  // Moving a fallback to primary while inherited drops the inherit
+  // placeholder instead of serializing it as a fallback.
+  component.onModelSelectChange("__inherit__");
+  component.addSelectedModel();
   assert.equal(component.editDraft().model, null);
-  assert.equal(component.modelOptionKey(), "__inherit__");
+  component.moveModel(1, -1);
+  assert.equal(component.editDraft().model, "prov/c");
+  assert.deepEqual(toJSON(component.fallbackModels()), [
+    "prov/a", "prov/b", "manual/x",
+  ]);
+  assert.ok(!component.fallbackModels().includes("__inherit__"));
+  // Removing every real row returns to the inherit placeholder.
+  for (let i = 0; i < 4; i++) component.removeModelAt(0);
+  assert.equal(component.editDraft().model, null);
+  assert.deepEqual(toJSON(component.fallbackModels()), []);
+  assert.deepEqual(toJSON(component.modelChain()), [null]);
 });
-
 test("beginNewAgent: resets newAgentName default before calling newAgent", async () => {
   const harness = await setup();
   const component = newComponent(harness);
@@ -5804,6 +5671,148 @@ test("closeEditor: clears modelSearchTerm and modelCustomInput", async () => {
   assert.equal(component.modelCustomInput(), "");
 });
 
+test("agent search: filters by name, description, model and mode case-insensitively", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  const roster = [
+    { name: "scout", mode: "subagent", model: "opencode/gpt-5", description: "Explores the repository" },
+    { name: "reviewer", mode: "primary", model: null, description: "Reviews diffs for risky changes" },
+    { name: "implementer", mode: "all", model: "provider/model-x", description: "Writes focused patches" },
+  ];
+  component.agents.set(roster);
+  assert.equal(component.agentSearchTerm(), "");
+  assert.equal(component.agentSearchActive(), false);
+  assert.equal(component.agentSearchCountLabel(), "3 agents");
+  assert.deepEqual(
+    component.filteredAgents().map((a) => a.name),
+    ["scout", "reviewer", "implementer"],
+  );
+
+  component.onAgentSearchInput("  SCOUT ");
+  assert.equal(component.agentSearchActive(), true);
+  assert.deepEqual(component.filteredAgents().map((a) => a.name), ["scout"]);
+  assert.equal(component.agentSearchCountLabel(), "1 of 3 agents");
+
+  component.onAgentSearchInput("risky changes");
+  assert.deepEqual(component.filteredAgents().map((a) => a.name), ["reviewer"]);
+
+  component.onAgentSearchInput("PROVIDER/MODEL-X");
+  assert.deepEqual(component.filteredAgents().map((a) => a.name), ["implementer"]);
+
+  component.onAgentSearchInput("primary");
+  assert.deepEqual(component.filteredAgents().map((a) => a.name), ["reviewer"]);
+
+  component.onAgentSearchInput("   ");
+  assert.equal(component.agentSearchActive(), false);
+  assert.equal(component.agentSearchCountLabel(), "3 agents");
+  assert.equal(component.filteredAgents().length, 3);
+
+  component.onAgentSearchInput("no-such-agent");
+  assert.equal(component.filteredAgents().length, 0);
+  assert.equal(component.agentSearchCountLabel(), "0 of 3 agents");
+  assert.equal(component.agents().length, 3, "search must not mutate the canonical list");
+  assert.equal(harness.invokeCtrl.recorder.length, 0, "search is local UI state only");
+
+  component.clearAgentSearch();
+  assert.equal(component.agentSearchTerm(), "");
+  assert.equal(component.agentSearchActive(), false);
+  assert.equal(component.agentSearchCountLabel(), "3 agents");
+  assert.deepEqual(
+    component.filteredAgents().map((a) => a.name),
+    ["scout", "reviewer", "implementer"],
+  );
+});
+
+test("static-template: agents search exposes accessible input, clear, count and no-results state", () => {
+  const html = readFileSync(
+    resolvePath(__dirname, "src/app/app.component.html"),
+    "utf8",
+  );
+  const start = html.indexOf(
+    `<div class="view" [hidden]="activeView() !== 'agents'">`,
+  );
+  const end = html.indexOf("SYNC view", start);
+  assert.ok(start > 0 && end > start, "agents view block must exist");
+  const block = html.slice(start, end);
+  assert.ok(block.includes('id="agent-search"'), "agent search input must exist");
+  assert.match(block, /type="search"/);
+  assert.match(block, /<label for="agent-search">Search agents<\/label>/);
+  assert.match(
+    block,
+    /aria-label="Search agents by name, description, model or mode"/,
+  );
+  assert.match(block, /aria-controls="agents-list"/);
+  assert.match(block, /aria-describedby="agent-search-count"/);
+  assert.match(
+    block,
+    /\(input\)="onAgentSearchInput\(\$any\(\$event\.target\)\.value\)"/,
+  );
+  assert.match(block, /@if \(agentSearchTerm\(\)\)[\s\S]{0,400}class="secondary agent-search-clear"/);
+  assert.match(block, /\(click\)="clearAgentSearch\(\)"/);
+  assert.match(block, /aria-label="Clear agent search"/);
+  assert.match(
+    block,
+    /id="agent-search-count"[\s\S]{0,160}role="status"[\s\S]{0,160}agentSearchCountLabel\(\)/,
+  );
+  assert.match(block, /@for \(a of filteredAgents\(\); track a\.name\)/);
+  assert.match(block, /<ul class="agents" id="agents-list" aria-label="Agents">/);
+  assert.match(block, /No agents match your search/);
+  assert.match(block, /class="agents-empty" role="status"/);
+  const css = readFileSync(
+    resolvePath(__dirname, "src/styles.css"),
+    "utf8",
+  );
+  assert.match(css, /\.agents-toolbar\s*\{/);
+  assert.match(css, /\.agent-search\s*\{/);
+  assert.match(css, /\.agents-empty\s*\{/);
+});
+
+test("static-template: Agents list/search uses Spartan Helm controls with Tailwind dark tokens", () => {
+  const ts = readFileSync(resolvePath(__dirname, "src/app/app.component.ts"), "utf8");
+  for (const name of ["Badge", "Button", "Card", "Input"]) {
+    assert.match(
+      ts,
+      new RegExp(`import \\{ Hlm${name}Imports \\} from "@spartan-ng/helm/${name.toLowerCase()}";`),
+    );
+  }
+  assert.match(
+    ts,
+    /imports:\s*\[[\s\S]*HlmBadgeImports[\s\S]*HlmButtonImports[\s\S]*HlmCardImports[\s\S]*HlmInputImports[\s\S]*\]/,
+  );
+
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  const start = html.indexOf(`<div class="view" [hidden]="activeView() !== 'agents'">`);
+  const end = html.indexOf("SYNC view", start);
+  const block = html.slice(start, end);
+  for (const directive of [
+    "hlmCard",
+    "hlmCardHeader",
+    "hlmCardTitle",
+    "hlmCardAction",
+    "hlmCardContent",
+    "hlmBtn",
+    "hlmInput",
+    "hlmBadge",
+  ]) {
+    assert.match(block, new RegExp(`\\b${directive}\\b`), `Agents view must use ${directive}`);
+  }
+
+  const css = readFileSync(resolvePath(__dirname, "src/styles.css"), "utf8");
+  assert.match(css, /^@import "tailwindcss";/);
+  assert.match(css, /@import "@spartan-ng\/brain\/hlm-tailwind-preset\.css";/);
+  assert.match(css, /--background:\s*var\(--slate-bg\);/);
+  assert.match(css, /--card:\s*var\(--slate-bg-elev\);/);
+  assert.match(css, /--primary-foreground:\s*#ffffff;/);
+  const index = readFileSync(resolvePath(__dirname, "src/index.html"), "utf8");
+  assert.match(index, /<html lang="en" class="dark">/);
+  const postcss = JSON.parse(
+    readFileSync(resolvePath(__dirname, ".postcssrc.json"), "utf8"),
+  );
+  assert.deepEqual(postcss, {
+    plugins: { "@tailwindcss/postcss": {} },
+  });
+});
+
 test("static-template: agent card uses CSS flex with gap, no fragile '·' text", () => {
   const html = readFileSync(
     resolvePath(__dirname, "src/app/app.component.html"),
@@ -5820,7 +5829,7 @@ test("static-template: agent card uses CSS flex with gap, no fragile '·' text",
   // we count opens / closes to find the matching
   // closing tag rather than grabbing the first
   // </div>.
-  const forStart = html.indexOf("@for (a of agents();");
+  const forStart = html.indexOf("@for (a of filteredAgents();");
   const headStart = html.indexOf("class=\"agent-head\"", forStart);
   assert.ok(headStart > 0, "agent-head block must exist");
   // Scan forward to find the matching </div> for
@@ -5960,44 +5969,63 @@ test("static-template: editor dialog carries aria-labelledby + accessible close 
   );
 });
 
-test("static-template: editor dialog includes the compact ACTIVE activity section", () => {
+test("static-template: editor dialog has no activity block and keeps contextual controls", () => {
   const html = readFileSync(
     resolvePath(__dirname, "src/app/app.component.html"),
     "utf8",
   );
-  // The compact ACTIVE section uses the
-  // data-testid="editor-activity" hook so the
-  // wiring is reachable from a Playwright / DOM
-  // test (the test harness does not need it; the
-  // production DOM does).
-  const sectionOpen = html.indexOf('data-testid="editor-activity"');
-  assert.ok(sectionOpen > 0, "editor-activity section must exist in the dialog");
-  // The section must wire the same public methods
-  // the bottom panel uses, so a user can cancel
-  // / refresh / retry from inside the dialog.
-  const sectionBlock = html.slice(
-    sectionOpen,
-    html.indexOf("</section>", sectionOpen),
-  );
+  const dialogOpen = html.indexOf('<dialog\n      #editorDialog');
+  const dialogClose = html.indexOf("</dialog>", dialogOpen);
+  assert.ok(dialogOpen > 0 && dialogClose > dialogOpen, "editor dialog must exist");
+  const dialog = html.slice(dialogOpen, dialogClose);
+  // The old in-modal activity block is removed entirely.
+  for (const removed of [
+    'data-testid="editor-activity"',
+    "editor-activity",
+    "<h4>activity</h4>",
+    "Sin operaciones en curso",
+    "Refrescar estado",
+  ]) {
+    assert.equal(
+      dialog.includes(removed),
+      false,
+      `editor activity block must be removed: ${removed}`,
+    );
+  }
+  // Minimal contextual Cancel in the fixed header only while executing.
+  const headerOpen = dialog.indexOf('class="card-header editor-header"');
+  const bodyOpen = dialog.indexOf('class="card-body agent-editor"');
+  const header = dialog.slice(headerOpen, bodyOpen);
+  const cancelIdx = header.indexOf('(click)="cancelActiveJob()"');
+  assert.ok(cancelIdx > 0, "editor header must wire contextual cancelActiveJob");
   assert.ok(
-    /\(click\)="cancelActiveJob\(\)"/.test(sectionBlock),
-    "editor-activity must wire cancelActiveJob",
+    header.slice(0, cancelIdx).includes("@if (activeJob())"),
+    "editor Cancel must be gated by activeJob()",
   );
+  assert.match(header.slice(cancelIdx, cancelIdx + 250), /Cancelar/);
+  // Retry/error stays in the notices region, only when needed.
+  const noticesOpen = dialog.indexOf('class="editor-notices"');
+  const footerOpen = dialog.indexOf('class="card-footer editor-footer"');
+  assert.ok(noticesOpen > 0 && footerOpen > noticesOpen, "notices must sit above the footer");
+  const notices = dialog.slice(noticesOpen, footerOpen);
+  for (const token of [
+    "@if (jobError(); as err)",
+    "@if (jobFailureError(); as err)",
+    "@if (connectionError(); as err)",
+    "@if (reloadRequired())",
+    "@if (connectionRetryAvailable())",
+  ]) {
+    assert.ok(notices.includes(token), `editor notices must include ${token}`);
+  }
+  const retryIdx = notices.indexOf('(click)="retryConnection()"');
+  assert.ok(retryIdx > 0, "editor notices must wire contextual retryConnection");
   assert.ok(
-    /\(click\)="refreshJobStatus\(\)"/.test(sectionBlock),
-    "editor-activity must wire refreshJobStatus",
+    notices.slice(0, retryIdx).includes("@if (connectionRetryAvailable())"),
+    "editor Retry must be gated by connectionRetryAvailable()",
   );
-  assert.ok(
-    /\(click\)="retryConnection\(\)"/.test(sectionBlock),
-    "editor-activity must wire retryConnection",
-  );
-  // The same Spanish labels as the bottom panel
-  // (the directive: "User English UI except
-  // Actividad consistent existing").
-  assert.ok(/Sin operaciones en curso/.test(sectionBlock));
-  assert.ok(/Cancelar/.test(sectionBlock));
-  assert.ok(/Refrescar estado/.test(sectionBlock));
-  assert.ok(/Reintentar/.test(sectionBlock));
+  assert.match(notices.slice(retryIdx, retryIdx + 250), /Reintentar/);
+  // The editor's fixed footer remains intact.
+  assert.ok(dialog.includes('class="card-footer editor-footer"'));
 });
 
 test("static-template: model searchable select renders Inherit + Custom... + options", () => {
@@ -6050,48 +6078,111 @@ test("static-template: model searchable select renders Inherit + Custom... + opt
   assert.ok(loadBtnIdx > 0, "Load models button must be wired to startDiscoverModels()");
 });
 
-test("fallback add: requires a visible base and a current exact selector", async () => {
+test("add picker: duplicates and sentinels keep Add disabled and preserve manual text", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const toJSON = (v) => JSON.parse(JSON.stringify(v));
+  component.discoveredModels.set(["prov/a", "prov/b"]);
+  component.editDraft.set({
+    name: "x", description: "", mode: "subagent", model: "prov/a",
+    fallback_models: ["prov/b"], prompt: "", permissions: {},
+  });
+  // Catalog selectors already in the chain would be no-ops.
+  component.onModelSelectChange("prov/a");
+  assert.equal(component.modelSelectionValid(), false);
+  component.addSelectedModel();
+  component.onModelSelectChange("prov/b");
+  assert.equal(component.modelSelectionValid(), false);
+  component.addSelectedModel();
+  assert.equal(component.editDraft().model, "prov/a");
+  assert.deepEqual(toJSON(component.fallbackModels()), ["prov/b"]);
+  // Manual duplicates and sentinels are rejected without clearing the text.
+  component.onModelSelectChange("__custom__");
+  for (const input of ["prov/a", "prov/b", "  prov/a  ", "__inherit__", "__custom__"]) {
+    component.onModelCustomInput(input);
+    assert.equal(component.modelSelectionValid(), false, input);
+    component.addSelectedModel();
+    assert.equal(component.modelCustomInput(), input);
+    assert.equal(component.editDraft().model, "prov/a");
+    assert.deepEqual(toJSON(component.fallbackModels()), ["prov/b"]);
+  }
+  // A new manual selector still inserts and clears only after success.
+  component.onModelCustomInput("manual/new");
+  assert.equal(component.modelSelectionValid(), true);
+  component.addSelectedModel();
+  assert.equal(component.modelCustomInput(), "");
+  assert.deepEqual(toJSON(component.fallbackModels()), ["prov/b", "manual/new"]);
+});
+
+test("model chain: inherited primary promotes a matching fallback", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const toJSON = (v) => JSON.parse(JSON.stringify(v));
+  component.discoveredModels.set(["prov/a"]);
+  component.editDraft.set({
+    name: "x", description: "", mode: "subagent", model: null,
+    fallback_models: ["prov/a", "manual/x", "prov/a"],
+    prompt: "", permissions: {},
+  });
+  component.onModelSelectChange("prov/a");
+  assert.equal(component.modelSelectionValid(), true);
+  component.addSelectedModel();
+  assert.equal(component.editDraft().model, "prov/a");
+  assert.deepEqual(toJSON(component.fallbackModels()), ["manual/x", "prov/a"]);
+  // The same promotion applies to a Custom value already in the fallback list.
+  component.editDraft.set({
+    name: "x", description: "", mode: "subagent", model: null,
+    fallback_models: ["manual/x"], prompt: "", permissions: {},
+  });
+  component.onModelSelectChange("__custom__");
+  component.onModelCustomInput("manual/x");
+  assert.equal(component.modelSelectionValid(), true);
+  component.addSelectedModel();
+  assert.equal(component.editDraft().model, "manual/x");
+  assert.deepEqual(toJSON(component.fallbackModels()), []);
+  assert.equal(component.modelCustomInput(), "");
+});
+
+test("add picker: requires a visible base and a current exact selector", async () => {
   const harness = await setup();
   const component = newComponent(harness);
   component.mutationsEnabled.set(true);
   const toJSON = (v) => JSON.parse(JSON.stringify(v));
   component.discoveredModels.set(["prov/a", "prov/a#high", "prov/b"]);
   component.editDraft.set({
-    name: "x", description: "", mode: "subagent", model: null,
+    name: "x", description: "", mode: "subagent", model: "prov/primary",
     fallback_models: ["manual/existing"], prompt: "", permissions: {},
   });
-  // No selection: Add is invalid and the handler is a no-op.
-  assert.equal(component.fallbackSelectionValid(), false);
-  component.addSelectedFallback();
+  assert.equal(component.modelSelectionValid(), false);
+  component.addSelectedModel();
   assert.deepEqual(toJSON(component.fallbackModels()), ["manual/existing"]);
-  // An explicit base is valid while it is visible.
-  component.onFallbackSelectChange("prov/a");
-  assert.equal(component.fallbackSelectionValid(), true);
+  component.onModelSelectChange("prov/a");
+  assert.equal(component.modelSelectionValid(), true);
   // A no-results filter makes the selected base invisible: no hidden add.
-  component.onFallbackSearchInput("zzz");
-  assert.equal(component.fallbackSelectionValid(), false);
-  component.addSelectedFallback();
+  component.onModelSearchInput("zzz");
+  assert.equal(component.modelSelectionValid(), false);
+  component.addSelectedModel();
   assert.deepEqual(toJSON(component.fallbackModels()), ["manual/existing"]);
   // Clearing the filter and choosing a current variant is valid.
-  component.onFallbackSearchInput("");
-  component.onFallbackVariantChange("prov/a#high");
-  assert.equal(component.fallbackSelectionValid(), true);
-  // A later catalog refresh that removes the variant does not
-  // silently degrade it to the base: the selection becomes
-  // invalid, Add stays off, and existing entries are untouched.
+  component.onModelSearchInput("");
+  component.onModelVariantChange("prov/a#high");
+  assert.equal(component.modelSelectionValid(), true);
+  // A catalog refresh that removes the variant does not silently
+  // degrade it to the base: the selection becomes invalid and Add stays off.
   component.discoveredModels.set(["prov/a", "prov/b"]);
-  assert.equal(component.selectedFallbackBase(), "");
-  assert.equal(component.fallbackVariantSelection(), "");
-  assert.equal(component.fallbackSelectionValid(), false);
-  component.addSelectedFallback();
+  assert.equal(component.selectedModelBase(), "");
+  assert.equal(component.modelVariantSelection(), "");
+  assert.equal(component.modelSelectionValid(), false);
+  component.addSelectedModel();
   assert.deepEqual(toJSON(component.fallbackModels()), ["manual/existing"]);
   // Choosing the base explicitly is valid again.
-  component.onFallbackSelectChange("prov/a");
-  assert.equal(component.fallbackSelectionValid(), true);
-  component.addSelectedFallback();
+  component.onModelSelectChange("prov/a");
+  assert.equal(component.modelSelectionValid(), true);
+  component.addSelectedModel();
   assert.deepEqual(toJSON(component.fallbackModels()), ["manual/existing", "prov/a"]);
 });
-
 test("discovery groups: folding and filtering are cached per catalog/term", async () => {
   const harness = await setup();
   const component = newComponent(harness);
@@ -6109,95 +6200,116 @@ test("discovery groups: folding and filtering are cached per catalog/term", asyn
   assert.notEqual(component.discoveryGroups(), groups);
 });
 
-test("static-template: grouped model and fallback pickers expose variant, search and remove controls", () => {
+test("static-template: model chain exposes CDK drag-drop, single picker and reorder controls", () => {
   const html = readFileSync(
     resolvePath(__dirname, "src/app/app.component.html"),
     "utf8",
   );
+  const dialogOpen = html.indexOf('<dialog\n      #editorDialog');
+  const dialogClose = html.indexOf("</dialog>", dialogOpen);
+  assert.ok(dialogOpen > 0 && dialogClose > dialogOpen);
+  const dialog = html.slice(dialogOpen, dialogClose);
   for (const id of [
+    "edit-agent-model-chain",
+    "edit-agent-model-search",
+    "edit-agent-model-select",
     "edit-agent-model-variant",
+    "edit-agent-model",
+  ]) {
+    assert.ok(dialog.includes(`id="${id}"`), `${id} must exist`);
+  }
+  assert.ok(html.includes('id="discovery-model-search"'));
+  assert.ok(dialog.includes("cdkDropList"));
+  assert.ok(dialog.includes("cdkDrag"));
+  assert.ok(dialog.includes("cdkDragHandle"));
+  assert.ok(dialog.includes('(cdkDropListDropped)="dropModel($event)"'));
+  assert.ok(dialog.includes("cdkDragDisabled"));
+  for (const call of [
+    "filteredModelGroups()",
+    "modelVariantOptions()",
+    "addSelectedModel()",
+    "removeModelAt(i)",
+    "moveModel(i, -1)",
+    "moveModel(i, 1)",
+    "startDiscoverModels()",
+  ]) {
+    assert.ok(dialog.includes(call), `${call} must be wired`);
+  }
+  assert.ok(html.includes("filteredDiscoveryGroups()"));
+  assert.ok(html.includes("applyDiscoveryGroup(g.base)"));
+  assert.ok(html.includes("onDiscoveryVariantChange(g.base"));
+  // One ordered chain: primary row + numbered fallback rows.
+  assert.ok(dialog.includes("Primary"));
+  assert.ok(dialog.includes("'Fallback ' + i"));
+  assert.ok(dialog.includes("Inherit default model"));
+  assert.ok(dialog.includes("[attr.aria-label]=\"'Move ' +"));
+  assert.ok(dialog.includes("[attr.aria-label]=\"'Remove ' +"));
+  // The separate primary/fallback pickers are gone.
+  for (const gone of [
     "edit-agent-fallback-search",
     "edit-agent-fallback-select",
     "edit-agent-fallback-variant",
     "edit-agent-fallback-manual",
-    "discovery-model-search",
-  ]) {
-    assert.ok(html.includes(`id="${id}"`), `${id} must exist`);
-  }
-  // One row per base in all three catalogs; variants stay nested.
-  for (const call of [
-    "filteredModelGroups()",
-    "modelVariantOptions()",
+    "addSelectedFallback()",
+    "addManualFallback()",
+    "removeFallback($index)",
     "filteredFallbackGroups()",
-    "filteredDiscoveryGroups()",
+    "modelOptionKey()",
+    "One row per base model",
+    "model-note",
   ]) {
-    assert.ok(html.includes(call), `${call} must drive the grouped list`);
+    assert.ok(!dialog.includes(gone), `${gone} must be removed from the editor`);
   }
-  // Fallbacks add/remove one at a time, including manual values.
-  assert.ok(html.includes("addSelectedFallback()"));
-  assert.ok(html.includes("addManualFallback()"));
-  assert.ok(html.includes("removeFallback($index)"));
-  // Discover keeps its explicit Apply and per-row variant control.
-  assert.ok(html.includes("applyDiscoveryGroup(g.base)"));
-  assert.ok(html.includes("onDiscoveryVariantChange(g.base"));
-  // The old flat apply loop must be gone so variants never render
-  // as separate rows there.
-  assert.ok(!html.includes("applyDiscoveredModel(m)"));
-  // Dynamic options select themselves via option-level [selected]
-  // bindings; a select-level [value] is applied before the @for
-  // options exist and loses the saved base/variant.
   for (const stale of [
-    '[value]="modelOptionKey()"',
+    '[value]="modelSelection()"',
     '[value]="modelVariantSelection()"',
+    '[value]="modelOptionKey()"',
     '[value]="fallbackSelection()"',
     '[value]="fallbackVariantSelection()"',
     '[value]="discoveryVariantSelection',
   ]) {
-    assert.ok(!html.includes(stale), `${stale} must use option-level selection`);
+    assert.ok(!dialog.includes(stale), `${stale} must use option-level selection`);
   }
-  assert.ok(html.includes('[selected]="modelKey === g.base"'));
-  assert.ok(html.includes('[selected]="fallbackBase === g.base"'));
-  // The catalog-derived keys/rows are computed once before the loops;
-  // no per-option lookup may re-fold or re-sort the catalog.
-  const occurrences = (needle) => html.split(needle).length - 1;
+  assert.ok(dialog.includes('[selected]="modelSelectionValue === \'\'"'));
+  assert.ok(dialog.includes('[selected]="modelSelectionValue === \'__inherit__\'"'));
+  assert.ok(dialog.includes('[selected]="modelBase === g.base"'));
+  assert.ok(!dialog.includes('[selected]="modelSelectionValue === g.base"'));
+  assert.ok(dialog.includes('[cdkDropListDisabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"'));
+  assert.ok(dialog.includes('[cdkDragDisabled]="(i === 0 && entry === null) || editSaving()'));
+  const occurrences = (needle) => dialog.split(needle).length - 1;
   for (const once of [
-    "modelOptionKey()",
-    "selectedFallbackBase()",
+    "modelSelection()",
     "selectedModelBase()",
     "filteredModelGroups()",
-    "filteredFallbackGroups()",
     "modelVariantOptions()",
-    "fallbackVariantOptions()",
+    "modelChain()",
+    "modelVariantSelection()",
   ]) {
     assert.equal(occurrences(once), 1, `${once} must be computed once outside the loops`);
   }
-  for (const perRow of [
-    "modelOptionLabel(g.base)",
-    "modelSelectorLabel(g.base)",
-    "discoveryVariantSelection(g.base)",
-  ]) {
-    assert.equal(occurrences(perRow), 0, `${perRow} must not run per option`);
-  }
-  // Search navigation must not reset the filter on blur; the user
-  // clears it explicitly or the editor lifecycle does it.
   for (const blur of [
     "(blur)=\"onModelSearchBlur()\"",
-    "(blur)=\"onFallbackSearchBlur()\"",
     "(blur)=\"onDiscoverySearchBlur()\"",
   ]) {
     assert.ok(!html.includes(blur), `${blur} must not clear the filter`);
   }
-  // Natural tab order: base select, variant select, then Add.
   assert.ok(
-    html.indexOf('id="edit-agent-fallback-select"')
-      < html.indexOf('id="edit-agent-fallback-variant"'),
+    dialog.indexOf('id="edit-agent-model-chain"')
+      < dialog.indexOf('id="edit-agent-model-search"'),
   );
   assert.ok(
-    html.indexOf('id="edit-agent-fallback-variant"')
-      < html.indexOf('(click)="addSelectedFallback()"'),
+    dialog.indexOf('id="edit-agent-model-search"')
+      < dialog.indexOf('id="edit-agent-model-select"'),
+  );
+  assert.ok(
+    dialog.indexOf('id="edit-agent-model-select"')
+      < dialog.indexOf('id="edit-agent-model-variant"'),
+  );
+  assert.ok(
+    dialog.indexOf('id="edit-agent-model-variant"')
+      < dialog.indexOf('(click)="addSelectedModel()"'),
   );
 });
-
 test("static-template: editor dialog footer has Delete / Discard / Save", () => {
   const html = readFileSync(
     resolvePath(__dirname, "src/app/app.component.html"),
@@ -6746,13 +6858,15 @@ test("editor-dialog: bounded width / height, blur backdrop, sticky footer", () =
     resolvePath(__dirname, "src/app/app.component.css"),
     "utf8",
   );
-  // Width bounded: `min(680px, calc(100vw - 2rem))`.
-  assert.ok(/width:\s*min\(680px,\s*calc\(100vw\s*-\s*2rem\)\)/.test(css),
-    "editor-dialog must cap width at 680px or viewport");
-  assert.ok(/height:\s*430px/.test(css), "dialog has a definite compact height");
-  assert.ok(/max-height:\s*min\(430px,\s*calc\(100dvh\s*-\s*3rem\)\)/.test(css),
-    "editor-dialog must cap max-height at 430px / 100dvh - 3rem");
-  assert.ok(/max-height:\s*min\(430px,\s*calc\(100vh\s*-\s*3rem\)\)/.test(css),
+  // Width bounded: `min(1040px, calc(100vw - 2rem))` gives
+  // the main form + contextual sidebar room without
+  // exceeding the viewport.
+  assert.ok(/width:\s*min\(1040px,\s*calc\(100vw\s*-\s*2rem\)\)/.test(css),
+    "editor-dialog must cap width at 1040px or viewport");
+  assert.ok(/height:\s*680px/.test(css), "dialog has a definite usable height");
+  assert.ok(/max-height:\s*min\(680px,\s*calc\(100dvh\s*-\s*2rem\)\)/.test(css),
+    "editor-dialog must cap max-height at 680px / 100dvh - 2rem");
+  assert.ok(/max-height:\s*min\(680px,\s*calc\(100vh\s*-\s*2rem\)\)/.test(css),
     "editor-dialog must have a 100vh fallback for hosts without dvh");
   const card = css.split(".editor-card {")[1]?.split("}")[0] ?? "";
   assert.match(card, /height:\s*100%/);
@@ -6772,6 +6886,118 @@ test("editor-dialog: bounded width / height, blur backdrop, sticky footer", () =
     ".editor-footer must have a box-shadow so it stands above the scrolling body");
   assert.ok(/editor-card\s+\.editor-footer[\s\S]*border-top:\s*1px\s+solid/.test(css),
     ".editor-footer must have a border-top so it is visually separated from the body");
+});
+
+test("static-template: editor dialog separates main form, contextual sidebar, notices and footer", () => {
+  const html = readFileSync(
+    resolvePath(__dirname, "src/app/app.component.html"),
+    "utf8",
+  );
+  const componentCss = readFileSync(
+    resolvePath(__dirname, "src/app/app.component.css"),
+    "utf8",
+  );
+  const sharedCss = readFileSync(
+    resolvePath(__dirname, "src/styles.css"),
+    "utf8",
+  );
+  const dialogOpen = html.indexOf('<dialog\n      #editorDialog');
+  const dialogClose = html.indexOf("</dialog>", dialogOpen);
+  assert.ok(
+    dialogOpen > 0 && dialogClose > dialogOpen,
+    "editor dialog must exist and close",
+  );
+  const dialog = html.slice(dialogOpen, dialogClose);
+
+  const layoutIdx = dialog.indexOf('class="editor-layout"');
+  const mainIdx = dialog.indexOf('class="editor-main"');
+  const sidebarIdx = dialog.indexOf('<aside class="editor-sidebar"');
+  assert.ok(layoutIdx > 0, "editor-layout grid must exist");
+  assert.ok(mainIdx > layoutIdx, "editor-main column must exist inside layout");
+  assert.ok(
+    sidebarIdx > mainIdx,
+    "contextual sidebar must follow the main form in DOM/tab order",
+  );
+
+  // Main column: identity fields + protagonist prompt.
+  for (const id of [
+    "edit-agent-name",
+    "edit-agent-description",
+    "edit-agent-mode",
+    "edit-agent-prompt",
+  ]) {
+    const idx = dialog.indexOf(`id="${id}"`);
+    assert.ok(
+      idx > mainIdx && idx < sidebarIdx,
+      `${id} must live in the main form column`,
+    );
+  }
+  assert.match(dialog, /class="row prompt-row"/);
+
+  // The description field is a wide textarea inside the main column.
+  const mainBlock = dialog.slice(mainIdx, sidebarIdx);
+  assert.match(mainBlock, /<textarea[\s\S]*?id="edit-agent-description"/);
+  // Contextual sidebar: model chain, single add picker and permissions.
+  // The activity block was removed.
+  for (const token of [
+    'id="edit-agent-model-chain"',
+    'id="edit-agent-model-search"',
+    'id="edit-agent-model-select"',
+    'class="permissions"',
+  ]) {
+    const idx = dialog.indexOf(token);
+    assert.ok(idx > sidebarIdx, `${token} must live in the contextual sidebar`);
+  }
+  assert.match(dialog, /<aside class="editor-sidebar" aria-label="Configuration">/);
+  assert.equal(dialog.includes('data-testid="editor-activity"'), false);
+
+  // Notices live between the scrolling layout and the footer
+  // so save/validation/confirmation messages stay visible.
+  const asideClose = dialog.indexOf("</aside>");
+  const noticesIdx = dialog.indexOf('class="editor-notices"');
+  const footerIdx = dialog.indexOf('class="card-footer editor-footer"');
+  assert.ok(
+    asideClose > sidebarIdx && noticesIdx > asideClose,
+    "notices must sit outside the scrolling layout",
+  );
+  assert.ok(
+    noticesIdx < footerIdx,
+    "notices must sit above the footer, separated from the form",
+  );
+  const noticesBlock = dialog.slice(noticesIdx, footerIdx);
+  assert.match(noticesBlock, /@if \(editError\(\)/);
+  assert.match(noticesBlock, /@if \(knownPermissionKeysError\(\)/);
+  assert.match(noticesBlock, /@if \(editActionConfirm\(\)/);
+  assert.ok(noticesBlock.includes('(click)="cancelEditorAction()"'));
+
+  // Footer: Delete isolated on the left, Discard/Save on the right.
+  const leftIdx = dialog.indexOf('class="editor-footer-left"');
+  const rightIdx = dialog.indexOf('class="editor-footer-right"');
+  assert.ok(
+    leftIdx > footerIdx && rightIdx > leftIdx,
+    "footer must separate Delete from the primary actions",
+  );
+  const leftBlock = dialog.slice(leftIdx, rightIdx);
+  assert.ok(leftBlock.includes('(click)="deleteEditor()"'));
+  const rightBlock = dialog.slice(rightIdx, dialog.indexOf("</footer>", rightIdx));
+  assert.match(rightBlock, /\(click\)="discardEditor\(\)"/);
+  assert.match(rightBlock, /\(click\)="saveEditor\(\)"/);
+
+  // Responsive layout + independently scrolling body + fixed footer.
+  assert.match(
+    sharedCss,
+    /\.editor-layout\s*\{[\s\S]*?display:\s*grid[\s\S]*?grid-template-columns:\s*minmax\(0,\s*1\.45fr\)\s*minmax\(280px,\s*0\.95fr\)/,
+  );
+  assert.match(sharedCss, /\.editor-main\s+\.row\s*\{[\s\S]*?flex-direction:\s*column/);
+  assert.match(sharedCss, /\.editor-main\s+\.prompt-row\s+textarea\s*\{[\s\S]*?min-height:/);
+  assert.match(sharedCss, /\.editor-sidebar\s*\{[\s\S]*?border-left:\s*1px solid/);
+  assert.match(sharedCss, /\.editor-notices\s*\{[\s\S]*?overflow-y:\s*auto/);
+  assert.match(
+    sharedCss,
+    /@media\s*\(max-width:\s*860px\)\s*\{[\s\S]*?\.editor-layout\s*\{[\s\S]*?grid-template-columns:\s*1fr/,
+  );
+  assert.match(componentCss, /editor-card\s+\.card-body[\s\S]*?overflow-y:\s*auto/);
+  assert.match(componentCss, /editor-card\s+\.editor-footer[\s\S]*?position:\s*sticky/);
 });
 
 test("editor-close: prominent 42x42 button with hover red tint and accessible name", () => {
@@ -6810,9 +7036,10 @@ test("editorModalOpen: native state binds background sibling blur, never the wor
   assert.match(html, /\[class\.editor-modal-open\]="editorModalOpen\(\)"/);
   assert.match(html, /\(close\)="onDialogClose\(\)"/);
   const blur = css.split("/* Explicit blur fallback:")[1]?.split("}")[0] ?? "";
-  for (const region of ["sidebar", "workspace-header", "workspace-content", "activity-panel"]) {
+  for (const region of ["sidebar", "workspace-header", "workspace-content", "context-strip"]) {
     assert.ok(blur.includes(`> .${region}`));
   }
+  assert.equal(blur.includes("activity-panel"), false);
   assert.match(blur, /filter:\s*blur\(4px\)/);
   assert.doesNotMatch(blur, /> \.workspace\s*[,\{]/);
   assert.doesNotMatch(blur, /editor-dialog/);
@@ -6829,4 +7056,420 @@ test("static-template: editor dialog backdrop click wires the event handler sign
   // target + coordinates check.
   assert.ok(/\(click\)="onDialogBackdropClick\(\$event\)"/.test(html),
     "editor dialog must wire (click) to onDialogBackdropClick($event) so the handler can read event.target / event.clientX / event.clientY");
+});
+
+// ===========================================================================
+// Stream disconnect / reconnect / web server instance restart.
+// ===========================================================================
+
+test("stream-disconnect: mutations close immediately and reopen only after reconnect resync", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  harness.invokeCtrl.enqueue("op_current", () => view("0", null));
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/x" },
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+  await component.ngOnInit();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  harness.listenCtrl.fire(
+    "agenthd-operation",
+    view("1", snapshot({ id: "job-SD", phase: "running" })),
+  );
+  await new Promise((r) => setImmediate(r));
+  assert.equal(component.mutationsEnabled(), true);
+  assert.equal(component.streamHealthy(), true);
+  assert.equal(component.activeJob(), true);
+
+  const myGen = component["generation"];
+  const myConn = component["connectionGeneration"];
+  component["handleStreamDisconnected"](myGen, myConn);
+  assert.equal(component.mutationsEnabled(), false, "disconnect must close mutations immediately");
+  assert.equal(component.streamHealthy(), false);
+  assert.equal(component.subscribed(), false);
+  assert.match(component.connectionError(), /disconnected/);
+
+  const before = harness.invokeCtrl.recorder.length;
+  await component.cancelActiveJob();
+  await component.refreshJobStatus();
+  await component.refreshAll();
+  await component.startDiscoverModels();
+  await component.saveCheckout();
+  assert.equal(
+    harness.invokeCtrl.recorder.length,
+    before,
+    "disconnected stream must refuse cancel/status/mutations until resync",
+  );
+
+  harness.invokeCtrl.enqueue("op_current", () => new Promise(() => {}));
+  const resync = component["resyncStream"](myGen, myConn);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(component.mutationsEnabled(), false, "reconnect must stay closed while resyncing");
+  assert.ok(
+    harness.invokeCtrl.resolvePending(
+      (c) => c.command === "op_current",
+      view("2", snapshot({ id: "job-SD", phase: "running" })),
+    ),
+  );
+  await resync;
+  await new Promise((r) => setImmediate(r));
+  assert.equal(component.mutationsEnabled(), true, "mutations reopen after SSE + op_current resync");
+  assert.equal(component.streamHealthy(), true);
+  assert.equal(component.subscribed(), true);
+  assert.equal(component.connectionError(), null);
+});
+
+test("stream-reconnect: failed op_current resync keeps the mutation gate closed", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  harness.invokeCtrl.enqueue("op_current", () => view("0", null));
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/x" },
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+  await component.ngOnInit();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const myGen = component["generation"];
+  const myConn = component["connectionGeneration"];
+  component["handleStreamDisconnected"](myGen, myConn);
+  harness.invokeCtrl.enqueue("op_current", () => {
+    throw new Error("reconnect resync failed");
+  });
+  await component["resyncStream"](myGen, myConn);
+  assert.equal(component.mutationsEnabled(), false);
+  assert.equal(component.streamHealthy(), false);
+  assert.equal(component.connectionError(), "reconnect resync failed");
+});
+
+test("instance-restart: blocks actions and preserves the open draft until explicit reload", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  harness.invokeCtrl.enqueue("op_current", () => view("0", null));
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/x" },
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+  await component.ngOnInit();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  harness.invokeCtrl.enqueue(
+    "load_agent_for_edit",
+    () => editorResponse(false),
+  );
+  await component.openEditor("scout");
+  component.onEditPrompt("draft kept");
+  harness.listenCtrl.fire(
+    "agenthd-operation",
+    view("5", snapshot({ id: "job-old", phase: "running" })),
+  );
+  await new Promise((r) => setImmediate(r));
+  assert.equal(component.editing(), "scout");
+  assert.equal(component.editDraft().prompt, "draft kept");
+  assert.equal(component.activeJob(), true);
+
+  component["markReloadRequired"]("agenthd-web instance changed (old -> new); reload the page");
+  assert.match(component.reloadRequired(), /instance changed/);
+  assert.equal(component.mutationsEnabled(), false);
+  assert.equal(component.streamHealthy(), false);
+  assert.equal(component.subscribed(), false);
+  assert.equal(component.editing(), "scout", "draft editor must remain open");
+  assert.equal(component.editDraft().prompt, "draft kept", "draft bytes must be preserved");
+  assert.equal(harness.listenCtrl.count(), 0, "old stream listener must be cleaned up");
+
+  const before = harness.invokeCtrl.recorder.length;
+  await component.retryConnection();
+  await component.cancelActiveJob();
+  await component.refreshJobStatus();
+  await component.saveEditor();
+  await component.deleteEditor();
+  await component.saveCheckout();
+  await component.startDiscoverModels();
+  await component.refreshAll();
+  assert.equal(
+    harness.invokeCtrl.recorder.length,
+    before,
+    "restarted instance must block all remote actions until reload",
+  );
+  assert.match(component.reloadRequired(), /reload the page/);
+
+  // A fresh seq 0 / reused job id from the new process must not be
+  // applied as if it were the old registry's state.
+  const result = component["applyCurrentView"](
+    view("0", snapshot({ id: "job-1", phase: "running" })),
+    component["generation"],
+    component["connectionGeneration"],
+  );
+  assert.equal(result, "suppressed");
+  assert.equal(component.currentJob().id, "job-old");
+  assert.equal(component.editDraft().prompt, "draft kept");
+});
+
+test("stream-reconnect: terminal refresh drains once after resync, not while disconnected", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  harness.invokeCtrl.enqueue("op_current", () => view("0", null));
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/x" },
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+  await component.ngOnInit();
+  for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r));
+
+  const count = (command) =>
+    harness.invokeCtrl.recorder.filter((entry) => entry.command === command).length;
+  const baseline = {
+    settings: count("settings_status"),
+    agents: count("list_agents"),
+    tools: count("tool_catalog_status"),
+    keys: count("permission_keys"),
+  };
+
+  const myGen = component["generation"];
+  const myConn = component["connectionGeneration"];
+  component["handleStreamDisconnected"](myGen, myConn);
+  harness.listenCtrl.fire(
+    "agenthd-operation",
+    view("1", snapshot({ id: "job-offline", phase: "finished", finish: "completed" })),
+  );
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(component["pendingTerminalIds"].has("job-offline"), true);
+  assert.equal(component.mutationsEnabled(), false);
+  assert.deepEqual(
+    {
+      settings: count("settings_status"),
+      agents: count("list_agents"),
+      tools: count("tool_catalog_status"),
+      keys: count("permission_keys"),
+    },
+    baseline,
+    "terminal refresh must stay parked while the stream is disconnected",
+  );
+
+  harness.invokeCtrl.enqueue("op_current", () => view("1", snapshot({ id: "job-offline", phase: "finished", finish: "completed" })));
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/x" },
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+  harness.invokeCtrl.enqueue("tool_catalog_status", () => ({ rows: [] }));
+  harness.invokeCtrl.enqueue("permission_keys", () => ({ keys: [] }));
+
+  await component["resyncStream"](myGen, myConn);
+  assert.equal(component.mutationsEnabled(), true);
+  assert.equal(component["pendingTerminalIds"].size, 0);
+  const after = {
+    settings: count("settings_status"),
+    agents: count("list_agents"),
+    tools: count("tool_catalog_status"),
+    keys: count("permission_keys"),
+  };
+  assert.deepEqual(after, {
+    settings: baseline.settings + 1,
+    agents: baseline.agents + 1,
+    tools: baseline.tools + 1,
+    keys: baseline.keys + 1,
+  }, "resync must drain the parked terminal refresh exactly once");
+
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(
+    {
+      settings: count("settings_status"),
+      agents: count("list_agents"),
+      tools: count("tool_catalog_status"),
+      keys: count("permission_keys"),
+    },
+    after,
+    "no second terminal refresh may fire after resync",
+  );
+});
+
+test("static-template: five views share one card pattern and icon tooltips", () => {
+  const html = readFileSync(
+    resolvePath(__dirname, "src/app/app.component.html"),
+    "utf8",
+  );
+  const css = readFileSync(
+    resolvePath(__dirname, "src/styles.css"),
+    "utf8",
+  );
+  // All view cards use the same Spartan card shell, header and body spacing.
+  assert.equal(
+    (html.match(/class="view-card gap-0 overflow-visible py-0"/g) ?? []).length,
+    9,
+    "all nine view cards share the same card primitive and spacing",
+  );
+  assert.equal(
+    (html.match(/\bhlmCard\b/g) ?? []).length,
+    9,
+    "all nine view cards use the Spartan card directive",
+  );
+  for (const id of ["agents", "sync", "tools", "models", "settings"]) {
+    const start = html.indexOf(
+      `<div class="view" [hidden]="activeView() !== '${id}'">`,
+    );
+    const end = html.indexOf("<!-- ================================================", start + 10);
+    const block = html.slice(start, end > start ? end : undefined);
+    for (const directive of ["hlmCard", "hlmCardHeader", "hlmCardTitle", "hlmCardContent"]) {
+      assert.ok(block.includes(directive), `${id} view must use ${directive}`);
+    }
+  }
+  // The old nested cards inside the plans section are gone.
+  assert.equal(html.includes('class="bg-background/40"'), false);
+  // No duplicate workspace counters/badges beyond the status badge.
+  assert.equal(html.includes("activeViewCount()"), false);
+  assert.equal(html.includes("item(s)"), false);
+  // Obvious icon-only actions keep accessible names and hover/focus tooltips.
+  for (const label of [
+    "Refresh agents",
+    "Refresh plans",
+    "Refresh library status",
+  ]) {
+    assert.ok(
+      html.includes(`aria-label="${label}"`) && html.includes(`data-tooltip="${label}"`),
+      `${label} icon button must expose aria-label and tooltip`,
+    );
+  }
+  assert.ok(html.includes('aria-label="Clear agent search"'));
+  assert.ok(html.includes('data-tooltip="Clear search"'));
+  // Tooltip styles cover both hover and keyboard focus; shared toolbar styles exist.
+  assert.match(css, /\[data-tooltip\]:hover::after,\s*\[data-tooltip\]:focus-visible::after/);
+  assert.match(css, /\.view-toolbar\s*\{/);
+  assert.ok(css.includes(".item-row {"));
+});
+
+test("static-template: editor uses SVG icon actions, shared tooltips and responsive footer", () => {
+  const html = readFileSync(
+    resolvePath(__dirname, "src/app/app.component.html"),
+    "utf8",
+  );
+  const css = readFileSync(
+    resolvePath(__dirname, "src/styles.css"),
+    "utf8",
+  );
+  const componentCss = readFileSync(
+    resolvePath(__dirname, "src/app/app.component.css"),
+    "utf8",
+  );
+  const dialogOpen = html.indexOf('<dialog\n      #editorDialog');
+  const dialogClose = html.indexOf("</dialog>", dialogOpen);
+  const dialog = html.slice(dialogOpen, dialogClose);
+  // No typographic glyph substitutes for the editor's obvious icon actions.
+  for (const glyph of ["×", "↑", "↓", "⋮⋮"]) {
+    assert.equal(dialog.includes(glyph), false, `editor must not render ${glyph} glyph`);
+  }
+  // Close, drag handle, model reorder/remove and permission remove use SVG.
+  const closeIdx = dialog.indexOf('class="editor-close"');
+  const closeBlock = dialog.slice(closeIdx, dialog.indexOf("</button>", closeIdx));
+  assert.ok(closeBlock.includes("<svg"), "close button must render an SVG icon");
+  assert.ok(closeBlock.includes('aria-label="Close editor"'));
+  assert.ok(closeBlock.includes('title="Close editor"'));
+  assert.ok(closeBlock.includes('data-tooltip="Close editor"'));
+  assert.ok(closeBlock.includes('data-tooltip-placement="left"'));
+  const handleIdx = dialog.indexOf("cdkDragHandle");
+  const handleBlock = dialog.slice(handleIdx, dialog.indexOf("</span>", handleIdx));
+  assert.ok(handleBlock.includes("<svg"), "drag handle must render an SVG icon");
+  assert.ok(handleBlock.includes('aria-label="Drag to reorder"'));
+  assert.ok(handleBlock.includes('data-tooltip="Drag to reorder"'));
+  assert.ok(handleBlock.includes('data-tooltip-placement="right"'));
+  for (const label of ["'Move ' +", "'Remove ' +"]) {
+    assert.ok(dialog.includes(`[attr.aria-label]="${label}`), `${label} accessible name must remain`);
+    assert.ok(dialog.includes(`[attr.data-tooltip]="${label}`), `${label} tooltip must remain dynamic`);
+  }
+  assert.ok(dialog.includes('data-tooltip="Remove permission key"'));
+  assert.ok(
+    (dialog.match(/data-tooltip-placement="left"/g) ?? []).length >= 4,
+    "row actions must use the non-clipping left placement",
+  );
+  // Shared tooltip supports left/right placement with hover and focus.
+  for (const placement of ["left", "right"]) {
+    assert.match(
+      css,
+      new RegExp(`\\[data-tooltip\\]\\[data-tooltip-placement="${placement}"\\]::after`),
+    );
+    assert.match(
+      css,
+      new RegExp(`\\[data-tooltip\\]\\[data-tooltip-placement="${placement}"\\]:focus-visible::after`),
+    );
+  }
+  // Footer remains fixed/sticky and wraps its actions on narrow viewports.
+  assert.match(componentCss, /editor-card\s+\.editor-footer[\s\S]*?flex-wrap:\s*wrap/);
+  assert.match(css, /@media\s*\(max-width:\s*560px\)[\s\S]*?\.editor-footer-right\s*\{[\s\S]*?width:\s*100%/);
+});
+
+test("static-template: mobile tool rows stack with labels, search placeholder is short and redundant subtitles are removed", () => {
+  const html = readFileSync(
+    resolvePath(__dirname, "src/app/app.component.html"),
+    "utf8",
+  );
+  const css = readFileSync(
+    resolvePath(__dirname, "src/styles.css"),
+    "utf8",
+  );
+  // Tools keeps the desktop table but exposes labeled stacked cells on mobile.
+  for (const label of ["id", "name", "status", "detail", "destination"]) {
+    assert.ok(
+      html.includes(`data-label="${label}"`),
+      `tool row must expose a visible mobile label for ${label}`,
+    );
+  }
+  assert.match(html, /class="tool-table-wrap overflow-x-auto[\s\S]*?max-md:overflow-visible/);
+  assert.match(html, /class="tool-table w-full border-collapse text-xs max-md:block\b/);
+  assert.match(html, /<thead class="max-md:hidden">/);
+  assert.match(html, /class="tool-row[\s\S]*?max-md:block/);
+  assert.match(css, /\.tool-cell::before\s*\{[\s\S]*?content:\s*attr\(data-label\)/);
+  assert.match(css, /@media\s*\(width\s*<\s*48rem\)[\s\S]*?\.tool-cell::before\s*\{[\s\S]*?display:\s*block/);
+  // Shortened agent placeholder, full accessible label preserved.
+  assert.ok(html.includes('placeholder="name, model, mode"'));
+  assert.equal(html.includes('placeholder="name, description, model or mode"'), false);
+  assert.ok(html.includes('aria-label="Search agents by name, description, model or mode"'));
+  // Redundant prose subtitles are gone; risk/behavior notices remain.
+  for (const removed of [
+    "Companion for the agenthd library",
+    "reads-only without a listener",
+    "Canonical agents and their editor entry point.",
+    "Advisory discovery for the editor model picker.",
+    "Read-only inventory for the selected destination.",
+    "Bundled tools and installation status.",
+    "Configured checkout and library readiness.",
+    "Absolute path to the agenthd checkout.",
+  ]) {
+    assert.equal(html.includes(removed), false, `redundant subtitle must be removed: ${removed}`);
+  }
+  assert.ok(html.includes("Safe sync can remove unchanged owned targets whose source was removed."));
+  assert.ok(html.includes("OpenCode-only; installation can remove unchanged owned skills whose source was removed."));
+  assert.ok(html.includes("Only the selected catalog entry is installed; cancel is cooperative."));
+});
+
+test("static-template: tools desktop table keeps readable ID/name widths with internal scroll", () => {
+  const html = readFileSync(
+    resolvePath(__dirname, "src/app/app.component.html"),
+    "utf8",
+  );
+  assert.match(html, /class="tool-table w-full border-collapse text-xs max-md:block md:min-w-\[640px\]"/);
+  assert.match(html, /<th[^>]*md:min-w-\[7rem\][^>]*>id<\/th>/);
+  assert.match(html, /<th[^>]*md:min-w-\[9rem\][^>]*>name<\/th>/);
+  const idCell = html.slice(
+    html.indexOf('<td data-label="id"'),
+    html.indexOf("</td>", html.indexOf('<td data-label="id"')),
+  );
+  assert.ok(idCell.includes("md:min-w-[7rem]"));
+  assert.ok(idCell.includes("md:whitespace-nowrap"));
+  assert.ok(idCell.includes("max-md:grid"), "mobile stacked cells remain intact");
+  const destinationCell = html.slice(
+    html.indexOf('<td data-label="destination"'),
+    html.indexOf("</td>", html.indexOf('<td data-label="destination"')),
+  );
+  assert.ok(destinationCell.includes("md:min-w-[9rem]"));
+  assert.ok(destinationCell.includes("[overflow-wrap:anywhere]"));
+  assert.ok(html.includes('class="tool-table-wrap overflow-x-auto'));
+  assert.ok(html.includes("max-md:overflow-visible"));
 });

@@ -1,7 +1,7 @@
 ---
 description: "Read-only thinking partner; develops ideas, challenges assumptions, identifies flaws, and proposes practical improvements and solutions."
 mode: subagent
-model: "openai/gpt-6.2-sol#high"
+model: "openai/gpt-6.3-astra#medium"
 permission:
   bash: deny
   doom_loop: deny

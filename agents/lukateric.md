@@ -1,7 +1,7 @@
 ---
 description: "Primary coordinator; delegates bounded work and keeps user intent, decisions, and acceptance in one place."
 mode: primary
-model: "openai/gpt-6.3-astra#medium"
+model: "openai/gpt-6.3-astra#low"
 permission:
   bash: deny
   doom_loop: deny

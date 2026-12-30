@@ -1,7 +1,7 @@
 ---
 description: "Read-only codebase scout; targeted findings with file paths, line ranges, and risks."
 mode: subagent
-model: "ollama/muse:iq3"
+model: "minimax/DeepSeek-Flash"
 fallbackModels: ["openrouter/deepseek/deepseek-v4.1-flash-1214#high"]
 permission:
   bash: deny

@@ -129,6 +129,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(feature = "desktop")]
 use tauri::{AppHandle, Emitter, EventTarget, Runtime};
 
 /// Emit closure shared across the registry and the
@@ -943,7 +944,7 @@ impl OperationRegistry {
     /// until a new event lands. The lock is held for the
     /// `format!` of the seq string so a concurrent
     /// publish cannot change the value mid-format.
-    fn current_view(&self) -> CurrentView {
+    pub fn current_view(&self) -> CurrentView {
         let guard = self.inner.lock().expect("registry mutex poisoned");
         CurrentView {
             seq: guard.current_seq.to_string(),
@@ -964,7 +965,7 @@ impl OperationRegistry {
     /// `op_status` command uses. The seq is the registry's
     /// current seq (i.e., the seq the last publish
     /// stamped).
-    fn snapshot_for(&self, job_id: &str) -> Option<CurrentView> {
+    pub fn snapshot_for(&self, job_id: &str) -> Option<CurrentView> {
         let guard = self.inner.lock().expect("registry mutex poisoned");
         match &guard.latest {
             Some(s) if s.id == job_id => Some(CurrentView {
@@ -989,6 +990,7 @@ impl OperationRegistry {
 /// `Option` shape this used to take was a no-op factory
 /// that silently dropped every event; the typed compiler
 /// is the regression guard against re-introducing it.
+#[cfg(feature = "desktop")]
 pub fn production_emit_fn<R: Runtime>(app: AppHandle<R>) -> EmitFnArc {
     Arc::new(move |view: &CurrentView| {
         match app.emit_to(

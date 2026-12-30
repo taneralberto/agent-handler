@@ -1,0 +1,10 @@
+{
+  "scripts": {
+    "install": {
+      "command": "npm run install:global"
+    },
+    "dev": {
+      "command": "npm run dev"
+    }
+  }
+}

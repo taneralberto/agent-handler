@@ -76,6 +76,7 @@ use agenthd::workflows::{
     CheckoutStatus,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "desktop")]
 use std::sync::Arc;
 
 /// D3 GUI job registry. See `jobs.rs` for the
@@ -85,6 +86,7 @@ use std::sync::Arc;
 /// helpers; the registry owns all of the bookkeeping.
 pub mod jobs;
 
+#[cfg(feature = "desktop")]
 use jobs::{
     cancel_operation as registry_cancel, current_operation as registry_current,
     guarded_short as registry_guarded_short, operation_status as registry_status,
@@ -92,6 +94,14 @@ use jobs::{
     start_operation as registry_start, tool_catalog_status as registry_tool_status, CurrentView,
     LongOutcome, OperationError, OperationRegistry, OperationRequest,
 };
+#[cfg(not(feature = "desktop"))]
+use jobs::OperationRequest;
+
+/// Web (Axum + SSE) server for the same command surface. Only
+/// compiled with `--features web`; the desktop build is
+/// unchanged. See `web.rs` for the security contract.
+#[cfg(feature = "web")]
+pub mod web;
 
 /// Advisory read-only snapshot. `op_start` always replans; these rows are
 /// never accepted as an executable plan or an overwrite authorization.
@@ -116,7 +126,7 @@ pub struct PlanRow {
     pub reason: Option<String>,
 }
 
-fn require_plan_request(request: &OperationRequest) -> Result<(), String> {
+pub fn require_plan_request(request: &OperationRequest) -> Result<(), String> {
     match request {
         OperationRequest::SyncAgents { .. } | OperationRequest::InstallSkills => Ok(()),
         _ => Err("read-only plans support only sync_agents and install_skills".into()),
@@ -189,6 +199,7 @@ pub fn compose_operation_plan(
     })
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 fn operation_plan(request: OperationRequest) -> Result<OperationPlan, String> {
     // Unsupported requests must not resolve the host environment at all.
@@ -784,6 +795,7 @@ fn project_agent(a: agenthd::agent::Agent) -> AgentSummary {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 fn settings_status() -> SettingsResponse {
     let paths = match Paths::from_env() {
@@ -800,6 +812,7 @@ fn settings_status() -> SettingsResponse {
     compose_settings_status(&paths)
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 fn list_agents() -> AgentsList {
     match Paths::from_env() {
@@ -832,6 +845,7 @@ fn list_agents() -> AgentsList {
 /// can render it without a schema break) — the
 /// `OperationError::Busy` text is the lib-style message the
 /// rest of the slice already renders.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 fn apply_checkout(
     checkout_path: String,
@@ -860,6 +874,7 @@ fn apply_checkout(
 /// `checkout_path`, `original_name`, `prior_hash`) the GUI
 /// must round-trip into `save_agent_edit`. Errors land in the
 /// JS rejection verbatim.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 fn load_agent_for_edit(name: String) -> Result<AgentEditLoadResponse, String> {
     let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
@@ -867,6 +882,7 @@ fn load_agent_for_edit(name: String) -> Result<AgentEditLoadResponse, String> {
     Ok(AgentEditLoadResponse { agent, context })
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 fn load_new_agent_for_edit(name: String) -> Result<AgentEditLoadResponse, String> {
     let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
@@ -874,6 +890,7 @@ fn load_new_agent_for_edit(name: String) -> Result<AgentEditLoadResponse, String
     Ok(AgentEditLoadResponse { agent, context })
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 fn delete_agent_edit(
     context: AgentEditContext,
@@ -907,6 +924,7 @@ pub struct AgentEditLoadResponse {
 /// `OperationError::Busy`. The reservation is held only for
 /// the synchronous call. `Result<String, String>` is preserved
 /// for the frontend's `catch`.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 fn save_agent_edit(
     context: AgentEditContext,
@@ -972,6 +990,7 @@ fn save_agent_edit(
 /// AFTER keeps the registry responsive to close /
 /// status calls during the resolve. The resolver is the
 /// factory in `jobs::production_request_resolve_paths_state`.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 fn op_start(
     request: OperationRequest,
@@ -989,6 +1008,7 @@ fn op_start(
 /// seed its reducer on the first `listen` registration,
 /// and as the recovery fallback when an event is
 /// missed.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 fn op_current(
     app: tauri::AppHandle,
@@ -1005,6 +1025,7 @@ fn op_current(
 /// regardless of whether the corresponding
 /// `agenthd-operation` event was received. Unknown ids
 /// surface as `OperationError::UnknownJob`.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 fn op_status(
     job_id: String,
@@ -1025,6 +1046,7 @@ fn op_status(
 /// unknown or expired. Cancellation is NEVER an error
 /// in this slice — the frontend does not need to
 /// distinguish "active cancel" from "already settled".
+#[cfg(feature = "desktop")]
 #[tauri::command]
 fn op_cancel(
     job_id: String,
@@ -1054,6 +1076,7 @@ fn op_cancel(
 /// helper returns `Result<ToolStatusList, String>` so
 /// the frontend receives an explicit `{ rows, error }`
 /// payload — no panic, no fabricated status.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 fn tool_catalog_status() -> Result<jobs::ToolStatusList, String> {
     let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
@@ -1069,11 +1092,13 @@ fn tool_catalog_status() -> Result<jobs::ToolStatusList, String> {
 /// renders the editor's known-key dropdown from this
 /// list so a future change to the lib's vocabulary
 /// does not require a parallel frontend update.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 fn permission_keys() -> jobs::PermissionKeys {
     registry_permission_keys()
 }
 
+#[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // The D3 registry is process-global. The Tauri
@@ -1387,6 +1412,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn operation_plan_unsupported_requests_reject_before_paths_or_env() {
         let dir = TempDir::new().unwrap();

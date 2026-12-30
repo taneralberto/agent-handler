@@ -327,6 +327,41 @@ npm run tauri dev
 npm run tauri build
 ```
 
+### Modo web (sin Tauri)
+
+Para build + servidor loopback sin compilar Tauri ni requerir
+GTK/WebKit:
+
+```bash
+# desde la raíz del repo o desde spikes/tauri-angular/
+npm run web
+```
+
+El script raíz delega en `spikes/tauri-angular/`; `npm run web`
+ejecuta `npm run build` y luego `scripts/run-web.mjs`, que corre
+`cargo run --manifest-path src-tauri/Cargo.toml --no-default-features
+--features web --bin agenthd-web` con `AGENTHD_WEB_DIST` apuntando
+al `dist/` real. El binario escucha solo en `http://127.0.0.1:14721`;
+`AGENTHD_WEB_PORT` cambia el puerto (y `AGENTHD_WEB_DIST` /
+`CARGO` se pueden sobrescribir). No instala nada en el host.
+
+El frontend usa `src/app/transport.ts`: en escritorio (`isTauri()`)
+delega en `@tauri-apps/api`; en navegador normal envía
+`POST /api/<command>` con el mismo objeto JSON de argumentos,
+traduce HTTP 400 `{ "error": string }` a rechazo string y HTTP 409
+al objeto `OperationError` serializado, y consume `CurrentView` por
+`EventSource("/events")` con limpieza al desuscribir y reconexión.
+`listen` resuelve solo tras el handshake SSE real; al desconectar se
+cierra la puerta de mutaciones y solo se reabre tras reconectar y
+resincronizar `op_current`. `web.rs` identifica la instancia del
+proceso por cabecera HTTP `X-Agenthd-Instance` y evento SSE
+`agenthd-instance`: si cambia (reinicio del servidor), se bloquean
+las acciones remotas y se conserva el borrador hasta recargar la
+página explícitamente. El build de producción desactiva el CSS
+crítico inline de Angular (`inlineCritical: false`) para que el HTML
+no tenga `<script>` inline y cumpla el CSP `script-src 'self'` de
+`web.rs` y de Tauri.
+
 Para los tests focales del backend Rust (no necesitan
 nativas GTK porque son tests puros — `cargo test --lib` no
 inicializa WebKit):
@@ -538,9 +573,13 @@ aunque `mutationsEnabled` sea `false` o `startPending` esté
 activo.
 
 La nav la maneja una sola `signal<ViewId>` en el
-componente (`setView(id)` es el único mutador); sin router,
-sin framework CSS, sin nuevas deps. La paleta es dark
-slate con acento azul (CSS-only, fuentes del sistema,
+componente (`setView(id)` es el único mutador); sin router.
+Tailwind CSS 4 y Spartan UI (brain + helm oficial generado
+en `src/app/ui`) se usan directamente en la vista Agents
+(card, botones, input de búsqueda y badge) con los tokens
+Helm mapeados a la paleta slate oscura existente; el resto
+de vistas conserva su CSS propio. La paleta es dark
+slate con acento azul (fuentes del sistema,
 sin assets remotos); el layout colapsa a sidebar top-bar
 horizontal bajo 760px y las celdas usan `min-width: 0` /
 `.table-wrap` con scroll interno para evitar overflow

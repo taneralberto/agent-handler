@@ -6,21 +6,31 @@
        not prompt for a dirty draft, does not auto-discard
        the open editor.
        ====================================================== -->
-  <aside class="sidebar" aria-label="Main navigation">
-    <div class="sidebar-brand">
-      <h1>agenthd GUI</h1>
-      <p>Companion for the agenthd library</p>
+  <aside
+    class="sidebar flex min-w-0 flex-col overflow-y-auto border-r border-border bg-card max-md:flex-row max-md:items-stretch max-md:overflow-visible max-md:border-b max-md:border-r-0"
+    aria-label="Main navigation"
+  >
+    <div class="sidebar-brand border-b border-border px-4 pb-3 pt-3.5 max-md:flex max-md:flex-none max-md:items-center max-md:border-b-0 max-md:border-r max-md:border-border max-md:px-3 max-md:py-2">
+      <h1 class="m-0 text-base font-semibold tracking-[-0.01em] text-foreground max-md:whitespace-nowrap max-md:text-sm">agenthd GUI</h1>
     </div>
-    <ul class="sidebar-nav" role="list">
+    <ul
+      class="sidebar-nav m-0 flex list-none flex-col gap-0.5 px-2 py-2.5 max-md:min-w-0 max-md:flex-1 max-md:flex-row max-md:gap-1 max-md:overflow-x-auto max-md:px-2 max-md:py-1.5"
+      role="list"
+    >
       @for (view of views; track view.id) {
-        <li>
+        <li class="max-md:flex-none">
           <button
             type="button"
+            hlmBtn
+            variant="ghost"
+            size="sm"
+            class="group w-full justify-start gap-2 px-2.5 text-left text-muted-foreground aria-[current=page]:bg-accent/15 aria-[current=page]:font-semibold aria-[current=page]:text-foreground max-md:w-auto max-md:shrink-0 max-md:whitespace-nowrap"
             (click)="setView(view.id)"
             [attr.aria-current]="activeView() === view.id ? 'page' : null"
+            [attr.title]="view.description"
           >
             <svg
-              class="nav-icon"
+              class="nav-icon size-4 shrink-0 text-muted-foreground group-hover:text-foreground"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -31,139 +41,270 @@
             >
               <path [attr.d]="view.iconPath" />
             </svg>
-            <span class="nav-label">{{ view.label }}</span>
+            <span class="nav-label min-w-0 flex-1 [overflow-wrap:anywhere]">{{ view.label }}</span>
             @if (viewBadgeCount(view.id) !== null) {
-              <span class="nav-count">{{ viewBadgeCount(view.id) }}</span>
+              <span class="nav-count shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[0.7rem] tabular-nums text-muted-foreground max-md:px-1 max-md:text-[0.65rem]">{{ viewBadgeCount(view.id) }}</span>
             }
             @if (viewBadgeWarning(view.id)) {
-              <span class="nav-count" aria-label="warning" style="background: var(--danger-soft); color: var(--danger);">!</span>
+              <span class="nav-count nav-warning shrink-0 rounded-full bg-destructive/15 px-1.5 py-0.5 text-[0.7rem] text-destructive max-md:px-1 max-md:text-[0.65rem]" aria-label="warning">!</span>
             }
           </button>
         </li>
       }
     </ul>
-    <div class="sidebar-footer">
-      Companion · reads-only without a listener.
-    </div>
   </aside>
 
   <!-- ======================================================
-       Main workspace: header (titles + status) + global
-       operation/connection status (visible every view) +
+       Main workspace: stable header (title + status) and
        per-view containers. Hidden views stay mounted so a
-       draft, open editor or in-flight job panel survives
-       navigation.
+       draft or open editor survives navigation.
        ====================================================== -->
   <section class="workspace">
-    <header class="workspace-header">
-      <div class="workspace-titles">
-        <p class="workspace-crumbs">
-          <span class="crumb">agenthd</span>
-          <span class="crumb-sep">/</span>
-          <span class="crumb crumb-current">{{ activeViewTitle() }}</span>
-        </p>
-        <h2>{{ activeViewTitle() }}</h2>
-        <p>{{ activeViewDescription() }}</p>
+    <header class="workspace-header flex flex-none flex-wrap items-center gap-x-4 gap-y-2 border-b border-border bg-card px-5 py-3 max-md:gap-x-3 max-md:gap-y-1.5 max-md:px-3 max-md:py-2">
+      <div class="workspace-titles flex min-w-0 flex-1 flex-col">
+        <h2 class="m-0 text-base font-semibold leading-tight tracking-[-0.01em] text-foreground">{{ activeViewTitle() }}</h2>
       </div>
-      <div class="workspace-meta">
-        @if (activeViewCount() !== null) {
-          <span class="badge badge-accent">{{ activeViewCount() }} item(s)</span>
-        }
-        @if (activeViewBadge(); as badge) {
-          <span class="badge badge-{{ badge.tone }}">{{ badge.label }}</span>
-        }
+      <div class="workspace-meta flex flex-none flex-wrap items-center justify-end gap-x-3 gap-y-1.5 text-xs tabular-nums text-muted-foreground max-md:justify-start">
         @if (!mutationsEnabled()) {
-          <span class="badge badge-warning" title="Listener failed — retry to recover">
+          <span hlmBadge variant="destructive" class="whitespace-nowrap" title="Listener failed — retry to recover">
             read-only mode
           </span>
         }
       </div>
     </header>
 
-    <!-- Global compact operation + connection panel. Visible
-         on every view (including readiness=false / startPending).
-         The Cancel and Refresh-status buttons stay reachable
-         outside the per-view Actividad section so they never get
-         lost on navigation. Rendered below `.workspace-content`
-         (which owns the scroll) so the panel itself never
-         scrolls with the page and stays anchored to the bottom
-         of the workspace. -->
+    <!-- Minimal contextual operation/connection alert.
+         Rendered only while a job is running or an error /
+         reload needs attention; at rest it leaves no strip
+         and no gap above the scroll container. -->
+    @if (activeJob() || jobError() || jobFailureError() || connectionError() || reloadRequired()) {
+      <div class="context-strip" role="region" aria-label="Operation status">
+        @if (activeJob()) {
+          <div class="context-strip-actions">
+            <button
+              type="button"
+              hlmBtn
+              variant="destructive"
+              size="sm"
+              class="danger"
+              (click)="cancelActiveJob()"
+              [disabled]="cancelInflight() || !isJobRunning() || !streamHealthy() || reloadRequired() !== null"
+              [title]="'Cancelar operación en curso: ' + jobLabel()"
+            >Cancelar</button>
+          </div>
+        }
+        @if (jobError(); as err) {
+          <p class="error" role="alert">{{ err }}</p>
+        }
+        @if (jobFailureError(); as err) {
+          <p class="error" role="alert">{{ err }}</p>
+        }
+        @if (connectionError(); as err) {
+          <p class="error" role="alert">{{ err }}</p>
+        }
+        @if (reloadRequired()) {
+          <p class="warning" role="alert">
+            Recarga la página para continuar; el borrador abierto se conserva hasta que recargues.
+          </p>
+        }
+        @if (connectionRetryAvailable()) {
+          <div class="context-strip-actions">
+            <button
+              type="button"
+              hlmBtn
+              variant="outline"
+              size="sm"
+              class="secondary"
+              (click)="retryConnection()"
+              [disabled]="busy() || reloadRequired() !== null || (subscribed() && !connectionError())"
+            >Reintentar</button>
+          </div>
+        }
+      </div>
+    }
+
     <div class="workspace-content">
       <!-- ================================================
            AGENTS view
            ================================================ -->
       <div class="view" [hidden]="activeView() !== 'agents'">
-        <div class="card">
-          <header class="card-header">
-            <h3>
-              Agents
-              <span class="meta">{{ agents().length }} loaded</span>
-            </h3>
-            <div class="card-actions">
-              <button
-                type="button"
-                class="primary"
-                (click)="captureOpener($event); beginNewAgent()"
-                [disabled]="busy() || !mutationsEnabled() || activeJob() || startPending() || editing() !== null"
-              >New agent</button>
-              <button
-                type="button"
-                class="secondary"
-                (click)="refreshAgents()"
-                [disabled]="busy() || !mutationsEnabled()"
-              >Refresh</button>
-            </div>
-          </header>
-          <div class="card-body">
-            @if (agentsError(); as err) {
-              <p class="error" role="alert">{{ err }}</p>
-              <p class="empty">Could not load agents. Use Refresh to retry.</p>
-            } @else if (agentsLoading()) {
-              <p class="empty">Loading agents…</p>
-            } @else if (agents().length > 0) {
-              <ul class="agents">
-                @for (a of agents(); track a.name) {
-                  <li
-                    class="agent-row"
-                    [class.editing]="isEditing(a.name)"
-                  >
-                    <div class="agent-head">
-                      <div class="agent-head-text">
-                        <span
-                          class="agent-name"
-                          [title]="a.name"
-                        >{{ a.name }}</span>
-                        <span
-                          class="agent-badge"
-                          [title]="a.mode + ' agent'"
-                          aria-label="mode: {{ a.mode }}"
-                        >{{ a.mode }}</span>
-                      </div>
-                      <span
-                        class="agent-meta"
-                        [title]="a.model ?? 'inherits the configured default'"
-                      >{{ a.model ?? "inherits the configured default" }}</span>
-                      <div class="agent-actions">
+        <div class="flex flex-col gap-4">
+          <section
+            class="view-card gap-0 overflow-visible py-0"
+            hlmCard
+            size="sm"
+            role="region"
+            aria-label="Agents"
+          >
+            <header
+              hlmCardHeader
+              class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div class="min-w-0">
+                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Agent roster</h3>
+              </div>
+              <div class="card-actions" hlmCardAction>
+                <button
+                  type="button"
+                  hlmBtn
+                  size="sm"
+                  class="primary gap-1.5"
+                  (click)="captureOpener($event); beginNewAgent()"
+                  [disabled]="busy() || !mutationsEnabled() || activeJob() || startPending() || editing() !== null"
+                >
+                  <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 5v14M5 12h14" />
+                  </svg>
+                  New agent
+                </button>
+                <button
+                  type="button"
+                  hlmBtn
+                  variant="outline"
+                  size="icon-sm"
+                  class="icon-action"
+                  (click)="refreshAgents()"
+                  [disabled]="busy() || !mutationsEnabled()"
+                  aria-label="Refresh agents"
+                  data-tooltip="Refresh agents"
+                >
+                  <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5" />
+                  </svg>
+                </button>
+              </div>
+            </header>
+            <div hlmCardContent class="px-4 py-4">
+              @if (agentsError(); as err) {
+                <p class="error" role="alert">{{ err }}</p>
+                <p class="empty">Could not load agents. Use Refresh to retry.</p>
+              } @else if (agentsLoading()) {
+                <p class="empty">Loading agents…</p>
+              } @else if (agents().length > 0) {
+                <div class="agents-toolbar view-toolbar">
+                  <div class="agent-search app-search-field">
+                    <label for="agent-search">Search agents</label>
+                    <div class="agent-search-control app-search-control">
+                      <svg class="app-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="11" cy="11" r="7" />
+                        <path d="m20 20-4-4" />
+                      </svg>
+                      <input
+                        id="agent-search"
+                        type="search"
+                        hlmInput
+                        class="pl-8 pr-10"
+                        [value]="agentSearchTerm()"
+                        (input)="onAgentSearchInput($any($event.target).value)"
+                        placeholder="name, model, mode"
+                        aria-label="Search agents by name, description, model or mode"
+                        aria-controls="agents-list"
+                        aria-describedby="agent-search-count"
+                        autocomplete="off"
+                        spellcheck="false"
+                      />
+                      @if (agentSearchTerm()) {
                         <button
                           type="button"
-                          class="secondary"
-                          (click)="captureOpener($event); openEditor(a.name)"
-                          [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || (editing() !== null && editing() !== a.name)"
-                          [attr.aria-label]="'Edit agent ' + a.name"
-                          [title]="'Edit ' + a.name"
-                        >Edit</button>
-                      </div>
+                          hlmBtn
+                          variant="ghost"
+                          size="icon-sm"
+                          class="secondary agent-search-clear"
+                          (click)="clearAgentSearch()"
+                          aria-label="Clear agent search"
+                          data-tooltip="Clear search"
+                        >
+                          <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M6 6l12 12M18 6 6 18" />
+                          </svg>
+                        </button>
+                      }
                     </div>
-                    @if (a.description) {
-                      <div class="agent-description">{{ a.description }}</div>
+                  </div>
+                  <p
+                    id="agent-search-count"
+                    class="agents-count"
+                    role="status"
+                    aria-live="polite"
+                  >{{ agentSearchCountLabel() }}</p>
+                </div>
+                @if (filteredAgents().length > 0) {
+                  <ul class="agents" id="agents-list" aria-label="Agents">
+                    @for (a of filteredAgents(); track a.name) {
+                      <li
+                        class="agent-row"
+                        [class.editing]="isEditing(a.name)"
+                      >
+                        <div class="agent-head">
+                          <div class="agent-head-text">
+                            <span
+                              class="agent-name"
+                              [title]="a.name"
+                            >{{ a.name }}</span>
+                            <span
+                              class="agent-badge"
+                              hlmBadge
+                              variant="secondary"
+                              [title]="a.mode + ' agent'"
+                              aria-label="mode: {{ a.mode }}"
+                            >{{ a.mode }}</span>
+                          </div>
+                          <span
+                            class="agent-meta"
+                            [title]="a.model ?? 'inherits the configured default'"
+                          >{{ a.model ?? "inherits the configured default" }}</span>
+                          <div class="agent-actions">
+                            <button
+                              type="button"
+                              hlmBtn
+                              variant="outline"
+                              size="icon-sm"
+                              class="icon-action"
+                              (click)="captureOpener($event); openEditor(a.name)"
+                              [attr.aria-label]="'Edit agent ' + a.name"
+                              [title]="'Edit ' + a.name"
+                              [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || (editing() !== null && editing() !== a.name)"
+                              [attr.data-tooltip]="'Edit agent ' + a.name"
+                              data-tooltip-placement="top"
+                            >
+                              <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3Z" />
+                                <path d="M13.5 6.5l3 3" />
+                              </svg>
+                            </button>
+                          </div>
+                        </div>
+                        @if (a.description) {
+                          <div class="agent-description">{{ a.description }}</div>
+                        }
+                      </li>
                     }
-                  </li>
+                  </ul>
+                } @else {
+                  <div class="agents-empty" role="status">
+                    <p class="empty">
+                      No agents match your search. Clear the search to see all {{ agents().length }} agent(s).
+                    </p>
+                    <button
+                      type="button"
+                      hlmBtn
+                      variant="outline"
+                      size="sm"
+                      class="secondary gap-1.5"
+                      (click)="clearAgentSearch()"
+                    >
+                      <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M6 6l12 12M18 6 6 18" />
+                      </svg>
+                      Clear search
+                    </button>
+                  </div>
                 }
-              </ul>
-            } @else {
-              <p class="empty">No agents loaded yet. Refresh or configure a checkout.</p>
-            }
-          </div>
+              } @else {
+                <p class="empty">No agents loaded yet. Refresh or configure a checkout.</p>
+              }
+            </div>
+          </section>
         </div>
 
         <!-- Editor error surface (no editor mounted) so a
@@ -185,148 +326,173 @@
            SYNC view (Sync + Skills + Plans grouped)
            ================================================ -->
       <div class="view" [hidden]="activeView() !== 'sync'">
-        <div class="card">
-          <header class="card-header">
-            <h3>Sync agents</h3>
-          </header>
-          <div class="card-body">
-            <p class="meta-text">
-              Run <code>plan_then_apply_agents_safe_controlled</code>
-              against the configured checkout. Writes to the
-              selected harness's destination paths, not the
-              source checkout. Safe sync can remove unchanged
-              owned targets whose source was removed. Refuses
-              while the editor is open. Cancel is cooperative
-              — no force-kill.
-            </p>
-            <div class="card-actions">
-              <button
-                type="button"
-                class="primary"
-                (click)="startSyncAgents('opencode')"
-                [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null || (syncConfirmArmed() !== null && syncConfirmArmed() !== 'opencode')"
-              >
-                @if (syncConfirmArmed() === 'opencode') { Confirm: Sync to OpenCode } @else { Sync to OpenCode }
-              </button>
-              <button
-                type="button"
-                class="primary"
-                (click)="startSyncAgents('pi')"
-                [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null || (syncConfirmArmed() !== null && syncConfirmArmed() !== 'pi')"
-              >
-                @if (syncConfirmArmed() === 'pi') { Confirm: Sync to Pi } @else { Sync to Pi }
-              </button>
-            </div>
-          </div>
-        </div>
+        <div class="flex flex-col gap-4">
+          <section class="view-card gap-0 overflow-visible py-0" hlmCard size="sm">
+            <header
+              hlmCardHeader
+              class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div class="min-w-0">
+                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Sync agents</h3>
+                <p class="m-0 mt-0.5 text-xs leading-snug text-muted-foreground">
+                  Safe sync can remove unchanged owned targets whose source was removed. Refuses while the editor is open; cancel is cooperative.
+                </p>
+              </div>
+              <div class="card-actions" hlmCardAction>
+                <button
+                  type="button"
+                  hlmBtn
+                  size="sm"
+                  class="gap-1.5"
+                  (click)="startSyncAgents('opencode')"
+                  [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null || (syncConfirmArmed() !== null && syncConfirmArmed() !== 'opencode')"
+                >
+                  <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M5 12h14M13 6l6 6-6 6" />
+                  </svg>
+                  @if (syncConfirmArmed() === 'opencode') { Confirm: Sync to OpenCode } @else { Sync to OpenCode }
+                </button>
+                <button
+                  type="button"
+                  hlmBtn
+                  variant="outline"
+                  size="sm"
+                  class="gap-1.5"
+                  (click)="startSyncAgents('pi')"
+                  [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null || (syncConfirmArmed() !== null && syncConfirmArmed() !== 'pi')"
+                >
+                  <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M5 12h14M13 6l6 6-6 6" />
+                  </svg>
+                  @if (syncConfirmArmed() === 'pi') { Confirm: Sync to Pi } @else { Sync to Pi }
+                </button>
+              </div>
+            </header>
+          </section>
 
-        <div class="card">
-          <header class="card-header">
-            <h3>Install skills</h3>
-          </header>
-          <div class="card-body">
-            <p class="meta-text">
-              Run <code>plan_then_apply_skills_controlled</code>
-              against the configured checkout's
-              <code>skills/</code> sibling. OpenCode-only;
-              refuses while the editor is open. Installation
-              can remove unchanged owned skills whose source
-              was removed. Cancel is cooperative.
-            </p>
-            <div class="card-actions">
-              <button
-                type="button"
-                class="primary"
-                (click)="startInstallSkills()"
-                [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null"
-              >
-                @if (skillsConfirmArmed()) { Confirm: Install skills } @else { Install skills }
-              </button>
-            </div>
-          </div>
-        </div>
+          <section class="view-card gap-0 overflow-visible py-0" hlmCard size="sm">
+            <header
+              hlmCardHeader
+              class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div class="min-w-0">
+                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Install skills</h3>
+                <p class="m-0 mt-0.5 text-xs leading-snug text-muted-foreground">
+                  OpenCode-only; installation can remove unchanged owned skills whose source was removed. Refuses while the editor is open; cancel is cooperative.
+                </p>
+              </div>
+              <div class="card-actions" hlmCardAction>
+                <button
+                  type="button"
+                  hlmBtn
+                  size="sm"
+                  class="gap-1.5"
+                  (click)="startInstallSkills()"
+                  [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null"
+                >
+                  <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z" />
+                    <path d="M12 12v9M4 7.5l8 4.5 8-4.5" />
+                  </svg>
+                  @if (skillsConfirmArmed()) { Confirm: Install skills } @else { Install skills }
+                </button>
+              </div>
+            </header>
+          </section>
 
-        <div class="card">
-          <header class="card-header">
-            <h3>Read-only plans / inventory</h3>
-            <div class="card-actions">
-              <label for="plan-target" style="margin: 0;">Agent destination</label>
-              <select
-                id="plan-target"
-                style="width: auto;"
-                [value]="selectedPlanTarget()"
-                (change)="selectedPlanTarget.set($any($event.target).value)"
-              >
-                @for (entry of planRequests; track entry.id) {
-                  @if (entry.request.kind === 'sync_agents') {
-                    <option [value]="entry.id">{{ entry.label }}</option>
-                  }
-                }
-              </select>
-              <button
-                type="button"
-                class="secondary"
-                (click)="refreshPlans()"
-                [disabled]="!mutationsEnabled() || busy()"
-              >Refresh plans</button>
-            </div>
-          </header>
-          <div class="card-body">
-            <p class="meta-text">
-              Advisory snapshot only, not an executable plan.
-              Every Sync / Install replans against current
-              files and ownership state. Reads during an
-              active job may observe partial changes; this is
-              not an atomic snapshot.
-            </p>
-            @for (entry of planRequests; track entry.id) {
-              @if (entry.id === 'skills' || entry.id === selectedPlanTarget()) {
-                @let view = plans()[entry.id];
-                <div class="card" style="margin-bottom: 0.75rem;">
-                  <header class="card-header">
-                    <h3>{{ entry.label }}</h3>
-                  </header>
-                  <div class="card-body">
-                    @if (view.loading) {
-                      <p class="empty">Reading current plan…</p>
-                    }
-                    @if (view.error) {
-                      <p class="error" role="alert">{{ view.error }}</p>
-                    }
-                    @if (view.plan; as plan) {
-                      @if (view.error || view.loading) {
-                        <p class="warning">STALE — retained previous snapshot</p>
+          <section class="view-card gap-0 overflow-visible py-0" hlmCard size="sm">
+            <header
+              hlmCardHeader
+              class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div class="min-w-0">
+                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Read-only plans / inventory</h3>
+              </div>
+              <div class="card-actions" hlmCardAction>
+                <button
+                  type="button"
+                  hlmBtn
+                  variant="outline"
+                  size="icon-sm"
+                  class="icon-action"
+                  (click)="refreshPlans()"
+                  [disabled]="!mutationsEnabled() || busy()"
+                  aria-label="Refresh plans"
+                  data-tooltip="Refresh plans"
+                >
+                  <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5" />
+                  </svg>
+                </button>
+              </div>
+            </header>
+            <div hlmCardContent class="flex flex-col gap-4 px-4 py-4">
+              <div class="flex flex-wrap items-end gap-3">
+                <div class="flex min-w-0 flex-1 flex-col gap-1 max-md:basis-full">
+                  <label for="plan-target" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Agent destination</label>
+                  <select
+                    id="plan-target"
+                    class="h-9 w-full min-w-0 rounded-md border border-input bg-input/30 px-2.5 font-sans text-sm text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+                    [value]="selectedPlanTarget()"
+                    (change)="selectedPlanTarget.set($any($event.target).value)"
+                  >
+                    @for (entry of planRequests; track entry.id) {
+                      @if (entry.request.kind === 'sync_agents') {
+                        <option [value]="entry.id">{{ entry.label }}</option>
                       }
-                      <p class="meta-text">
-                        Source checkout: <code>{{ plan.checkout_path }}</code>
-                      </p>
-                      <ul class="plan-rows">
-                        @for (row of plan.rows; track row.name) {
-                          <li>
-                            <h4>{{ row.name }} — {{ row.status }}</h4>
-                            @if (row.reason) {
-                              <p class="plan-row-reason">{{ row.reason }}</p>
-                            }
-                            <dl class="kv">
-                              <dt>Source</dt><dd><code>{{ row.source_path }}</code></dd>
-                              <dt>Destination</dt><dd><code>{{ row.target_path }}</code></dd>
-                              <dt>Source hash</dt><dd><code>{{ row.source_hash ?? '—' }}</code></dd>
-                              <dt>Destination hash</dt><dd><code>{{ row.target_hash ?? '—' }}</code></dd>
-                              <dt>Owned hash</dt><dd><code>{{ row.owned_hash ?? '—' }}</code></dd>
-                            </dl>
-                          </li>
-                        } @empty {
-                          <li>No plan rows in this snapshot.</li>
-                        }
-                      </ul>
-                    } @else if (!view.loading && !view.error) {
-                      <p class="meta-text">Not loaded.</p>
                     }
-                  </div>
+                  </select>
                 </div>
+              </div>
+              @for (entry of planRequests; track entry.id) {
+                @if (entry.id === 'skills' || entry.id === selectedPlanTarget()) {
+                  @let view = plans()[entry.id];
+                  <section class="border-t border-border pt-4">
+                    <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <h4 class="m-0 text-sm font-medium text-foreground">{{ entry.label }}</h4>
+                    </div>
+                    <div class="flex flex-col gap-3">
+                      @if (view.loading) {
+                        <p class="empty">Reading current plan…</p>
+                      }
+                      @if (view.error) {
+                        <p class="error" role="alert">{{ view.error }}</p>
+                      }
+                      @if (view.plan; as plan) {
+                        @if (view.error || view.loading) {
+                          <p class="warning">STALE — retained previous snapshot</p>
+                        }
+                        <p class="meta-text">
+                          Source checkout: <code>{{ plan.checkout_path }}</code>
+                        </p>
+                        <ul class="m-0 flex list-none flex-col gap-2 p-0">
+                          @for (row of plan.rows; track row.name) {
+                            <li class="item-row">
+                              <h4 class="m-0 mb-1 text-sm font-medium text-foreground">{{ row.name }} — {{ row.status }}</h4>
+                              @if (row.reason) {
+                                <p class="m-0 mb-1.5 text-xs text-muted-foreground">{{ row.reason }}</p>
+                              }
+                              <dl class="kv">
+                                <dt>Source</dt><dd><code>{{ row.source_path }}</code></dd>
+                                <dt>Destination</dt><dd><code>{{ row.target_path }}</code></dd>
+                                <dt>Source hash</dt><dd><code>{{ row.source_hash ?? '—' }}</code></dd>
+                                <dt>Destination hash</dt><dd><code>{{ row.target_hash ?? '—' }}</code></dd>
+                                <dt>Owned hash</dt><dd><code>{{ row.owned_hash ?? '—' }}</code></dd>
+                              </dl>
+                            </li>
+                          } @empty {
+                            <li class="text-xs text-muted-foreground">No plan rows in this snapshot.</li>
+                          }
+                        </ul>
+                      } @else if (!view.loading && !view.error) {
+                        <p class="meta-text">Not loaded.</p>
+                      }
+                    </div>
+                  </section>
+                }
               }
-            }
-          </div>
+            </div>
+          </section>
         </div>
       </div>
 
@@ -334,83 +500,98 @@
            TOOLS view
            ================================================ -->
       <div class="view" [hidden]="activeView() !== 'tools'">
-        <div class="card">
-          <header class="card-header">
-            <h3>Install tool</h3>
-          </header>
-          <div class="card-body">
-            <p class="meta-text">
-              Run <code>install_tool_controlled</code> for a
-              single catalog entry. The catalog is the lib's
-              <code>DEFAULT_CATALOG</code>; the picker mirrors
-              the same list the backend resolves, with
-              status / detail / destination per row. Only the
-              selected catalog entry is installed; cancel is
-              cooperative.
-            </p>
-            <div class="tool-picker-row">
-              <label for="tool-picker">Tool</label>
-              <select
-                id="tool-picker"
-                [value]="selectedToolId()"
-                (change)="onToolSelected($any($event.target).value)"
-                [disabled]="!mutationsEnabled() || startPending()"
-              >
-                @for (t of toolCatalog(); track t.tool_id) {
-                  <option [value]="t.tool_id">{{ t.display }} — {{ t.status }}</option>
-                }
-              </select>
-              <button
-                type="button"
-                class="primary"
-                (click)="startInstallTool()"
-                [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null || !selectedToolId()"
-              >
-                @if (toolConfirmArmed() === selectedToolId() && selectedToolId()) { Confirm: Install } @else { Install }
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
-          <header class="card-header">
-            <h3>Tool catalog inventory</h3>
-          </header>
-          <div class="card-body">
-            @if (toolCatalog().length > 0) {
-              <div class="table-wrap">
-                <table aria-label="Tool catalog inventory">
-                  <thead>
-                    <tr>
-                      <th>id</th>
-                      <th>name</th>
-                      <th>status</th>
-                      <th>detail</th>
-                      <th>destination</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    @for (t of toolCatalog(); track t.tool_id) {
-                      <tr [class.selected]="t.tool_id === selectedToolId()">
-                        <td><code>{{ t.tool_id }}</code></td>
-                        <td>{{ t.display }}</td>
-                        <td>{{ t.status }}</td>
-                        <td>{{ t.detail }}</td>
-                        <td><code>{{ t.destination }}</code></td>
-                      </tr>
-                    }
-                  </tbody>
-                </table>
+        <div class="flex flex-col gap-4">
+          <section class="view-card gap-0 overflow-visible py-0" hlmCard size="sm">
+            <header
+              hlmCardHeader
+              class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div class="min-w-0">
+                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Install tool</h3>
+                <p class="m-0 mt-0.5 text-xs leading-snug text-muted-foreground">
+                  Only the selected catalog entry is installed; cancel is cooperative.
+                </p>
               </div>
-            } @else {
-              <p class="empty">No tool catalog loaded yet.</p>
-            }
-            @if (toolCatalogError(); as err) {
-              <p class="warning" role="alert">
-                tool catalog refresh failed (showing previous inventory): {{ err }}
-              </p>
-            }
-          </div>
+              <div class="card-actions" hlmCardAction>
+                <button
+                  type="button"
+                  hlmBtn
+                  size="sm"
+                  class="gap-1.5"
+                  (click)="startInstallTool()"
+                  [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null || !selectedToolId()"
+                >
+                  <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z" />
+                    <path d="M12 12v9M4 7.5l8 4.5 8-4.5" />
+                  </svg>
+                  @if (toolConfirmArmed() === selectedToolId() && selectedToolId()) { Confirm: Install } @else { Install }
+                </button>
+              </div>
+            </header>
+            <div hlmCardContent class="flex flex-col gap-3 px-4 py-4">
+              <div class="flex min-w-0 flex-col gap-1">
+                <label for="tool-picker" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Tool</label>
+                <select
+                  id="tool-picker"
+                  class="h-9 w-full min-w-0 rounded-md border border-input bg-input/30 px-2.5 font-sans text-sm text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
+                  [value]="selectedToolId()"
+                  (change)="onToolSelected($any($event.target).value)"
+                  [disabled]="!mutationsEnabled() || startPending()"
+                >
+                  @for (t of toolCatalog(); track t.tool_id) {
+                    <option [value]="t.tool_id">{{ t.display }} — {{ t.status }}</option>
+                  }
+                </select>
+              </div>
+            </div>
+          </section>
+
+          <section class="view-card gap-0 overflow-visible py-0" hlmCard size="sm">
+            <header
+              hlmCardHeader
+              class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div class="min-w-0">
+                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Tool catalog inventory</h3>
+              </div>
+            </header>
+            <div hlmCardContent class="flex flex-col gap-3 px-4 py-4">
+              @if (toolCatalog().length > 0) {
+                <div class="tool-table-wrap overflow-x-auto rounded-md border border-border bg-background max-md:overflow-visible max-md:rounded-none max-md:border-0 max-md:bg-transparent">
+                  <table class="tool-table w-full border-collapse text-xs max-md:block md:min-w-[640px]" aria-label="Tool catalog inventory">
+                    <thead class="max-md:hidden">
+                      <tr>
+                        <th class="border-b border-border bg-muted/50 px-3 py-2 text-left text-[0.7rem] font-semibold uppercase tracking-wide text-muted-foreground md:min-w-[7rem]">id</th>
+                        <th class="border-b border-border bg-muted/50 px-3 py-2 text-left text-[0.7rem] font-semibold uppercase tracking-wide text-muted-foreground md:min-w-[9rem]">name</th>
+                        <th class="border-b border-border bg-muted/50 px-3 py-2 text-left text-[0.7rem] font-semibold uppercase tracking-wide text-muted-foreground md:min-w-[6rem]">status</th>
+                        <th class="border-b border-border bg-muted/50 px-3 py-2 text-left text-[0.7rem] font-semibold uppercase tracking-wide text-muted-foreground md:min-w-[6rem]">detail</th>
+                        <th class="border-b border-border bg-muted/50 px-3 py-2 text-left text-[0.7rem] font-semibold uppercase tracking-wide text-muted-foreground md:min-w-[9rem]">destination</th>
+                      </tr>
+                    </thead>
+                    <tbody class="max-md:flex max-md:flex-col max-md:gap-2">
+                      @for (t of toolCatalog(); track t.tool_id) {
+                        <tr class="tool-row border-b border-border last:border-b-0 hover:bg-muted/30 max-md:block max-md:rounded-lg max-md:border max-md:border-border max-md:bg-background max-md:p-3 max-md:last:border" [class.bg-muted]="t.tool_id === selectedToolId()">
+                          <td data-label="id" class="tool-cell px-3 py-2 align-top [overflow-wrap:anywhere] md:min-w-[7rem] md:whitespace-nowrap max-md:grid max-md:grid-cols-[5.5rem_minmax(0,1fr)] max-md:items-baseline max-md:gap-x-3 max-md:border-0 max-md:px-0 max-md:py-1"><code class="font-mono text-[0.78rem] text-accent">{{ t.tool_id }}</code></td>
+                          <td data-label="name" class="tool-cell px-3 py-2 align-top [overflow-wrap:anywhere] md:min-w-[9rem] max-md:grid max-md:grid-cols-[5.5rem_minmax(0,1fr)] max-md:items-baseline max-md:gap-x-3 max-md:border-0 max-md:px-0 max-md:py-1">{{ t.display }}</td>
+                          <td data-label="status" class="tool-cell px-3 py-2 align-top [overflow-wrap:anywhere] md:min-w-[6rem] max-md:grid max-md:grid-cols-[5.5rem_minmax(0,1fr)] max-md:items-baseline max-md:gap-x-3 max-md:border-0 max-md:px-0 max-md:py-1">{{ t.status }}</td>
+                          <td data-label="detail" class="tool-cell px-3 py-2 align-top [overflow-wrap:anywhere] md:min-w-[6rem] max-md:grid max-md:grid-cols-[5.5rem_minmax(0,1fr)] max-md:items-baseline max-md:gap-x-3 max-md:border-0 max-md:px-0 max-md:py-1">{{ t.detail }}</td>
+                          <td data-label="destination" class="tool-cell px-3 py-2 align-top [overflow-wrap:anywhere] md:min-w-[9rem] max-md:grid max-md:grid-cols-[5.5rem_minmax(0,1fr)] max-md:items-baseline max-md:gap-x-3 max-md:border-0 max-md:px-0 max-md:py-1"><code class="font-mono text-[0.78rem] text-accent">{{ t.destination }}</code></td>
+                        </tr>
+                      }
+                    </tbody>
+                  </table>
+                </div>
+              } @else {
+                <p class="empty">No tool catalog loaded yet.</p>
+              }
+              @if (toolCatalogError(); as err) {
+                <p class="warning" role="alert">
+                  tool catalog refresh failed (showing previous inventory): {{ err }}
+                </p>
+              }
+            </div>
+          </section>
         </div>
       </div>
 
@@ -418,95 +599,115 @@
            MODELS view
            ================================================ -->
       <div class="view" [hidden]="activeView() !== 'models'">
-        <div class="card">
-          <header class="card-header">
-            <h3>Discover models</h3>
-            <div class="card-actions">
-              <button
-                type="button"
-                class="primary"
-                (click)="startDiscoverModels()"
-                [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending()"
-              >Discover</button>
-            </div>
-          </header>
-          <div class="card-body">
-            <p class="meta-text">
-              Run <code>discover_models_controlled</code>.
-              The result is advisory only; the editor's typed
-              <code>model</code> is never overwritten. Apply
-              one base row or a specific variant explicitly.
-            </p>
-            @if (discoveredModelList().length > 0) {
-              <p class="meta-text">
-                {{ discoveredModelSummary() }}
-                Each row is one base model; pick a variant when needed
-                and click Apply.
-              </p>
-              <div class="discovery-search">
-                <label for="discovery-model-search">Search models</label>
-                <input
-                  id="discovery-model-search"
-                  type="text"
-                  [value]="discoverySearchTerm()"
-                  (input)="onDiscoverySearchInput($any($event.target).value)"
-                  placeholder="filter (provider / model base)"
-                  aria-label="Filter discovered models"
-                  autocomplete="off"
-                  spellcheck="false"
-                />
+        <div class="flex flex-col gap-4">
+          <section class="view-card gap-0 overflow-visible py-0" hlmCard size="sm">
+            <header
+              hlmCardHeader
+              class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div class="min-w-0">
+                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Discover models</h3>
               </div>
-              @if (filteredDiscoveryGroups().length > 0) {
-                <ul class="discovered">
-                  @for (g of filteredDiscoveryGroups(); track g.base) {
-                    <li class="discovered-group">
-                      @let variantValue = discoveryVariantSelectionForGroup(g);
-                      <span class="discovered-name">{{ g.base }}{{ g.variants.length > 0 ? ' (default)' : '' }}</span>
-                      @if (g.variants.length > 0) {
-                        <select
-                          class="discovered-variant"
-                          (change)="onDiscoveryVariantChange(g.base, $any($event.target).value)"
-                          [attr.aria-label]="'Variant for ' + g.base"
+              <div class="card-actions" hlmCardAction>
+                <button
+                  type="button"
+                  hlmBtn
+                  size="sm"
+                  class="gap-1.5"
+                  (click)="startDiscoverModels()"
+                  [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending()"
+                >
+                  <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z" />
+                  </svg>
+                  Discover
+                </button>
+              </div>
+            </header>
+            <div hlmCardContent class="flex flex-col gap-3 px-4 py-4">
+              @if (discoveredModelList().length > 0) {
+                <p class="m-0 text-xs text-muted-foreground">{{ discoveredModelSummary() }}</p>
+                <div class="view-toolbar">
+                  <div class="app-search-field">
+                    <label for="discovery-model-search">Search models</label>
+                    <div class="app-search-control">
+                      <svg class="app-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="11" cy="11" r="7" />
+                        <path d="m20 20-4-4" />
+                      </svg>
+                      <input
+                        id="discovery-model-search"
+                        hlmInput
+                        type="text"
+                        class="pl-8 pr-10"
+                        [value]="discoverySearchTerm()"
+                        (input)="onDiscoverySearchInput($any($event.target).value)"
+                        placeholder="filter (provider / model base)"
+                        aria-label="Filter discovered models"
+                        autocomplete="off"
+                        spellcheck="false"
+                      />
+                      @if (discoverySearchTerm()) {
+                        <button
+                          type="button"
+                          hlmBtn
+                          variant="ghost"
+                          size="icon-sm"
+                          class="secondary app-search-clear"
+                          (click)="onDiscoverySearchInput('')"
+                          aria-label="Clear model search"
+                          data-tooltip="Clear search"
                         >
-                          <option [value]="g.base" [selected]="variantValue === g.base">Default ({{ g.base }})</option>
-                          @for (v of g.variants; track v) {
-                            <option [value]="v" [selected]="variantValue === v">{{ v }}</option>
-                          }
-                        </select>
+                          <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M6 6l12 12M18 6 6 18" />
+                          </svg>
+                        </button>
                       }
-                      <button
-                        type="button"
-                        class="discovered-item secondary"
-                        (click)="applyDiscoveryGroup(g.base)"
-                        [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() === null"
-                        [title]="editing() === null ? 'Open an agent to apply' : 'Apply the selected value to the editor draft'"
-                      >Apply</button>
-                    </li>
-                  }
-                </ul>
+                    </div>
+                  </div>
+                </div>
+                @if (filteredDiscoveryGroups().length > 0) {
+                  <ul class="m-0 flex list-none flex-col gap-2 p-0">
+                    @for (g of filteredDiscoveryGroups(); track g.base) {
+                      <li class="item-row flex flex-wrap items-center gap-2">
+                        @let variantValue = discoveryVariantSelectionForGroup(g);
+                        <span class="min-w-0 flex-1 [overflow-wrap:anywhere] font-mono text-xs text-foreground">{{ g.base }}{{ g.variants.length > 0 ? ' (default)' : '' }}</span>
+                        @if (g.variants.length > 0) {
+                          <select
+                            class="h-8 min-w-0 rounded-md border border-input bg-input/30 px-2 font-mono text-xs text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+                            (change)="onDiscoveryVariantChange(g.base, $any($event.target).value)"
+                            [attr.aria-label]="'Variant for ' + g.base"
+                          >
+                            <option [value]="g.base" [selected]="variantValue === g.base">Default ({{ g.base }})</option>
+                            @for (v of g.variants; track v) {
+                              <option [value]="v" [selected]="variantValue === v">{{ v }}</option>
+                            }
+                          </select>
+                        }
+                        <button
+                          type="button"
+                          hlmBtn
+                          variant="outline"
+                          size="sm"
+                          (click)="applyDiscoveryGroup(g.base)"
+                          [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() === null"
+                          [title]="editing() === null ? 'Open an agent to apply' : 'Apply the selected value to the editor draft'"
+                        >Apply</button>
+                      </li>
+                    }
+                  </ul>
+                } @else {
+                  <p class="meta-text" role="status">
+                    No models match the filter. Clear it to see the catalog.
+                  </p>
+                }
+              } @else if (discoveryError(); as err) {
+                <p class="error" role="alert">{{ err }}</p>
               } @else {
-                <p class="meta-text" role="status">
-                  No models match the filter. Clear it to see the catalog.
-                </p>
+                <p class="empty">No models discovered yet.</p>
               }
-            } @else if (discoveryError(); as err) {
-              <p class="error" role="alert">{{ err }}</p>
-            } @else {
-              <p class="empty">No models discovered yet.</p>
-            }
-            <p class="discovery-note">
-              Discovery is advisory: an unknown provider or
-              model can still be typed into the editor's
-              <code>model</code> field. The
-              <code>permission_keys</code> catalogue is
-              backend-authoritative, but the editor's
-              <code>model</code> accepts any free-text value.
-              A row ending in <code>#variant</code> selects a
-              named variant of that model; the plain
-              <code>provider/model</code> entry is the default
-              choice for the model.
-            </p>
-          </div>
+            </div>
+          </section>
         </div>
       </div>
 
@@ -514,346 +715,94 @@
            SETTINGS view
            ================================================ -->
       <div class="view" [hidden]="activeView() !== 'settings'">
-        <div class="card">
-          <header class="card-header">
-            <h3>Library status</h3>
-            <div class="card-actions">
-              <button
-                type="button"
-                class="secondary"
-                (click)="refreshSettings()"
-                [disabled]="busy() || !mutationsEnabled()"
-              >Refresh</button>
+        <div class="flex flex-col gap-4">
+          <section class="view-card gap-0 overflow-visible py-0" hlmCard size="sm">
+            <header
+              hlmCardHeader
+              class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div class="min-w-0">
+                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Library status</h3>
+              </div>
+              <div class="card-actions" hlmCardAction>
+                <button
+                  type="button"
+                  hlmBtn
+                  variant="outline"
+                  size="icon-sm"
+                  class="icon-action"
+                  (click)="refreshSettings()"
+                  [disabled]="busy() || !mutationsEnabled()"
+                  aria-label="Refresh library status"
+                  data-tooltip="Refresh library status"
+                >
+                  <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5" />
+                  </svg>
+                </button>
+              </div>
+            </header>
+            <div hlmCardContent class="flex flex-col gap-3 px-4 py-4">
+              @if (settingsError(); as err) {
+                <p class="error" role="alert">{{ err }}</p>
+              } @else if (settings(); as s) {
+                <p class="m-0 text-sm font-medium text-foreground">{{ settingsLabel() }}</p>
+                <dl class="kv">
+                  @for (row of settingsDetails(); track row[0]) {
+                    <dt>{{ row[0] }}</dt>
+                    <dd>{{ row[1] }}</dd>
+                  }
+                </dl>
+              } @else {
+                <p class="empty">No settings loaded yet.</p>
+              }
             </div>
-          </header>
-          <div class="card-body">
-            @if (settingsError(); as err) {
-              <p class="error" role="alert">{{ err }}</p>
-            } @else if (settings(); as s) {
-              <p class="meta-text">
-                <strong>{{ settingsLabel() }}</strong>
-              </p>
-              <dl class="kv">
-                @for (row of settingsDetails(); track row[0]) {
-                  <dt>{{ row[0] }}</dt>
-                  <dd>{{ row[1] }}</dd>
-                }
-              </dl>
-            } @else {
-              <p class="empty">No settings loaded yet.</p>
-            }
-          </div>
-        </div>
+          </section>
 
-        <div class="card">
-          <header class="card-header">
-            <h3>Checkout path</h3>
-          </header>
-          <div class="card-body">
-            <p class="meta-text">
-              Path is forwarded verbatim to
-              <code>apply_checkout</code>; trim, empty
-              rejection, absolute check and validator
-              messages live in the lib.
-            </p>
-            <div class="path-editor">
-              <label for="checkout-path">Checkout path (absolute)</label>
-              <input
-                id="checkout-path"
-                type="text"
-                [value]="checkoutPath()"
-                (input)="onCheckoutPathInput($any($event.target).value)"
-                [disabled]="saving() || !mutationsEnabled()"
-                autocomplete="off"
-                spellcheck="false"
-                aria-label="Configured checkout path (absolute)"
-              />
-              <button
-                type="button"
-                class="primary"
-                (click)="saveCheckout()"
-                [disabled]="!mutationsEnabled() || busy() || startPending() || editing() !== null"
-              >
-                @if (saving()) { Saving… } @else { Save }
-              </button>
+          <section class="view-card gap-0 overflow-visible py-0" hlmCard size="sm">
+            <header
+              hlmCardHeader
+              class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div class="min-w-0">
+                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Checkout path</h3>
+              </div>
+              <div class="card-actions" hlmCardAction>
+                <button
+                  type="button"
+                  hlmBtn
+                  size="sm"
+                  (click)="saveCheckout()"
+                  [disabled]="!mutationsEnabled() || busy() || startPending() || editing() !== null"
+                >
+                  @if (saving()) { Saving… } @else { Save }
+                </button>
+              </div>
+            </header>
+            <div hlmCardContent class="flex flex-col gap-3 px-4 py-4">
+              <div class="flex flex-col gap-1">
+                <label for="checkout-path" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Checkout path (absolute)</label>
+                <input
+                  id="checkout-path"
+                  hlmInput
+                  type="text"
+                  class="w-full"
+                  [value]="checkoutPath()"
+                  (input)="onCheckoutPathInput($any($event.target).value)"
+                  [disabled]="saving() || !mutationsEnabled()"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="Configured checkout path (absolute)"
+                />
+              </div>
               @if (saveError(); as err) {
-                <p class="save-error" role="alert">{{ err }}</p>
+                <p class="m-0 whitespace-pre-wrap font-mono text-xs text-danger" role="alert">{{ err }}</p>
               }
             </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- ================================================
-           Actividad view (long-running operation, cancel,
-           status). Reached via the sidebar "Actividad" entry
-           or the bottom panel's "Ver detalles" button. The
-           view id remains `'job'` so existing navigation,
-           hidden-view survival and IPC guards are unchanged;
-           only the visible labels are translated.
-           ================================================ -->
-      <div class="view" [hidden]="activeView() !== 'job'">
-        <div class="card">
-          <header class="card-header">
-            <h3>
-              Actividad
-              <span class="meta">{{ jobLabel() }}</span>
-            </h3>
-          </header>
-          <div class="card-body">
-            @if (jobError(); as err) {
-              <p class="error" role="alert">{{ err }}</p>
-            }
-            @if (currentJob(); as job) {
-              <dl class="kv">
-                <dt>id</dt>
-                <dd>{{ job.id }}</dd>
-                <dt>tipo</dt>
-                <dd>{{ activityOperationLabel(job.request.kind) }}</dd>
-                <dt>fase</dt>
-                <dd>{{ job.phase }}</dd>
-                @if (job.cancel_requested) {
-                  <dt>cancelar</dt>
-                  <dd>solicitado</dd>
-                }
-                @if (job.progress; as p) {
-                  <dt>etapa</dt>
-                  <dd>{{ p.stage }} ({{ p.processed }} / {{ p.total ?? "?" }})</dd>
-                  @if (p.item) {
-                    <dt>elemento</dt>
-                    <dd>{{ p.item }}</dd>
-                  }
-                }
-                @if (job.finish; as f) {
-                  <dt>resultado</dt>
-                  <dd>{{ activityFinishLabel(f) }}</dd>
-                }
-                @if (job.error; as err) {
-                  <dt>error</dt>
-                  <dd>{{ err }}</dd>
-                }
-              </dl>
-              @if (jobToolTerminal(); as t) {
-                <p class="meta-text">
-                  herramienta: {{ t.status }} — {{ t.detail }}
-                  @if (t.residual) {
-                    <br />directorio de staging residual: <code>{{ t.residual }}</code>
-                  }
-                </p>
-              }
-              @if (jobDiscoveryTerminal(); as t) {
-                @if (t.kind === "found") {
-                  <p class="meta-text">se descubrieron {{ t.models.length }} modelo(s)</p>
-                } @else if (t.kind === "empty") {
-                  <p class="meta-text">sin modelos: {{ t.message }}</p>
-                } @else {
-                  <p class="meta-text">descubrimiento falló: {{ t.message }}</p>
-                }
-              }
-              @if (jobObservedStatePartial() && job.phase === "finished") {
-                <p class="meta-text">
-                  estado observado: {{ jobObservedStatePartial() }} vista parcial (persistencia no garantizada)
-                </p>
-              }
-              @if (jobOutcomeRows().length > 0) {
-                <ul class="outcomes">
-                  @for (row of jobOutcomeRows(); track row.name + row.action) {
-                    <li class="row" [class.ok]="row.ok" [class.bad]="!row.ok">
-                      <span class="name">{{ row.name }}</span>
-                      <span class="meta">{{ row.action }}</span>
-                      <span class="meta">{{ row.detail }}</span>
-                    </li>
-                  }
-                </ul>
-              }
-            } @else {
-              <p class="empty">Aún no se ha ejecutado ninguna operación en este proceso del backend.</p>
-            }
-          </div>
-        </div>
-
-        <div class="card">
-          <header class="card-header">
-            <h3>Conexión</h3>
-          </header>
-          <div class="card-body">
-            <p class="meta-text">
-              El listener de eventos del registro es la fuente
-              de verdad del canal. Si el listener falla, el
-              componente desactiva las mutaciones; pulsa
-              Reintentar para recuperar.
-            </p>
-            <div class="card-actions">
-              <button
-                type="button"
-                class="secondary"
-                (click)="refreshAll()"
-                [disabled]="!mutationsEnabled() || busy()"
-              >Refrescar todo</button>
-              <button
-                type="button"
-                class="secondary"
-                (click)="retryConnection()"
-                [disabled]="busy() || (subscribed() && !connectionError())"
-              >Reintentar</button>
-            </div>
-            <dl class="kv" style="margin-top: 0.75rem;">
-              <dt>listener</dt>
-              <dd>{{ subscribed() ? "registrado" : "no registrado" }}</dd>
-              <dt>mutaciones</dt>
-              <dd>{{ mutationsEnabled() ? "activadas" : "desactivadas (reintentar para recuperar)" }}</dd>
-            </dl>
-            @if (connectionError(); as err) {
-              <p class="error" role="alert">{{ err }}</p>
-            }
-          </div>
+          </section>
         </div>
       </div>
     </div>
-
-    <!-- ================================================
-         Actividad panel — persistent bottom footer.
-
-         Rendered OUTSIDE `.workspace-content` (which owns
-         the vertical scroll) and OUTSIDE every per-view
-         block (so it stays visible even when the active
-         view is hidden). The panel is the single global
-         source of truth for:
-           * current activity (running / finished / idle)
-           * connection health (listener + mutations)
-           * failures that must NOT be hidden behind a
-             disclosure
-           * the actions that must be reachable on every
-             view: Cancel (when something is running),
-             Refresh status, Retry connection, and the
-             "Ver detalles" link to the dedicated Actividad
-             view (kept under the existing `'job'` view id
-             to avoid rewiring navigation).
-         The detailed job snapshot (id, kind, progress,
-         outcomes, partials) is intentionally NOT repeated
-         here — the existing Actividad view remains the
-         authoritative per-job detail view. A native
-         `<details>` provides a compact in-place expansion
-         for connection diagnostics and a per-job summary
-         without auto-hide / auto-discard / timers.
-         ================================================ -->
-    <footer
-      class="activity-panel"
-      role="contentinfo"
-      aria-label="Actividad"
-      data-testid="activity-panel"
-    >
-      <div class="activity-summary">
-        <span
-          class="pill"
-          [class.pill-running]="activeJob()"
-          [class.pill-failed]="currentJob()?.finish === 'failed'"
-        >
-          <span class="pill-dot" aria-hidden="true"></span>
-          <span class="activity-state-label">Actividad</span>
-          <span class="activity-state-value">
-            @if (activeJob()) {
-              en curso · {{ jobLabel() }}
-            } @else if (currentJob(); as j) {
-              {{ j.id }} · {{ activityFinishLabel(j.finish ?? j.phase) }}
-            } @else if (startPending()) {
-              iniciando…
-            } @else {
-              Sin operaciones en curso
-            }
-          </span>
-        </span>
-        <span
-          class="pill"
-          [class.pill-running]="subscribed()"
-          [class.pill-failed]="!subscribed()"
-        >
-          <span class="pill-dot" aria-hidden="true"></span>
-          listener {{ subscribed() ? "registrado" : "no registrado" }}
-        </span>
-        <span class="pill">
-          mutaciones {{ mutationsEnabled() ? "activadas" : "desactivadas" }}
-        </span>
-        @if (jobError(); as err) {
-          <span class="pill pill-warn" [title]="err">operación: {{ err }}</span>
-        }
-        @if (connectionError(); as err) {
-          <span class="pill pill-error" [title]="err">conexión: {{ err }}</span>
-        }
-        <div class="activity-actions">
-          <button
-            type="button"
-            class="secondary"
-            (click)="refreshJobStatus()"
-            [disabled]="statusInflight()"
-          >Refrescar estado</button>
-          <button
-            type="button"
-            class="danger"
-            (click)="cancelActiveJob()"
-            [disabled]="cancelInflight() || !activeJob() || !isJobRunning()"
-          >Cancelar</button>
-          <button
-            type="button"
-            class="secondary"
-            (click)="setView('job')"
-            data-testid="activity-ver-detalles"
-          >Ver detalles</button>
-        </div>
-      </div>
-
-      <details class="activity-disclosure" data-testid="activity-disclosure-connection">
-        <summary>Diagnóstico de conexión</summary>
-        <div class="activity-disclosure-body">
-          <dl class="kv">
-            <dt>listener</dt>
-            <dd>{{ subscribed() ? "registrado" : "no registrado" }}</dd>
-            <dt>mutaciones</dt>
-            <dd>{{ mutationsEnabled() ? "activadas" : "desactivadas (usar Reintentar para recuperar)" }}</dd>
-          </dl>
-          @if (connectionError(); as err) {
-            <p class="error" role="alert">{{ err }}</p>
-          } @else {
-            <p class="meta-text">Sin errores de conexión activos.</p>
-          }
-          <div class="activity-actions">
-            <button
-              type="button"
-              class="secondary"
-              (click)="retryConnection()"
-              [disabled]="busy() || (subscribed() && !connectionError())"
-            >Reintentar conexión</button>
-          </div>
-        </div>
-      </details>
-
-      @if (currentJob(); as job) {
-        <details class="activity-disclosure" data-testid="activity-disclosure-job">
-          <summary>Resumen de la última operación</summary>
-          <div class="activity-disclosure-body">
-            <dl class="kv">
-              <dt>id</dt>
-              <dd>{{ job.id }}</dd>
-              <dt>tipo</dt>
-              <dd>{{ activityOperationLabel(job.request.kind) }}</dd>
-              <dt>fase</dt>
-              <dd>{{ job.phase }}</dd>
-              @if (job.finish) {
-                <dt>resultado</dt>
-                <dd>{{ activityFinishLabel(job.finish) }}</dd>
-              }
-              @if (job.error) {
-                <dt>error</dt>
-                <dd>{{ job.error }}</dd>
-              }
-            </dl>
-            @if (jobError(); as err) {
-              <p class="error" role="alert">{{ err }}</p>
-            }
-          </div>
-        </details>
-      }
-    </footer>
 
     <!-- ================================================
          Agent editor modal. A native <dialog> rendered
@@ -883,24 +832,17 @@
          A real backdrop click event still bubbles;
          we discard it intentionally.
 
-         Inside the modal: a compact ACTIVE activity
-         section (Cancel + Refresh status + the
-         existing retry/error pills) reuses the same
-         public methods (`cancelActiveJob`,
-         `refreshJobStatus`, `retryConnection`) so
-         the user has full control from inside the
-         dialog. The bottom panel is still visible
-         behind the modal (a native <dialog>
-         backdrop is `inert` for everything except
-         the dialog itself, so the bottom panel is
-         NOT interactive while the dialog is open —
-         the in-modal ACTIVE section is the
-         single source of truth for those actions
-         while the dialog is open). The editor's
-         own in-method gates (busy / startPending /
-         activeJob) still apply, so a partial cancel
-         that leaves the registry running does NOT
-         get clobbered by an unrelated click.
+         The background workspace is inert while the
+         modal is open, so the dialog carries the
+         minimal contextual controls itself: a Cancel
+         action in the header only while a job is
+         running, and operation/connection errors with
+         Retry in the notices region when needed. The
+         editor's own in-method gates (busy /
+         startPending / activeJob) still apply, so a
+         partial cancel that leaves the registry
+         running does NOT get clobbered by an
+         unrelated click.
          ================================================ -->
     <dialog
       #editorDialog
@@ -913,18 +855,12 @@
       @if (editing() && editDraft(); as d) {
         <article class="card editor-card">
           @let modelRows = filteredModelGroups();
-          @let modelKey = modelOptionKey();
+          @let modelSelectionValue = modelSelection();
           @let modelBase = selectedModelBase();
           @let modelVariants = modelVariantOptions();
-          @let fallbackRows = filteredFallbackGroups();
-          @let fallbackBase = selectedFallbackBase();
-          @let fallbackVariants = fallbackVariantOptions();
-          @let fallbackChoice = fallbackSelection();
-          @let fallbackVariantValue =
-            fallbackBase && fallbackChoice && fallbackChoice.startsWith(fallbackBase + "#") && fallbackVariants.includes(fallbackChoice)
-              ? fallbackChoice
-              : fallbackBase;
-          <header class="card-header">
+          @let modelVariantValue = modelVariantSelection();
+          @let chain = modelChain();
+          <header class="card-header editor-header">
             <h3 id="editor-dialog-title">
               {{ editorTitle() }}
               <span class="meta">{{ d.name }}</span>
@@ -933,266 +869,283 @@
               }
             </h3>
             <div class="card-actions">
+              @if (activeJob()) {
+                <button
+                  type="button"
+                  hlmBtn
+                  variant="destructive"
+                  size="sm"
+                  class="danger"
+                  (click)="cancelActiveJob()"
+                  [disabled]="cancelInflight() || !isJobRunning() || !streamHealthy() || reloadRequired() !== null"
+                  [title]="'Cancelar operación en curso: ' + jobLabel()"
+                >Cancelar</button>
+              }
               <button
                 type="button"
+                hlmBtn
+                variant="ghost"
+                size="sm"
                 class="editor-close"
                 (click)="discardEditor()"
                 [disabled]="!mutationsEnabled() || busy() || editSaving() || startPending() || activeJob()"
                 aria-label="Close editor"
                 title="Close editor"
-              >×</button>
+                data-tooltip="Close editor"
+                data-tooltip-placement="left"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 6l12 12M18 6 6 18" />
+                </svg>
+              </button>
             </div>
           </header>
           <div class="card-body agent-editor">
-            <div class="row">
-              <label for="edit-agent-name">name</label>
-              <input
-                id="edit-agent-name"
-                [value]="d.name"
-                (input)="onEditName($any($event.target).value)"
-                [disabled]="busy() || !mutationsEnabled() || activeJob() || startPending()"
-                autocomplete="off"
-                spellcheck="false"
-              />
-            </div>
-
-            <div class="row">
-              <label for="edit-agent-description">description</label>
-              <input
-                id="edit-agent-description"
-                type="text"
-                [value]="d.description"
-                (input)="onEditDescription($any($event.target).value)"
-                [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-                autocomplete="off"
-              />
-            </div>
-
-            <div class="row">
-              <label for="edit-agent-mode">mode</label>
-              <select
-                id="edit-agent-mode"
-                [value]="d.mode"
-                (change)="onEditMode($any($event.target).value)"
-                [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-              >
-                <option value="subagent">subagent</option>
-                <option value="primary">primary</option>
-                <option value="all">all</option>
-              </select>
-            </div>
-
-            <!-- Model — searchable select. The "Inherit"
-                 and "Custom..." options are sentinel
-                 keys; real wire model ids are
-                 `discoveredModels()` ∪ the agents'
-                 models ∪ the current draft model,
-                 dedup-sorted. The search term is pure
-                 UI state; the draft is only written
-                 when the user picks an option from
-                 the select. The Custom input is only
-                 revealed when the user picks the
-                 "Custom..." option (so a manual
-                 unknown model is preserved verbatim). -->
-            <div class="row model-row">
-              <label for="edit-agent-model-select">model</label>
-              <div class="model-controls">
-                <div class="model-row-top">
+            <div class="editor-layout">
+              <div class="editor-main">
+                <div class="row flex flex-col gap-1.5">
+                  <label for="edit-agent-name" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">name</label>
                   <input
-                    id="edit-agent-model-search"
-                    class="model-search"
-                    type="text"
-                    [value]="modelSearchTerm()"
-                    (input)="onModelSearchInput($any($event.target).value)"
-                    placeholder="filter (provider / model)"
-                    aria-label="Filter model list"
-                    aria-controls="edit-agent-model-select"
-                    [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                    id="edit-agent-name"
+                    hlmInput
+                    class="w-full"
+                    [value]="d.name"
+                    (input)="onEditName($any($event.target).value)"
+                    [disabled]="busy() || !mutationsEnabled() || activeJob() || startPending()"
                     autocomplete="off"
                     spellcheck="false"
                   />
+                </div>
+
+                <div class="row flex flex-col gap-1.5">
+                  <label for="edit-agent-description" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">description</label>
+                  <textarea
+                    id="edit-agent-description"
+                    rows="3"
+                    class="w-full min-h-24 resize-y rounded-md border border-input bg-input/30 px-2.5 py-2 font-sans text-sm text-foreground shadow-xs outline-none transition-[color,box-shadow] focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
+                    [value]="d.description"
+                    (input)="onEditDescription($any($event.target).value)"
+                    [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                    autocomplete="off"
+                  ></textarea>
+                </div>
+
+                <div class="row flex flex-col gap-1.5">
+                  <label for="edit-agent-mode" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">mode</label>
                   <select
-                    id="edit-agent-model-select"
-                    class="model-select"
-                    size="6"
-                    (change)="onModelSelectChange($any($event.target).value)"
-                    aria-label="Select a model"
+                    id="edit-agent-mode"
+                    class="h-9 w-full rounded-md border border-input bg-input/30 px-2.5 font-sans text-sm text-foreground shadow-xs outline-none transition-[color,box-shadow] focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
+                    [value]="d.mode"
+                    (change)="onEditMode($any($event.target).value)"
                     [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
                   >
-                    <option value="__inherit__" [selected]="modelKey === '__inherit__'">Inherit (use the configured default)</option>
-                    <option value="__custom__" [selected]="modelKey === '__custom__'">Custom model…</option>
-                    @for (g of modelRows; track g.base) {
-                      <option [value]="g.base" [selected]="modelKey === g.base">{{ g.base }}{{ g.variants.length > 0 ? ' (default)' : '' }}{{ d.model === g.base ? ' (selected)' : '' }}</option>
-                    }
+                    <option value="subagent">subagent</option>
+                    <option value="primary">primary</option>
+                    <option value="all">all</option>
                   </select>
                 </div>
-                @if (modelRows.length === 0) {
-                  <p class="meta-text model-empty" role="status">
-                    No models match the filter. Use Custom model… to enter a manual id.
-                  </p>
-                }
-                @if (modelVariants.length > 0) {
-                  <div class="model-variant">
-                    <label for="edit-agent-model-variant">variant</label>
-                    <select
-                      id="edit-agent-model-variant"
-                      class="model-variant-select"
-                      (change)="onModelVariantChange($any($event.target).value)"
-                      aria-label="Select a variant for the selected model"
-                      [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-                    >
-                      @let modelVariantValue = modelBase && d.model && modelVariants.includes(d.model) ? d.model : modelBase;
-                      <option [value]="modelBase" [selected]="modelVariantValue === modelBase">Default ({{ modelBase }})</option>
-                      @for (v of modelVariants; track v) {
-                        <option [value]="v" [selected]="modelVariantValue === v">{{ v }}</option>
-                      }
-                    </select>
-                  </div>
-                }
-                @if (isModelCustomActive()) {
-                  <input
-                    id="edit-agent-model"
-                    class="model-custom"
-                    type="text"
-                    [value]="modelCustomInput()"
-                    (input)="onModelCustomInput($any($event.target).value)"
-                    placeholder="provider/model"
-                    aria-label="Custom model id"
+
+                <div class="row prompt-row">
+                  <label for="edit-agent-prompt" class="text-xs font-semibold uppercase tracking-wide text-foreground">prompt</label>
+                  <textarea
+                    id="edit-agent-prompt"
+                    rows="10"
+                    class="w-full flex-1"
+                    [value]="d.prompt"
+                    (input)="onEditPrompt($any($event.target).value)"
                     [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-                    autocomplete="off"
                     spellcheck="false"
-                  />
-                }
-                <p class="meta-text model-note">
-                  One row per base model. Search matches the provider/model base only;
-                  when the selected model exposes named variants, the variant selector
-                  sets the exact selector. The base entry is the default and remains
-                  selectable. The list combines the latest discovery cache with the
-                  models used by loaded canonical agents. Discovery runs only on Load
-                  models — it does not run automatically when the editor opens.
-                  Unknown ids you type here are preserved verbatim and submitted as-is.
-                </p>
-                <div class="model-actions">
-                  <button
-                    type="button"
-                    class="secondary"
-                    (click)="startDiscoverModels()"
-                    [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editSaving()"
-                  >Load models</button>
+                  ></textarea>
                 </div>
               </div>
-            </div>
 
-            <div class="row fallback-row">
-              <label for="edit-agent-fallback-search">fallback models</label>
-              <div class="fallback-controls">
-                <ul class="fallback-list" aria-label="Fallback models">
-                  @for (f of fallbackModels(); track $index) {
-                    <li class="fallback-item">
-                      <code>{{ f }}</code>
-                      <button
-                        type="button"
-                        class="ghost icon"
-                        (click)="removeFallback($index)"
+              <aside class="editor-sidebar" aria-label="Configuration">
+                <div class="row model-row">
+                  <label id="edit-agent-model-chain-label">models</label>
+                  <div class="model-controls">
+                    <ul
+                      id="edit-agent-model-chain"
+                      class="model-chain"
+                      cdkDropList
+                      [cdkDropListDisabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                      (cdkDropListDropped)="dropModel($event)"
+                      aria-labelledby="edit-agent-model-chain-label"
+                    >
+                      @for (entry of chain; track $index; let i = $index) {
+                        <li
+                          class="model-chain-item"
+                          cdkDrag
+                          [cdkDragDisabled]="(i === 0 && entry === null) || editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                        >
+                          <span
+                            class="model-chain-handle"
+                            cdkDragHandle
+                            tabindex="0"
+                            aria-label="Drag to reorder"
+                            data-tooltip="Drag to reorder"
+                            data-tooltip-placement="right"
+                          >
+                            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                              <circle cx="9" cy="6" r="1.5" />
+                              <circle cx="15" cy="6" r="1.5" />
+                              <circle cx="9" cy="12" r="1.5" />
+                              <circle cx="15" cy="12" r="1.5" />
+                              <circle cx="9" cy="18" r="1.5" />
+                              <circle cx="15" cy="18" r="1.5" />
+                            </svg>
+                          </span>
+                          <div class="model-chain-main">
+                            <span class="model-chain-role">{{ i === 0 ? 'Primary' : 'Fallback ' + i }}</span>
+                            @if (entry === null) {
+                              <code class="model-chain-value">Inherit default model</code>
+                            } @else {
+                              <code class="model-chain-value">{{ entry }}</code>
+                            }
+                          </div>
+                          <div class="model-chain-actions">
+                            <button
+                              type="button"
+                              hlmBtn
+                              variant="ghost"
+                              size="icon-sm"
+                              class="icon-action"
+                              (click)="moveModel(i, -1)"
+                              [disabled]="i === 0 || editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                              [attr.aria-label]="'Move ' + (i === 0 ? 'primary model' : 'fallback ' + i) + ' up'"
+                              [attr.data-tooltip]="'Move ' + (i === 0 ? 'primary model' : 'fallback ' + i) + ' up'"
+                              data-tooltip-placement="left"
+                            >
+                              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="m6 15 6-6 6 6" />
+                              </svg>
+                            </button>
+                            <button
+                              type="button"
+                              hlmBtn
+                              variant="ghost"
+                              size="icon-sm"
+                              class="icon-action"
+                              (click)="moveModel(i, 1)"
+                              [disabled]="i === chain.length - 1 || (i === 0 && entry === null) || editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                              [attr.aria-label]="'Move ' + (i === 0 ? 'primary model' : 'fallback ' + i) + ' down'"
+                              [attr.data-tooltip]="'Move ' + (i === 0 ? 'primary model' : 'fallback ' + i) + ' down'"
+                              data-tooltip-placement="left"
+                            >
+                              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="m6 9 6 6 6-6" />
+                              </svg>
+                            </button>
+                            @if (!(i === 0 && entry === null)) {
+                              <button
+                                type="button"
+                                hlmBtn
+                                variant="ghost"
+                                size="icon-sm"
+                                class="icon-action"
+                                (click)="removeModelAt(i)"
+                                [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                                [attr.aria-label]="'Remove ' + (i === 0 ? 'primary model' : 'fallback ' + i)"
+                                [attr.data-tooltip]="'Remove ' + (i === 0 ? 'primary model' : 'fallback ' + i)"
+                                data-tooltip-placement="left"
+                              >
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                  <path d="M6 6l12 12M18 6 6 18" />
+                                </svg>
+                              </button>
+                            }
+                          </div>
+                        </li>
+                      }
+                    </ul>
+
+                    <div class="model-picker">
+                      <label for="edit-agent-model-search">add model</label>
+                      <input
+                        id="edit-agent-model-search"
+                        class="model-search"
+                        hlmInput
+                        type="text"
+                        [value]="modelSearchTerm()"
+                        (input)="onModelSearchInput($any($event.target).value)"
+                        placeholder="filter (provider / model)"
+                        aria-label="Filter model list"
+                        aria-controls="edit-agent-model-select"
                         [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-                        [attr.aria-label]="'Remove fallback ' + f"
-                        title="Remove fallback"
-                      >×</button>
-                    </li>
-                  } @empty {
-                    <li class="empty">No fallbacks. The primary model is used alone.</li>
-                  }
-                </ul>
-                <input
-                  id="edit-agent-fallback-search"
-                  class="fallback-search"
-                  type="text"
-                  [value]="fallbackSearchTerm()"
-                  (input)="onFallbackSearchInput($any($event.target).value)"
-                  placeholder="filter (provider / model base)"
-                  aria-label="Filter fallback model list"
-                  aria-controls="edit-agent-fallback-select"
-                  autocomplete="off"
-                  spellcheck="false"
-                  [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-                />
-                <div class="fallback-row-top">
-                  <select
-                    id="edit-agent-fallback-select"
-                    class="fallback-select"
-                    size="4"
-                    (change)="onFallbackSelectChange($any($event.target).value)"
-                    aria-label="Select a fallback model"
-                    [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-                  >
-                    <option value="" [selected]="fallbackBase === ''">Select model…</option>
-                    @for (g of fallbackRows; track g.base) {
-                      <option [value]="g.base" [selected]="fallbackBase === g.base">{{ g.base }}{{ g.variants.length > 0 ? ' (default)' : '' }}</option>
-                    }
-                  </select>
-                </div>
-                @if (fallbackRows.length === 0) {
-                  <p class="meta-text fallback-empty" role="status">
-                    No models match the filter. Use the manual field to enter a selector.
-                  </p>
-                }
-                @if (fallbackVariants.length > 0) {
-                  <div class="fallback-variant">
-                    <label for="edit-agent-fallback-variant">variant</label>
-                    <select
-                      id="edit-agent-fallback-variant"
-                      class="fallback-variant-select"
-                      (change)="onFallbackVariantChange($any($event.target).value)"
-                      aria-label="Select a variant for the fallback model"
-                      [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-                    >
-                      <option [value]="fallbackBase" [selected]="fallbackVariantValue === fallbackBase">Default ({{ fallbackBase }})</option>
-                      @for (v of fallbackVariants; track v) {
-                        <option [value]="v" [selected]="fallbackVariantValue === v">{{ v }}</option>
+                        autocomplete="off"
+                        spellcheck="false"
+                      />
+                      <select
+                        id="edit-agent-model-select"
+                        class="model-select"
+                        size="6"
+                        (change)="onModelSelectChange($any($event.target).value)"
+                        aria-label="Select a model to add"
+                        [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                      >
+                        <option value="" [selected]="modelSelectionValue === ''">Select model…</option>
+                        <option value="__inherit__" [selected]="modelSelectionValue === '__inherit__'">Inherit default model</option>
+                        <option value="__custom__" [selected]="modelSelectionValue === '__custom__'">Custom model…</option>
+                        @for (g of modelRows; track g.base) {
+                          <option [value]="g.base" [selected]="modelBase === g.base">{{ g.base }}{{ g.variants.length > 0 ? ' (default)' : '' }}</option>
+                        }
+                      </select>
+                      @if (modelRows.length === 0) {
+                        <p class="meta-text model-empty" role="status">
+                          No models match the filter. Use Custom model… to enter a manual id.
+                        </p>
                       }
-                    </select>
+                      @if (modelVariants.length > 0) {
+                        <div class="model-variant">
+                          <label for="edit-agent-model-variant">variant</label>
+                          <select
+                            id="edit-agent-model-variant"
+                            class="model-variant-select"
+                            (change)="onModelVariantChange($any($event.target).value)"
+                            aria-label="Select a variant for the add picker"
+                            [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                          >
+                            <option [value]="modelBase" [selected]="modelVariantValue === modelBase">Default ({{ modelBase }})</option>
+                            @for (v of modelVariants; track v) {
+                              <option [value]="v" [selected]="modelVariantValue === v">{{ v }}</option>
+                            }
+                          </select>
+                        </div>
+                      }
+                      @if (isModelCustomActive()) {
+                        <input
+                          id="edit-agent-model"
+                          class="model-custom"
+                          hlmInput
+                          type="text"
+                          [value]="modelCustomInput()"
+                          (input)="onModelCustomInput($any($event.target).value)"
+                          placeholder="provider/model"
+                          aria-label="Custom model id"
+                          [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
+                          autocomplete="off"
+                          spellcheck="false"
+                        />
+                      }
+                      <div class="model-actions">
+                        <button
+                          type="button"
+                          hlmBtn
+                          size="sm"
+                          (click)="addSelectedModel()"
+                          [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending() || !modelSelectionValid()"
+                        >Add model</button>
+                        <button
+                          type="button"
+                          hlmBtn
+                          variant="outline"
+                          size="sm"
+                          (click)="startDiscoverModels()"
+                          [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editSaving()"
+                        >Load models</button>
+                      </div>
+                    </div>
                   </div>
-                }
-                <button
-                  type="button"
-                  class="secondary"
-                  (click)="addSelectedFallback()"
-                  [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending() || !fallbackSelectionValid()"
-                >Add fallback</button>
-                <div class="fallback-manual">
-                  <label for="edit-agent-fallback-manual">manual</label>
-                  <input
-                    id="edit-agent-fallback-manual"
-                    type="text"
-                    [value]="fallbackCustomInput()"
-                    (input)="onFallbackCustomInput($any($event.target).value)"
-                    placeholder="provider/model[#variant]"
-                    aria-label="Manual fallback model"
-                    autocomplete="off"
-                    spellcheck="false"
-                    [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-                  />
-                  <button
-                    type="button"
-                    class="secondary"
-                    (click)="addManualFallback()"
-                    [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending() || fallbackCustomInput().trim() === ''"
-                  >Add manual</button>
                 </div>
-              </div>
-            </div>
-
-            <div class="row">
-              <label for="edit-agent-prompt">prompt</label>
-              <textarea
-                id="edit-agent-prompt"
-                rows="6"
-                [value]="d.prompt"
-                (input)="onEditPrompt($any($event.target).value)"
-                [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-                spellcheck="false"
-              ></textarea>
-            </div>
 
             <div class="permissions">
               <h4>permissions</h4>
@@ -1217,12 +1170,20 @@
                   </select>
                   <button
                     type="button"
-                    class="ghost icon"
+                    hlmBtn
+                    variant="ghost"
+                    size="icon-sm"
+                    class="icon-action"
                     (click)="removePermissionKey(key)"
                     [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
                     [attr.aria-label]="'Remove permission ' + key"
-                    title="Remove permission key"
-                  >×</button>
+                    data-tooltip="Remove permission key"
+                    data-tooltip-placement="left"
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M6 6l12 12M18 6 6 18" />
+                    </svg>
+                  </button>
                 </div>
               }
               <div class="perm-add">
@@ -1240,113 +1201,64 @@
               </div>
             </div>
 
-            @if (editError(); as err) {
-              <p class="error" role="alert">{{ err }}</p>
-            }
-            @if (knownPermissionKeysError(); as err) {
-              <p class="warning" role="alert">
-                permission keys refresh failed (showing previous vocabulary): {{ err }}
-              </p>
-            }
-            @if (editActionConfirm(); as confirmation) {
-              <p class="warning" role="alert">{{ confirmation.message }}</p>
-              <button type="button" class="secondary" (click)="cancelEditorAction()"
-                [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending()">Cancel action</button>
-            }
-
-            <!-- Compact ACTIVE activity section inside
-                 the dialog. The bottom panel is
-                 inaccessible while the dialog is open
-                 (a native <dialog> is on the top
-                 layer, the backdrop is inert), so the
-                 user gets Cancel / Refresh status /
-                 retry from inside the dialog. The same
-                 public methods are wired so the gates
-                 (busy / startPending / activeJob) and
-                 the in-method error paths are
-                 identical. A partial cancel that
-                 leaves the registry running does NOT
-                 get clobbered: the in-method
-                 `cancelActiveJob` checks
-                 `isJobRunning()` and refuses if the
-                 job is not actually running. -->
-            <section
-              class="editor-activity"
-              aria-label="Active operation"
-              data-testid="editor-activity"
-            >
-              <h4>activity</h4>
-              <div class="editor-activity-pills">
-                <span
-                  class="pill"
-                  [class.pill-running]="activeJob()"
-                  [class.pill-failed]="currentJob()?.finish === 'failed'"
-                >
-                  <span class="pill-dot" aria-hidden="true"></span>
-                  <span>
-                    @if (activeJob()) {
-                      en curso · {{ jobLabel() }}
-                    } @else if (currentJob(); as j) {
-                      {{ j.id }} · {{ activityFinishLabel(j.finish ?? j.phase) }}
-                    } @else if (startPending()) {
-                      iniciando…
-                    } @else {
-                      Sin operaciones en curso
-                    }
-                  </span>
-                </span>
-                <span
-                  class="pill"
-                  [class.pill-running]="subscribed()"
-                  [class.pill-failed]="!subscribed()"
-                >
-                  <span class="pill-dot" aria-hidden="true"></span>
-                  listener {{ subscribed() ? "registrado" : "no registrado" }}
-                </span>
-                <span class="pill">
-                  mutaciones {{ mutationsEnabled() ? "activadas" : "desactivadas" }}
-                </span>
-                @if (jobError(); as err) {
-                  <span class="pill pill-warn" [title]="err">operación: {{ err }}</span>
-                }
-                @if (connectionError(); as err) {
-                  <span class="pill pill-error" [title]="err">conexión: {{ err }}</span>
-                }
-              </div>
-              <div class="editor-activity-actions">
-                <button
-                  type="button"
-                  class="secondary"
-                  (click)="refreshJobStatus()"
-                  [disabled]="statusInflight()"
-                >Refrescar estado</button>
-                <button
-                  type="button"
-                  class="danger"
-                  (click)="cancelActiveJob()"
-                  [disabled]="cancelInflight() || !activeJob() || !isJobRunning()"
-                >Cancelar</button>
-                <button
-                  type="button"
-                  class="secondary"
-                  (click)="retryConnection()"
-                  [disabled]="busy() || (subscribed() && !connectionError())"
-                >Reintentar</button>
-              </div>
-            </section>
+              </aside>
+            </div>
           </div>
+          @if (editError() || knownPermissionKeysError() || editActionConfirm() || jobError() || jobFailureError() || connectionError() || reloadRequired()) {
+            <div class="editor-notices" role="region" aria-label="Editor messages">
+              @if (editError(); as err) {
+                <p class="error" role="alert">{{ err }}</p>
+              }
+              @if (knownPermissionKeysError(); as err) {
+                <p class="warning" role="alert">
+                  permission keys refresh failed (showing previous vocabulary): {{ err }}
+                </p>
+              }
+              @if (jobError(); as err) {
+                <p class="error" role="alert">{{ err }}</p>
+              }
+              @if (jobFailureError(); as err) {
+                <p class="error" role="alert">{{ err }}</p>
+              }
+              @if (connectionError(); as err) {
+                <p class="error" role="alert">{{ err }}</p>
+              }
+              @if (reloadRequired()) {
+                <p class="warning" role="alert">
+                  Recarga la página para continuar; el borrador abierto se conserva hasta que recargues.
+                </p>
+              }
+              @if (editActionConfirm(); as confirmation) {
+                <p class="warning" role="alert">{{ confirmation.message }}</p>
+                <button type="button" hlmBtn variant="outline" size="sm" class="secondary" (click)="cancelEditorAction()"
+                  [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending()">Cancel action</button>
+              }
+              @if (connectionRetryAvailable()) {
+                <button type="button" hlmBtn variant="outline" size="sm" class="secondary" (click)="retryConnection()"
+                  [disabled]="busy() || reloadRequired() !== null || (subscribed() && !connectionError())">Reintentar</button>
+              }
+            </div>
+          }
           <footer class="card-footer editor-footer">
-            @if (editContext()?.original_name !== null) {
-              <button
-                type="button"
-                class="danger"
-                (click)="deleteEditor()"
-                [disabled]="!mutationsEnabled() || busy() || editSaving() || startPending() || activeJob()"
-              >Delete canonical</button>
-            }
+            <div class="editor-footer-left">
+              @if (editContext()?.original_name !== null) {
+                <button
+                  type="button"
+                  hlmBtn
+                  variant="destructive"
+                  size="sm"
+                  class="danger"
+                  (click)="deleteEditor()"
+                  [disabled]="!mutationsEnabled() || busy() || editSaving() || startPending() || activeJob()"
+                >Delete canonical</button>
+              }
+            </div>
             <div class="editor-footer-right">
               <button
                 type="button"
+                hlmBtn
+                variant="outline"
+                size="sm"
                 class="secondary"
                 (click)="discardEditor()"
                 [disabled]="!mutationsEnabled() || busy() || editSaving() || startPending() || activeJob()"
@@ -1355,6 +1267,8 @@
               </button>
               <button
                 type="button"
+                hlmBtn
+                size="sm"
                 class="primary"
                 (click)="saveEditor()"
                 [disabled]="!mutationsEnabled() || busy() || editSaving() || startPending() || activeJob()"

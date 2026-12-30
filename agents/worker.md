@@ -1,7 +1,7 @@
 ---
 description: "Single-writer implementation agent; direct for small tasks, plan-aware for approved units."
 mode: subagent
-model: "ollama/muse:iq3"
+model: "minimax/DeepSeek-Flash"
 fallbackModels: ["openrouter/deepseek/deepseek-v4.1-flash-1214#high"]
 permission:
   bash: allow

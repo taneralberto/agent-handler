@@ -15,6 +15,9 @@ yarn-error.log
 /.angular/cache
 /connect.lock
 
+# Nx cache used by the local Spartan CLI generator
+/.nx
+
 # Tauri-generated Tauri schemas (regenerated on build)
 /src-tauri/gen/schemas
 

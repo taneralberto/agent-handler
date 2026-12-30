@@ -7,9 +7,14 @@ import {
   signal,
   viewChild,
 } from "@angular/core";
-import { invoke } from "@tauri-apps/api/core";
-import { listen, UnlistenFn } from "@tauri-apps/api/event";
+import { invoke, isWebInstanceChangedError, listen } from "./transport";
+import type { UnlistenFn } from "./transport";
 import { AgentEditContext, AgentEditDto, deepCopyDto, sameDto } from "./editor-dto";
+import { HlmBadgeImports } from "@spartan-ng/helm/badge";
+import { HlmButtonImports } from "@spartan-ng/helm/button";
+import { HlmCardImports } from "@spartan-ng/helm/card";
+import { HlmInputImports } from "@spartan-ng/helm/input";
+import { DragDropModule, type CdkDragDrop } from "@angular/cdk/drag-drop";
 
 /** Sentinel option keys for the model searchable select.
  *  Real wire model IDs are never `__inherit__` or
@@ -152,8 +157,7 @@ export type ViewId =
   | "sync"
   | "tools"
   | "models"
-  | "settings"
-  | "job";
+  | "settings";
 
 interface ViewSpec {
   id: ViewId;
@@ -194,12 +198,6 @@ const VIEWS: readonly ViewSpec[] = [
     label: "Settings",
     description: "Checkout path and lib status.",
     iconPath: "M10.3 3.6 11 1.8l1 1.8 2.1.3-1.5 1.5.4 2.1-1.9-1-1.9 1 .4-2.1L8 3.9l2.1-.3ZM4 13l1 1.8-1.4 1.4 1.5.5.5 1.5 1.4-1.4L9 18l-1.8 1 1.5.5.5 1.5L11 19.6 13 21l-.3-2.1 1.5-1.5-2.1-.4 1-1.9-1.9 1-.5-1.5Z",
-  },
-  {
-    id: "job",
-    label: "Actividad",
-    description: "Operación en curso, cancelar y estado.",
-    iconPath: "M12 6v6l4 2M21 12a9 9 0 1 1-9-9 9 9 0 0 1 9 9Z",
   },
 ] as const;
 
@@ -329,6 +327,13 @@ interface PermissionKeysWire {
 
 @Component({
   selector: "app-root",
+  imports: [
+    DragDropModule,
+    HlmBadgeImports,
+    HlmButtonImports,
+    HlmCardImports,
+    HlmInputImports,
+  ],
   templateUrl: "./app.component.html",
   styleUrl: "./app.component.css",
 })
@@ -350,8 +355,8 @@ export class AppComponent implements OnInit, OnDestroy {
   /** Switch the active view. Pure UI state change — no
    *  side effects on the editor, agents list, IPC, job
    *  registry or any other persisted state. The hidden
-   *  sections stay mounted (so a draft, open editor or
-   *  in-flight job panel survives navigation). */
+   *  sections stay mounted (so a draft or open editor
+   *  survives navigation). */
   setView(id: ViewId): void {
     this.activeView.set(id);
   }
@@ -383,22 +388,12 @@ export class AppComponent implements OnInit, OnDestroy {
           : null;
       case "settings":
         return this.settings() ? 1 : null;
-      case "job":
-        return this.activeJob() ? 1 : null;
     }
   }
 
   /** Per-view badge for the workspace header — short label
    *  with semantic colouring. */
   activeViewBadge(): { label: string; tone: "accent" | "warning" | "danger" } | null {
-    if (this.activeView() === "job") {
-      const job = this.currentJob();
-      if (!job) return null;
-      if (job.phase === "running") return { label: "running", tone: "accent" };
-      if (job.finish === "failed") return { label: "failed", tone: "danger" };
-      if (job.finish === "cancelled") return { label: "cancelled", tone: "warning" };
-      return { label: job.finish ?? "done", tone: "accent" };
-    }
     if (this.activeView() === "settings") {
       const s = this.settings();
       if (!s) return null;
@@ -436,8 +431,6 @@ export class AppComponent implements OnInit, OnDestroy {
           : null;
       case "settings":
         return this.settings() ? 1 : null;
-      case "job":
-        return this.activeJob() ? 1 : null;
     }
   }
 
@@ -452,10 +445,6 @@ export class AppComponent implements OnInit, OnDestroy {
     }
     if (id === "agents") {
       return Boolean(this.agentsError());
-    }
-    if (id === "job") {
-      const job = this.currentJob();
-      return job?.finish === "failed";
     }
     if (id === "tools") {
       return Boolean(this.toolCatalogError());
@@ -501,6 +490,42 @@ export class AppComponent implements OnInit, OnDestroy {
   readonly agents = signal<AgentSummary[]>([]);
   readonly agentsError = signal<string | null>(null);
   readonly agentsLoading = signal(false);
+
+  // Agents list search. Pure UI state: filters the rendered
+  // list only, never mutates `agents()` or triggers IPC.
+  readonly agentSearchTerm = signal("");
+
+  /** True when the search term has non-whitespace content. */
+  agentSearchActive(): boolean {
+    return this.agentSearchTerm().trim().length > 0;
+  }
+
+  /** Agents visible under the current search term. Matches
+   *  case-insensitively against name, description, model and
+   *  mode. */
+  filteredAgents(): AgentSummary[] {
+    const term = this.agentSearchTerm().trim().toLowerCase();
+    if (term.length === 0) return this.agents();
+    return this.agents().filter((agent) => {
+      const fields = [
+        agent.name,
+        agent.description,
+        agent.model ?? "",
+        agent.mode,
+      ];
+      return fields.some((field) => field.toLowerCase().includes(term));
+    });
+  }
+
+  /** Result count shown beside the search input. */
+  agentSearchCountLabel(): string {
+    const shown = this.filteredAgents().length;
+    const total = this.agents().length;
+    if (!this.agentSearchActive()) {
+      return `${total} agent${total === 1 ? "" : "s"}`;
+    }
+    return `${shown} of ${total} agent${total === 1 ? "" : "s"}`;
+  }
 
   // Settings mutation. `checkoutPath` seeds once from the first
   // Ready/Stale and refreshes never overwrite it while the user
@@ -608,29 +633,13 @@ export class AppComponent implements OnInit, OnDestroy {
    *  the `modelSearch-does-not-mutate-draft` test. */
   readonly modelSearchTerm = signal("");
 
-  /** Local copy of the "Custom…" model input. Distinct
-   *  from `modelSearchTerm` so a user typing a manual
-   *  model does not have it appear in the search
-   *  filter. The field is only revealed when the
-   *  user picks the "Custom…" option from the
-   *  select; otherwise the field is empty and the
-   *  select reflects the draft model. The Custom
-   *  input mutates the draft via `onEditModel` on
-   *  every input — same wire-shape contract as the
-   *  old single `<input>`. */
+  /** Local copy of the "Custom…" model input. Pure UI state until
+   *  the user adds it to the ordered model chain. */
   readonly modelCustomInput = signal("");
-
-  /** Search term for the fallback picker. Pure UI state, same contract
-   *  as the primary model search: it filters the base rows but never
-   *  mutates the draft. */
-  readonly fallbackSearchTerm = signal("");
-  /** Currently selected base or variant in the fallback picker. Empty
-   *  until the user selects a row; adding a fallback never changes the
-   *  list merely because the catalog refreshed. */
-  readonly fallbackSelection = signal("");
-  /** Manual fallback input. Separate from the primary Custom input so
-   *  typing a fallback does not disturb the primary model editor. */
-  readonly fallbackCustomInput = signal("");
+  /** Selected base, variant, or sentinel in the single add-model
+   *  picker. Adding never mutates the draft until the user clicks
+   *  Add model. */
+  readonly modelSelection = signal("");
 
   /** Search term for the Discover models view. Pure UI state. */
   readonly discoverySearchTerm = signal("");
@@ -694,10 +703,24 @@ export class AppComponent implements OnInit, OnDestroy {
    *  until the wire is up. */
   readonly mutationsEnabled = signal(false);
 
-  /** Connection error for the listener. Surfaced as
-   *  `connectionError` in the right-hand panel; the user
-   *  can hit Retry to re-register. */
+  /** Connection error for the listener. Surfaced in the
+   *  contextual alert; the user can hit Retry to re-register. */
   readonly connectionError = signal<string | null>(null);
+
+  /** True only when the operation stream is open AND the
+   *  reducer has resynced `op_current` on that stream. Browser
+   *  SSE disconnects close this immediately; mutations reopen
+   *  only after reconnection + resync. */
+  readonly streamHealthy = signal(false);
+
+  /** Non-null when the loopback web server restarted as a new
+   *  instance. Remote actions stay blocked (drafts are kept)
+   *  until the user explicitly reloads the page. */
+  readonly reloadRequired = signal<string | null>(null);
+
+  /** Invalidates in-flight reconnect resyncs on every stream
+   *  transition. */
+  private streamEpoch = 0;
 
   /** Last observed `seq` as a BigInt. The reducer compares
    *  incoming snapshots against this value and discards
@@ -831,11 +854,11 @@ export class AppComponent implements OnInit, OnDestroy {
   readonly cancelInflight = signal(false);
   readonly statusInflight = signal(false);
 
-  /** Job panel error stream. Cancel / Refresh status
-   *  / start action failures route here so they
-   *  surface next to the job panel rather than on
-   *  the editor's error (cancel / status are
-   *  registry-global actions, not editor-scoped). */
+  /** Operation error stream. Cancel / Refresh status
+   *  / start action failures route here so they surface
+   *  in the contextual alert rather than on the editor's
+   *  error (cancel / status are registry-global actions,
+   *  not editor-scoped). */
   readonly jobError = signal<string | null>(null);
 
   /** Backend-driven tool catalog. The backend resolves the
@@ -977,6 +1000,7 @@ export class AppComponent implements OnInit, OnDestroy {
       return;
     }
     const myConn = this.connectionGeneration;
+    const myStream = this.streamEpoch;
 
     // 2) Issue `op_current`. The reducer accepts the
     // returned view as the first wire observation; the
@@ -987,9 +1011,14 @@ export class AppComponent implements OnInit, OnDestroy {
     try {
       const view = await invoke<CurrentView>("op_current");
       if (myGen !== this.generation) return;
+      if (myStream !== this.streamEpoch) return;
       currentResult = this.applyCurrentView(view, myGen, myConn);
     } catch (e) {
       if (myGen !== this.generation) return;
+      if (isWebInstanceChangedError(e)) {
+        this.markReloadRequired(this.toMessage(e));
+        return;
+      }
       this.handleConnectionFailure(this.toMessage(e));
       return;
     }
@@ -1023,10 +1052,12 @@ export class AppComponent implements OnInit, OnDestroy {
     // let the user fire-and-forget against a
     // wire that had just failed.
     if (myGen !== this.generation) return;
+    if (myStream !== this.streamEpoch) return;
     if (currentResult === "invalid" || currentResult === "suppressed") {
       return;
     }
 
+    this.streamHealthy.set(true);
     this.mutationsEnabled.set(true);
 
     // 4) Refresh the read-only panels under a single
@@ -1099,6 +1130,21 @@ export class AppComponent implements OnInit, OnDestroy {
           }
           this.applyCurrentView(event.payload, myGen, myConn);
         },
+        {
+          onDisconnected: () => {
+            this.handleStreamDisconnected(myGen, myConn);
+          },
+          onReconnected: () => {
+            if (myGen !== this.generation) return;
+            if (myConn !== this.connectionGeneration) return;
+            void this.resyncStream(myGen, myConn);
+          },
+          onInstanceChanged: (message) => {
+            if (myGen !== this.generation) return;
+            if (myConn !== this.connectionGeneration) return;
+            this.markReloadRequired(message);
+          },
+        },
       );
       if (myGen !== this.generation) {
         // The component was destroyed while the
@@ -1126,16 +1172,99 @@ export class AppComponent implements OnInit, OnDestroy {
         return;
       }
       this.currentUnlisten = unlisten;
+      this.streamEpoch += 1;
+      this.streamHealthy.set(false);
       this.subscribed.set(true);
       this.connectionError.set(null);
     } catch (e) {
       if (myGen !== this.generation) return;
+      if (isWebInstanceChangedError(e)) {
+        this.markReloadRequired(this.toMessage(e));
+        return;
+      }
       // `listen()` itself rejected. Surface the error
       // and fail closed: do NOT flip `subscribed` or
       // `mutationsEnabled` to true. The caller sees
       // `subscribed() === false` and stops the
       // bootstrap / retry flow.
       this.handleConnectionFailure(this.toMessage(e));
+    }
+  }
+
+  /** Browser SSE stream disconnected after being operational.
+   *  Close the mutation gate immediately; resyncStream reopens it
+   *  only after the stream reconnects and op_current reconciles. */
+  private handleStreamDisconnected(myGen: number, myConn: number): void {
+    if (myGen !== this.generation) return;
+    if (myConn !== this.connectionGeneration) return;
+    if (this.reloadRequired() !== null) return;
+    this.streamEpoch += 1;
+    this.streamHealthy.set(false);
+    this.subscribed.set(false);
+    this.mutationsEnabled.set(false);
+    this.connectionError.set("event stream disconnected; reconnecting");
+  }
+
+  /** Reconcile a reopened SSE stream before reopening mutations. */
+  private async resyncStream(myGen: number, myConn: number): Promise<void> {
+    if (myGen !== this.generation) return;
+    if (myConn !== this.connectionGeneration) return;
+    if (this.reloadRequired() !== null) return;
+    this.streamHealthy.set(false);
+    this.subscribed.set(false);
+    const myStream = ++this.streamEpoch;
+    try {
+      const view = await invoke<CurrentView>("op_current");
+      if (myGen !== this.generation) return;
+      if (myConn !== this.connectionGeneration) return;
+      if (myStream !== this.streamEpoch) return;
+      const result = this.applyCurrentView(view, myGen, myConn);
+      if (myGen !== this.generation) return;
+      if (myConn !== this.connectionGeneration) return;
+      if (myStream !== this.streamEpoch) return;
+      if (this.reloadRequired() !== null) return;
+      if (result === "invalid" || result === "suppressed") return;
+      this.streamHealthy.set(true);
+      this.subscribed.set(true);
+      this.connectionError.set(null);
+      this.mutationsEnabled.set(true);
+      // A terminal can land while the stream is disconnected;
+      // updateDiscoveredModels parks its marker without
+      // scheduling because mutations were closed. Consume it
+      // once on reconnect, mirroring Retry's post-recovery drain.
+      await this.drainTerminalRefresh();
+    } catch (e) {
+      if (myGen !== this.generation) return;
+      if (myConn !== this.connectionGeneration) return;
+      if (myStream !== this.streamEpoch) return;
+      if (isWebInstanceChangedError(e)) {
+        this.markReloadRequired(this.toMessage(e));
+        return;
+      }
+      this.handleConnectionFailure(this.toMessage(e));
+    }
+  }
+
+  /** Web server process changed (seq/job ids restarted). Keep the
+   *  visible draft, but block every remote action until reload. */
+  private markReloadRequired(message: string): void {
+    if (this.reloadRequired() !== null) return;
+    this.reloadRequired.set(message);
+    this.streamEpoch += 1;
+    this.streamHealthy.set(false);
+    this.subscribed.set(false);
+    this.mutationsEnabled.set(false);
+    this.connectionError.set(message);
+    this.startPending.set(false);
+    this.cancelInflight.set(false);
+    this.statusInflight.set(false);
+    if (this.currentUnlisten) {
+      try {
+        this.currentUnlisten();
+      } catch {
+        // The stream may already be closed.
+      }
+      this.currentUnlisten = null;
     }
   }
 
@@ -1149,6 +1278,7 @@ export class AppComponent implements OnInit, OnDestroy {
    *  reply from the previous connection can never
    *  overwrite the new connection's state. */
   async retryConnection(): Promise<void> {
+    if (this.reloadRequired() !== null) return;
     if (this.busy()) return;
     this.busy.set(true);
     try {
@@ -1178,6 +1308,7 @@ export class AppComponent implements OnInit, OnDestroy {
       this.cancelInflight.set(false);
       this.statusInflight.set(false);
       this.subscribed.set(false);
+      this.streamHealthy.set(false);
       this.mutationsEnabled.set(false);
       const myGen = this.generation;
       // Subscribe FIRST (it owns the
@@ -1194,23 +1325,31 @@ export class AppComponent implements OnInit, OnDestroy {
         return;
       }
       const myConn = this.connectionGeneration;
+      const myStream = this.streamEpoch;
       let currentResult: "accepted" | "stale" | "invalid" | "suppressed";
       try {
         const view = await invoke<CurrentView>("op_current");
         if (myGen !== this.generation) return;
+        if (myStream !== this.streamEpoch) return;
         currentResult = this.applyCurrentView(view, myGen, myConn);
       } catch (e) {
         if (myGen !== this.generation) return;
+        if (isWebInstanceChangedError(e)) {
+          this.markReloadRequired(this.toMessage(e));
+          return;
+        }
         this.handleConnectionFailure(this.toMessage(e));
         return;
       }
       if (myGen !== this.generation) return;
+      if (myStream !== this.streamEpoch) return;
       if (currentResult === "invalid" || currentResult === "suppressed") {
         // Same posture as bootstrap: do NOT
         // unconditionally re-enable mutations. The
         // apply outcome is the source of truth.
         return;
       }
+      this.streamHealthy.set(true);
       this.mutationsEnabled.set(true);
       // The freshly-reconnected registry
       // already retained the latest
@@ -1233,6 +1372,7 @@ export class AppComponent implements OnInit, OnDestroy {
    *  fire-and-forget a `start_operation` while the wire
    *  is down. */
   private handleConnectionFailure(message: string): void {
+    if (this.reloadRequired() !== null) return;
     this.connectionError.set(message);
     this.mutationsEnabled.set(false);
   }
@@ -1276,6 +1416,9 @@ export class AppComponent implements OnInit, OnDestroy {
     guardGen?: number,
     guardConn?: number,
   ): "accepted" | "stale" | "invalid" | "suppressed" {
+    if (this.reloadRequired() !== null) {
+      return "suppressed";
+    }
     if (view === null || view === undefined) {
       // `op_current` / `op_status` always returns
       // a non-null `CurrentView` on the wire today
@@ -1586,6 +1729,16 @@ export class AppComponent implements OnInit, OnDestroy {
     this.checkoutPath.set(value);
   }
 
+  /** Agents search input handler. Pure UI state. */
+  onAgentSearchInput(value: string): void {
+    this.agentSearchTerm.set(value);
+  }
+
+  /** Clear the Agents search filter. */
+  clearAgentSearch(): void {
+    this.agentSearchTerm.set("");
+  }
+
   /** Open the inline editor for a specific agent by name.
    *  Calls the read-only `load_agent_for_edit` command;
    *  failure surfaces the backend's literal text and leaves
@@ -1879,14 +2032,19 @@ export class AppComponent implements OnInit, OnDestroy {
     return groups;
   }
 
-  /** Filter groups by base selector only. Search never matches a variant
-   *  suffix, so typing `provider/model` keeps its variants reachable from
-   *  the one base row. An empty result stays empty: the draft is not
-   *  rewritten and no other row is auto-selected. */
+  /** Filter groups by base selector only. Search splits on whitespace and
+   *  requires every term to be a case-insensitive substring of the base,
+   *  in any order; punctuation stays part of the terms. Search never
+   *  matches a variant suffix, so typing `provider/model` keeps its
+   *  variants reachable from the one base row. An empty result stays
+   *  empty: the draft is not rewritten and no other row is auto-selected. */
   private filterModelGroups(groups: readonly ModelGroup[], term: string): ModelGroup[] {
-    const needle = term.trim().toLowerCase();
-    if (!needle) return [...groups];
-    return groups.filter((group) => group.base.toLowerCase().includes(needle));
+    const terms = term.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (terms.length === 0) return [...groups];
+    return groups.filter((group) => {
+      const base = group.base.toLowerCase();
+      return terms.every((needle) => base.includes(needle));
+    });
   }
 
   /** The primary model picker's catalog rows, derived from the same
@@ -1906,201 +2064,213 @@ export class AppComponent implements OnInit, OnDestroy {
     return this.filteredModelGroups().map((group) => group.base);
   }
 
-  /** Base of the currently selected primary model. Empty for Inherit,
-   *  the Custom input, or an empty draft model. A saved variant keeps its
-   *  base selected; the draft itself is never rewritten by rendering. */
+  /** Base of the add-picker selection. Empty for nothing selected,
+   *  Inherit, Custom, or a stale variant that is no longer in the
+   *  catalog. A stale variant is invalid rather than silently
+   *  degrading to its base. */
   selectedModelBase(): string {
-    if (this.modelCustomActive) return "";
-    const model = this.editDraft()?.model;
-    if (!model) return "";
-    return this.modelBaseOf(model);
+    const selection = this.modelSelection();
+    if (!selection) return "";
+    if (selection === MODEL_KEY_INHERIT || selection === MODEL_KEY_CUSTOM) return "";
+    const base = this.modelBaseOf(selection);
+    const group = this.modelGroups().find((candidate) => candidate.base === base);
+    if (!group) return "";
+    if (selection !== base && !group.variants.includes(selection)) return "";
+    return base;
   }
 
-  /** Variants available for the currently selected primary base only.
-   *  Unknown manual selectors still get their base row, but offer no
-   *  variants unless the catalog/draft carries them. */
+  /** Variants available for the selected base in the add picker. */
   modelVariantOptions(): string[] {
-    if (this.modelCustomActive) return [];
     const base = this.selectedModelBase();
     if (!base) return [];
     const group = this.modelGroups().find((candidate) => candidate.base === base);
     return group ? [...group.variants] : [];
   }
 
-  /** Value of the variant selector. The base is the default choice; a
-   *  saved variant keeps its exact selector. */
+  /** Value of the add picker's variant selector. A chosen variant keeps its
+   *  exact selector even if a catalog refresh removed it; Add stays
+   *  invalid until the user picks a current value. */
   modelVariantSelection(): string {
     const base = this.selectedModelBase();
-    const current = this.editDraft()?.model;
-    if (!base || !current) return base;
-    return this.modelVariantOptions().includes(current) ? current : base;
+    if (!base) return "";
+    const selection = this.modelSelection();
+    if (!selection) return base;
+    if (selection === base || selection.startsWith(`${base}#`)) return selection;
+    return base;
   }
 
-  /** Commit a variant for the selected base (or return to the base as
-   *  the default). Variants of any other model are refused: the picker
-   *  only offers the variants of the model currently selected. */
+  /** Select a base, variant, or sentinel for the single add picker. */
+  onModelSelectChange(value: string): void {
+    this.modelSelection.set(value);
+  }
+
+  /** Update the add picker's variant selection within the selected base. */
   onModelVariantChange(value: string): void {
-    if (!this.editorMutationAllowed()) return;
     const base = this.selectedModelBase();
     if (!base) return;
-    const allowed = value === base || this.modelVariantOptions().includes(value);
-    if (!allowed) return;
-    this.chooseKnown(value);
-  }
-
-  /** Explicit "Inherit" handler. Resets the
-   *  sticky `modelCustomActive` flag (so the
-   *  Custom input is hidden again) and clears
-   *  the draft model via the same single source
-   *  of truth (`onEditModel`) the select-change
-   *  handler uses. Exposed as a named method so
-   *  tests and future programmatic callers have
-   *  one canonical mutator per choice, instead of
-   *  having to know the `__inherit__` sentinel
-   *  string. */
-  chooseInherit(): void {
-    this.modelCustomActive = false;
-    this.onEditModel("");
-  }
-
-  /** Explicit "known model" handler. Resets the
-   *  sticky `modelCustomActive` flag (so the
-   *  Custom input is hidden again) and writes
-   *  the chosen model id through the single
-   *  source of truth (`onEditModel`). Exposed
-   *  as a named method so tests and future
-   *  programmatic callers have one canonical
-   *  mutator per choice, instead of having to
-   *  know whether a wire id is in the option
-   *  list. */
-  chooseKnown(modelId: string): void {
-    this.modelCustomActive = false;
-    this.onEditModel(modelId);
-  }
-
-  /** Select-change handler for the model field. The
-   *  select's `value` is one of the sentinel keys
-   *  (inherit / custom) or a real wire model id
-   *  (the `optionKeyForModel` mapping). Picking a
-   *  sentinel / id routes through `onEditModel` so
-   *  the dirty-flag and confirmation logic see
-   *  exactly one source of truth for the model
-   *  field. The Custom flag is sticky: once the
-   *  user picks Custom, the Custom input stays
-   *  revealed until they pick a different option.
-   *  The explicit `chooseInherit` / `chooseKnown`
-   *  helpers are the canonical mutators; this
-   *  method is the single `change`-event entry
-   *  point the template binds to. */
-  onModelSelectChange(value: string): void {
-    if (value === MODEL_KEY_INHERIT) {
-      this.chooseInherit();
-      return;
+    if (value === base || this.modelVariantOptions().includes(value)) {
+      this.modelSelection.set(value);
     }
-    if (value === MODEL_KEY_CUSTOM) {
-      // Reveal the custom input. The current custom
-      // text is whatever the user typed last; if it
-      // is empty, seed it from the draft so the
-      // user sees the current value.
-      const draft = this.editDraft();
-      this.modelCustomInput.set(draft?.model ?? "");
-      this.modelCustomActive = true;
-      this.onEditModel(this.modelCustomInput());
-      return;
-    }
-    // Real model id.
-    this.chooseKnown(value);
   }
 
-  /** Custom-input handler. The Custom input is a
-   *  free-text field; every keystroke writes
-   *  through `onEditModel` so the same wire-shape
-   *  contract as the old single `<input>` holds. */
+  /** Custom input is pure UI state until the user adds it to the chain. */
   onModelCustomInput(value: string): void {
     this.modelCustomInput.set(value);
-    this.onEditModel(value);
   }
 
-  /** Map the draft's `model` field to the select's
-   *  option key. The select binds via `value`; the
-   *  template uses this helper to compute the
-   *  currently selected key on every render. The
-   *  helper centralises the sentinel-vs-real
-   *  distinction so the template never reaches
-   *  into the private sentinel constants.
-   *
-   *  The Custom flag is checked FIRST: once the
-   *  user explicitly picks the Custom option, the
-   *  select must keep the `__custom__` sentinel
-   *  selected (so the Custom input stays revealed
-   *  via `isModelCustomActive()`) even if the
-   *  current draft model happens to coincide with
-   *  a known option. Without this guard, picking
-   *  Custom and then accepting the seeded draft
-   *  value would silently flip the select back to
-   *  the known model id and hide the Custom input.
-   *  The known / inherit arms are still the
-   *  canonical source of truth for the inherited
-   *  / known cases. */
-  modelOptionKey(): string {
-    if (this.modelCustomActive) return MODEL_KEY_CUSTOM;
-    const draft = this.editDraft();
-    if (!draft) return MODEL_KEY_INHERIT;
-    const m = draft.model;
-    if (m === null || m === undefined || m === "") return MODEL_KEY_INHERIT;
-    // The select lists one option per base. A saved variant keeps its
-    // full selector in the draft while the select highlights the base;
-    // the separate variant selector shows the exact variant.
-    const base = this.modelBaseOf(m);
-    if (this.isInOptionList(base)) return base;
-    // The draft carries a model that is NOT in the
-    // option list (a manual entry the user typed
-    // before a discovery refresh). We surface it via
-    // the Custom input rather than the select so
-    // the user can keep editing it without the
-    // search filter dropping it.
-    return MODEL_KEY_CUSTOM;
-  }
-
-  /** True when `m` is a base or variant selector the grouped option list
-   *  knows about. Pure function over the public state — no side effects. */
-  private isInOptionList(m: string): boolean {
-    if (!m) return false;
-    return this.modelGroups().some((group) =>
-      group.base === m || group.variants.includes(m),
-    );
-  }
-
-  /** True when the user has explicitly picked the
-   *  "Custom…" option from the model select. The
-   *  flag is sticky: once the user picks Custom,
-   *  the Custom input stays revealed until the
-   *  user picks a different option (a real model
-   *  id, Inherit, or any other value). The flag
-   *  is a counter on the model-select-control
-   *  surface — it does NOT depend on whether the
-   *  current draft model is in the option list
-   *  (the draft model is always added to the
-   *  option list so the selected option is
-   *  never silently dropped from the visible
-   *  list, per the directive's "preserve
-   *  current selected option" contract). The
-   *  template uses the flag to reveal the
-   *  Custom <input>; the input is bound to
-   *  `modelCustomInput` and writes through
-   *  `onEditModel` on every keystroke. */
+  /** True when the add picker is showing the Custom input. */
   isModelCustomActive(): boolean {
-    return this.modelCustomActive;
+    return this.modelSelection() === MODEL_KEY_CUSTOM;
   }
 
-  /** Set by `onModelSelectChange` when the user
-   *  picks the Custom option. Cleared when the
-   *  user picks a real model id, Inherit, or
-   *  anything else. The flag is a private field
-   *  (not a signal) because the public surface
-   *  for the template is the read-only
-   *  `isModelCustomActive()` helper. */
-  private modelCustomActive = false;
+  /** Single shared validation for Add: resolves the picker selection into
+   *  the exact effective write, or null when Add would be a no-op. Catalog
+   *  rows must be visible and current, Custom must be non-empty and not a
+   *  sentinel, and duplicates are rejected unless an inherited primary can
+   *  promote an existing fallback. */
+  private validModelAdd(): string | null {
+    const draft = this.editDraft();
+    if (!draft) return null;
+    const selection = this.modelSelection();
+    if (!selection) return null;
+    if (selection === MODEL_KEY_INHERIT) {
+      return draft.model !== null && draft.model !== undefined && draft.model !== ""
+        ? MODEL_KEY_INHERIT
+        : null;
+    }
+    let value: string;
+    if (selection === MODEL_KEY_CUSTOM) {
+      value = this.modelCustomInput().trim();
+      if (!value) return null;
+    } else {
+      const base = this.selectedModelBase();
+      if (!base) return null;
+      if (!this.filteredModelGroups().some((group) => group.base === base)) return null;
+      if (selection !== base) {
+        const group = this.modelGroups().find((candidate) => candidate.base === base);
+        if (!group?.variants.includes(selection)) return null;
+      }
+      value = selection;
+    }
+    if (value === MODEL_KEY_INHERIT || value === MODEL_KEY_CUSTOM) return null;
+    const inherited =
+      draft.model === null || draft.model === undefined || draft.model === "";
+    const fallbacks = draft.fallback_models ?? [];
+    if (!inherited && (draft.model === value || fallbacks.includes(value))) {
+      return null;
+    }
+    return value;
+  }
+
+  /** Common Add condition for the template and handler. */
+  modelSelectionValid(): boolean {
+    return this.validModelAdd() !== null;
+  }
+
+  /** Ordered model chain: primary first, then fallback selectors in their
+   *  existing order. `null` is the inherit placeholder for the primary
+   *  slot only and is never serialized into fallback_models. */
+  modelChain(): (string | null)[] {
+    const draft = this.editDraft();
+    if (!draft) return [];
+    const primary =
+      draft.model === null || draft.model === undefined || draft.model === ""
+        ? null
+        : draft.model;
+    return [primary, ...(draft.fallback_models ?? [])];
+  }
+
+  /** Add the current picker selection to the ordered chain. Inherit
+   *  becomes the primary slot (preserving the previous primary as the
+   *  first fallback) and never enters fallback_models as a sentinel. */
+  addSelectedModel(): void {
+    if (!this.editorMutationAllowed()) return;
+    const target = this.validModelAdd();
+    if (!target) return;
+    if (target === MODEL_KEY_INHERIT) {
+      this.addInheritPrimary();
+      return;
+    }
+    if (this.addModelValue(target) && this.modelSelection() === MODEL_KEY_CUSTOM) {
+      this.modelCustomInput.set("");
+    }
+  }
+
+  private addInheritPrimary(): void {
+    const draft = this.editDraft();
+    if (!draft || !draft.model) return;
+    const fallbacks = draft.fallback_models ?? [];
+    this.editDraft.set({
+      ...draft,
+      model: null,
+      fallback_models: [draft.model, ...fallbacks],
+    });
+  }
+
+  private addModelValue(value: string): boolean {
+    const draft = this.editDraft();
+    if (!draft) return false;
+    if (!value || value === MODEL_KEY_INHERIT || value === MODEL_KEY_CUSTOM) return false;
+    const fallbacks = draft.fallback_models ?? [];
+    if (draft.model === null || draft.model === undefined || draft.model === "") {
+      const existing = fallbacks.indexOf(value);
+      const nextFallbacks =
+        existing >= 0 ? fallbacks.filter((_, i) => i !== existing) : [...fallbacks];
+      this.editDraft.set({ ...draft, model: value, fallback_models: nextFallbacks });
+      return true;
+    }
+    if (draft.model === value || fallbacks.includes(value)) return false;
+    this.editDraft.set({ ...draft, fallback_models: [...fallbacks, value] });
+    return true;
+  }
+
+  /** Move one chain row up (-1) or down (+1) with the keyboard/buttons. */
+  moveModel(index: number, delta: number): void {
+    if (!delta) return;
+    this.reorderModelChain(index, index + delta);
+  }
+
+  /** CDK drag-drop handler for the same ordered chain. */
+  dropModel(event: CdkDragDrop<unknown>): void {
+    this.reorderModelChain(event.previousIndex, event.currentIndex);
+  }
+
+  private reorderModelChain(from: number, to: number): void {
+    if (!this.editorMutationAllowed()) return;
+    const draft = this.editDraft();
+    if (!draft) return;
+    const chain = this.modelChain();
+    if (from < 0 || from >= chain.length || to < 0 || to >= chain.length) return;
+    if (from === to) return;
+    if (chain[from] === null) return;
+    const next = chain.slice();
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    const primary = next.length > 0 ? next[0] : null;
+    const fallbacks = next
+      .slice(1)
+      .filter((value): value is string => value !== null);
+    this.editDraft.set({ ...draft, model: primary, fallback_models: fallbacks });
+  }
+
+  /** Remove a chain row. Removing the primary promotes the first fallback
+   *  (or returns to Inherit when the chain becomes empty). The inherit
+   *  placeholder itself is not removable. */
+  removeModelAt(index: number): void {
+    if (!this.editorMutationAllowed()) return;
+    const draft = this.editDraft();
+    if (!draft) return;
+    const chain = this.modelChain();
+    if (index < 0 || index >= chain.length) return;
+    if (index === 0 && chain[0] === null) return;
+    const next = chain.slice();
+    next.splice(index, 1);
+    const primary = next.length > 0 ? next[0] : null;
+    const fallbacks = next
+      .slice(1)
+      .filter((value): value is string => value !== null);
+    this.editDraft.set({ ...draft, model: primary, fallback_models: fallbacks });
+  }
 
   /** Dedup-sorted union of every model id the UI
    *  can suggest. The list is derived from three
@@ -2143,13 +2313,7 @@ export class AppComponent implements OnInit, OnDestroy {
     return out;
   }
 
-  /** Display label for a model option in the editor's select.
-   *  The selector itself is rendered verbatim — it is the value
-   *  that gets saved — and the label adds the `(selected)`
-   *  marker for the current draft model on top of
-   *  [`modelSelectorLabel`]. A selected variant keeps the base
-   *  option visible; the separate variant selector shows the exact
-   *  suffix. */
+  /** Display label for a model option in the editor's picker. */
   modelOptionLabel(m: string): string {
     const label = this.modelSelectorLabel(m);
     const current = this.editDraft()?.model;
@@ -2159,29 +2323,18 @@ export class AppComponent implements OnInit, OnDestroy {
 
   /** Label for a model selector: the selector verbatim plus the
    *  `(default)` marker for a base selector whose model also
-   *  offers named variants. The plain `provider/model` entry is
-   *  the default choice for that model. */
+   *  offers named variants. */
   modelSelectorLabel(m: string): string {
     return this.modelHasVariants(m) ? `${m} (default)` : m;
   }
 
-  /** True when `selector` is a base selector whose model also
-   *  offers named variants. The rule is derived from the option
-   *  list itself: a `provider/model#variant` entry implies its
-   *  base `provider/model` entry has variants. No provider or
-   *  variant name is hardcoded. */
   private modelHasVariants(selector: string): boolean {
     if (selector.includes("#")) return false;
     const prefix = `${selector}#`;
     return this.modelOptions().some((m) => m.startsWith(prefix));
   }
 
-  /** True when the filtered base list is empty. The
-   *  template renders a "no results" hint next to
-   *  the select when this is `true`. The select
-   *  itself is left enabled (the user can still
-   *  pick Inherit / Custom), and the draft is not
-   *  auto-rewritten. */
+  /** True when the filtered base list is empty. */
   modelOptionsEmpty(): boolean {
     return this.filteredModelGroups().length === 0;
   }
@@ -2191,126 +2344,6 @@ export class AppComponent implements OnInit, OnDestroy {
    *  duplicates are preserved verbatim. */
   fallbackModels(): string[] {
     return this.editDraft()?.fallback_models ?? [];
-  }
-
-  onFallbackSearchInput(value: string): void {
-    this.fallbackSearchTerm.set(value);
-  }
-
-  /** The fallback picker reads the same catalog rows as the primary
-   *  picker (no parallel catalog). */
-  filteredFallbackGroups(): ModelGroup[] {
-    return this.filterModelGroups(this.modelGroups(), this.fallbackSearchTerm());
-  }
-
-  fallbackOptionsEmpty(): boolean {
-    return this.filteredFallbackGroups().length === 0;
-  }
-
-  /** Base of the fallback picker's current selection. Empty when nothing
-   *  is selected, the base is gone, or a chosen variant is no longer in the
-   *  catalog. The last case must not fall back to the base: the stale
-   *  selector is invalid, not a new default choice. */
-  selectedFallbackBase(): string {
-    const selection = this.fallbackSelection();
-    if (!selection) return "";
-    const base = this.modelBaseOf(selection);
-    const group = this.modelGroups().find((candidate) => candidate.base === base);
-    if (!group) return "";
-    if (selection !== base && !group.variants.includes(selection)) return "";
-    return base;
-  }
-
-  fallbackVariantOptions(): string[] {
-    const base = this.selectedFallbackBase();
-    if (!base) return [];
-    const group = this.modelGroups().find((candidate) => candidate.base === base);
-    return group ? [...group.variants] : [];
-  }
-
-  /** Value of the fallback variant selector. A chosen variant keeps its
-   *  exact selector even if a catalog refresh removed it; the Add guard
-   *  then rejects it instead of silently degrading to the base. */
-  fallbackVariantSelection(): string {
-    const base = this.selectedFallbackBase();
-    if (!base) return "";
-    const selection = this.fallbackSelection();
-    if (!selection) return base;
-    if (selection === base || selection.startsWith(`${base}#`)) return selection;
-    return base;
-  }
-
-  /** Common Add condition for the template and the handler. The base
-   *  must be visible in the current filtered list, and the selection must
-   *  be either that base (the default chosen explicitly) or a variant the
-   *  current catalog still offers for it. A stale variant is invalid, not
-   *  a reason to write the base. */
-  fallbackSelectionValid(): boolean {
-    const base = this.selectedFallbackBase();
-    if (!base) return false;
-    if (!this.filteredFallbackGroups().some((group) => group.base === base)) return false;
-    const selection = this.fallbackSelection();
-    if (selection === base) return true;
-    const group = this.modelGroups().find((candidate) => candidate.base === base);
-    return Boolean(group?.variants.includes(selection));
-  }
-
-  onFallbackSelectChange(value: string): void {
-    this.fallbackSelection.set(value);
-  }
-
-  onFallbackVariantChange(value: string): void {
-    const base = this.selectedFallbackBase();
-    if (!base) return;
-    if (value === base || this.fallbackVariantOptions().includes(value)) {
-      this.fallbackSelection.set(value);
-    }
-  }
-
-  /** Append the selected base or variant to the fallback list. Appending
-   *  never reorders existing entries and never rewrites an existing value;
-   *  an exact duplicate of an entry already in the list is ignored. */
-  addSelectedFallback(): void {
-    if (!this.editorMutationAllowed()) return;
-    if (!this.fallbackSelectionValid()) return;
-    this.addFallbackValue(this.fallbackSelection());
-  }
-
-  onFallbackCustomInput(value: string): void {
-    this.fallbackCustomInput.set(value);
-  }
-
-  /** Append a manually typed fallback selector. Empty input is a no-op;
-   *  the value is otherwise preserved verbatim (the backend validates the
-   *  selector grammar at save time). */
-  addManualFallback(): void {
-    if (!this.editorMutationAllowed()) return;
-    const value = this.fallbackCustomInput().trim();
-    if (!value) return;
-    this.addFallbackValue(value);
-    this.fallbackCustomInput.set("");
-  }
-
-  private addFallbackValue(value: string): void {
-    const draft = this.editDraft();
-    if (!draft) return;
-    const current = draft.fallback_models ?? [];
-    if (current.includes(value)) return;
-    this.editDraft.set({ ...draft, fallback_models: [...current, value] });
-  }
-
-  /** Remove exactly one fallback row by index. Works for catalogued,
-   *  uncatalogued, variant, and duplicate entries alike; removing the last
-   *  row leaves an empty list (zero fallbacks is allowed). */
-  removeFallback(index: number): void {
-    if (!this.editorMutationAllowed()) return;
-    const draft = this.editDraft();
-    if (!draft) return;
-    const current = draft.fallback_models ?? [];
-    if (index < 0 || index >= current.length) return;
-    const next = current.slice();
-    next.splice(index, 1);
-    this.editDraft.set({ ...draft, fallback_models: next });
   }
 
   /** Editor title. The "New agent" arm fires when
@@ -2531,10 +2564,7 @@ export class AppComponent implements OnInit, OnDestroy {
     this.editError.set(null);
     this.modelSearchTerm.set("");
     this.modelCustomInput.set("");
-    this.modelCustomActive = false;
-    this.fallbackSearchTerm.set("");
-    this.fallbackSelection.set("");
-    this.fallbackCustomInput.set("");
+    this.modelSelection.set("");
   }
 
   /** Sync the editor <dialog> open/close state with the
@@ -3026,6 +3056,8 @@ export class AppComponent implements OnInit, OnDestroy {
    *  otherwise slip through). */
   async cancelActiveJob(): Promise<void> {
     if (this.cancelInflight()) return;
+    if (this.reloadRequired() !== null) return;
+    if (!this.streamHealthy()) return;
     if (!this.isJobRunning()) return;
     const jobId = this.activeJobId();
     if (!jobId) return;
@@ -3052,6 +3084,10 @@ export class AppComponent implements OnInit, OnDestroy {
     } catch (e) {
       if (myGen !== this.generation) return;
       if (myConn !== this.connectionGeneration) return;
+      if (isWebInstanceChangedError(e)) {
+        this.markReloadRequired(this.toMessage(e));
+        return;
+      }
       // Surface the cancel rejection on the Job
       // panel's error stream (not `editError` —
       // cancel is a registry-global action that
@@ -3068,7 +3104,7 @@ export class AppComponent implements OnInit, OnDestroy {
     }
   }
 
-  /** Refresh the right-hand panel by re-issuing
+  /** Refresh the operation state by re-issuing
    *  `op_current`. The registry's latest snapshot is the
    *  recovery fallback for any missed event; the user
    *  can hit this button explicitly when a panel looks
@@ -3086,6 +3122,8 @@ export class AppComponent implements OnInit, OnDestroy {
    *  valid `op_current` (Retry path). */
   async refreshJobStatus(): Promise<void> {
     if (this.statusInflight()) return;
+    if (this.reloadRequired() !== null) return;
+    if (!this.streamHealthy()) return;
     this.statusInflight.set(true);
     const myGen = this.generation;
     const myConn = this.connectionGeneration;
@@ -3096,6 +3134,10 @@ export class AppComponent implements OnInit, OnDestroy {
     } catch (e) {
       if (myGen !== this.generation) return;
       if (myConn !== this.connectionGeneration) return;
+      if (isWebInstanceChangedError(e)) {
+        this.markReloadRequired(this.toMessage(e));
+        return;
+      }
       this.jobError.set(this.toOperationMessage(e));
     } finally {
       if (myGen === this.generation && myConn === this.connectionGeneration) {
@@ -3170,6 +3212,10 @@ export class AppComponent implements OnInit, OnDestroy {
     } catch (e) {
       if (myGen !== this.generation) return;
       if (myConn !== this.connectionGeneration) return;
+      if (isWebInstanceChangedError(e)) {
+        this.markReloadRequired(this.toMessage(e));
+        return;
+      }
       // Surface the start rejection on the Job
       // panel. The editor's `editError` is reserved
       // for editor-scoped failures; the registry
@@ -3214,6 +3260,7 @@ export class AppComponent implements OnInit, OnDestroy {
     myConn: number,
   ): Promise<void> {
     if (myGen !== this.generation || myConn !== this.connectionGeneration) return;
+    if (this.reloadRequired() !== null) return;
     if (this.recoveryPending === 0) this.recoveryWasReady = this.mutationsEnabled();
     this.recoveryPending += 1;
     this.mutationsEnabled.set(false);
@@ -3229,6 +3276,10 @@ export class AppComponent implements OnInit, OnDestroy {
       this.applyCurrentView(view, myGen, myConn);
     } catch (e) {
       if (myGen !== this.generation || myConn !== this.connectionGeneration) return;
+      if (isWebInstanceChangedError(e)) {
+        this.markReloadRequired(this.toMessage(e));
+        return;
+      }
       this.handleConnectionFailure(this.toMessage(e));
     } finally {
       if (myGen === this.generation && myConn === this.connectionGeneration) {
@@ -3442,6 +3493,20 @@ export class AppComponent implements OnInit, OnDestroy {
 
   currentJob(): JobSnapshot | null {
     return this.currentView()?.job ?? null;
+  }
+
+  /** Terminal job failure detail, shown only when the
+   *  latest operation actually failed with an error. */
+  jobFailureError(): string | null {
+    const job = this.currentJob();
+    return job?.finish === "failed" ? job.error : null;
+  }
+
+  /** Retry is offered only while the connection is in an
+   *  error state that the user can actually recover from;
+   *  a reload-required instance cannot be retried. */
+  connectionRetryAvailable(): boolean {
+    return this.reloadRequired() === null && this.connectionError() !== null;
   }
 
   /** Returns true while a job is in flight (the registry
