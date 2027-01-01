@@ -32,14 +32,18 @@
 //! Ownership
 //! ---------
 //!
-//! - `State.installed_skills` maps `<skill-dir-name>` to a record with
-//!   `tree_hash` (deterministic whole-tree SHA-256, see `compute_tree_hash`)
-//!   and `skill_name` (the verified identity string from `SKILL.md`).
-//! - The field is `#[serde(default)]` so older `state.json` files (which
-//!   lack the key) load cleanly into the default empty map. This preserves
-//!   the existing per-machine state compatibility contract.
-//! - Ownership is intentionally per-target: there is only one OpenCode
-//!   global skills directory; Pi does not consume the same skill format.
+//! - The legacy `State.installed_skills` map belongs to the built-in
+//!   OpenCode destination (`Paths.skills_dir`) and keeps older
+//!   `state.json` history valid without migration. It maps
+//!   `<skill-dir-name>` to a record with `tree_hash` (deterministic
+//!   whole-tree SHA-256, see `compute_tree_hash`) and `skill_name` (the
+//!   verified `SKILL.md` identity).
+//! - Custom configured skills destinations use
+//!   `State.installed_skills_by_destination`, keyed by stable lexical
+//!   destination path. They never read or mutate the legacy map, and a
+//!   destination update never transfers ownership to a new path.
+//! - Both fields are `#[serde(default)]` so older `state.json` files load
+//!   cleanly into empty maps, preserving per-machine state compatibility.
 //!
 //! Plan
 //! ----
@@ -54,19 +58,16 @@
 //! ------------
 //!
 //! All staging (`Install`/`Update`) and backup (`Update`/`Remove`)
-//! directories are created under a sibling of `Paths.skills_dir`
-//! inside the opencode config root, e.g.
-//! `<xdg|home>/.config/opencode/.agenthd-staging.<pid>.<n>` and
-//! `<xdg|home>/.config/opencode/.agenthd-backup.<pid>.<n>`. The
-//! prefix `.agenthd-` scopes the temp directories to this tool so
-//! other tools sharing the opencode config root can identify and
-//! ignore them. OpenCode's skills scanner walks the entire
-//! `skills_dir` subtree looking for `SKILL.md` files at any depth;
-//! keeping scratch directories OUTSIDE that subtree ensures a
-//! half-staged tree or a retained backup cannot be discovered as a
-//! misformed or stale skill. `scratch_root` fails closed when
-//! `target.parent().parent()` cannot be derived (e.g. a target
-//! directly under the filesystem root).
+//! directories are created in the parent of the specific destination
+//! root (a sibling of `<destination>/<name>/`), e.g.
+//! `<dest-parent>/.agenthd-staging.<pid>.<n>` and
+//! `<dest-parent>/.agenthd-backup.<pid>.<n>`. The prefix `.agenthd-`
+//! scopes the temp directories to this tool. For the built-in OpenCode
+//! destination this is the opencode config root, keeping scratch
+//! directories OUTSIDE the scanned `skills` subtree. Each destination
+//! stages/cleans only within its own derived scratch parent.
+//! `scratch_root` fails closed when the parent/grandparent cannot be
+//! derived or would be the filesystem root.
 //!
 //! Apply
 //! -----
@@ -147,7 +148,12 @@
 //! Internal helpers stay `pub(super)` or private so the only caller
 //! surface is `plan` + `apply` plus the type re-exports.
 
-use super::{sha256_hex, write_state, Paths, State};
+use super::{
+    default_skill_destination, ensure_skill_destination_registered, load_settings,
+    load_skill_destinations, lock_state_manifest, sha256_hex, validate_checkout_path,
+    validate_skill_destination_with_agents, write_state, write_state_locked, Paths, SkillDestination,
+    State,
+};
 use crate::operation::{run_cancel_checked, CancelToken, Finish, OperationReport, Progress};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -164,6 +170,7 @@ use std::path::{Component, Path, PathBuf};
 /// on `action`.
 #[derive(Debug, Clone)]
 pub struct SkillPlanItem {
+    pub destination: SkillDestination,
     pub name: String,
     pub action: SkillAction,
     /// Verified identity parsed from the source `SKILL.md` `name:`
@@ -247,6 +254,30 @@ pub struct SkillOutcome {
     pub action: String,
     pub detail: String,
     pub ok: bool,
+    /// True only for a real SkillAction::Conflict refusal; `action` remains
+    /// `"skipped"` for compatibility and `detail` stays human-readable.
+    pub conflict: bool,
+}
+
+/// Outcome wrapper for destination-aware applies. The same skill name
+/// can be planned into two destinations independently, so the
+/// destination is carried alongside the per-skill outcome.
+#[derive(Debug, Clone)]
+pub struct SkillDestinationOutcome {
+    pub destination: SkillDestination,
+    pub outcome: SkillOutcome,
+}
+
+/// One owned skill removal explicitly selected from a Skills result and
+/// confirmed by the user. `target_hash` and `owned_hash` are the hashes
+/// the plan exposed for the owned target; confirmation re-plans and
+/// refuses the row if it is no longer a `Remove` candidate, the source
+/// reappeared, ownership is no longer recorded, or either hash changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillRemovalSelection {
+    pub name: String,
+    pub target_hash: String,
+    pub owned_hash: String,
 }
 
 // ---- Name validation --------------------------------------------------------
@@ -289,10 +320,13 @@ fn derived_source_path(paths: &Paths, name: &str) -> std::result::Result<PathBuf
     Ok(checkout_root.join("skills").join(name))
 }
 
-/// Derive `<skills_dir>/<name>`.
-fn derived_target_path(paths: &Paths, name: &str) -> std::result::Result<PathBuf, String> {
+/// Derive `<destination>/<name>`.
+fn derived_target_path(
+    destination_path: &Path,
+    name: &str,
+) -> std::result::Result<PathBuf, String> {
     validate_skill_name(name)?;
-    Ok(paths.skills_dir.join(name))
+    Ok(destination_path.join(name))
 }
 
 // ---- Internal helpers --------------------------------------------------------
@@ -520,9 +554,37 @@ fn inspect_destination(target: &Path) -> DestinationState {
     }
 }
 
-/// Build the read-only sync plan.
+/// Build the read-only sync plan for the legacy built-in OpenCode
+/// destination (`Paths.skills_dir`). This is the CLI/TUI legacy entry
+/// point: it never reads or redirects to configured skills
+/// destinations and keeps using `State.installed_skills`.
 pub fn plan(paths: &Paths, state: &State) -> Result<Vec<SkillPlanItem>> {
+    let destination = default_skill_destination(paths);
+    validate_skill_destination_with_agents(paths, &destination)?;
+    plan_for_destination_inner(paths, state, &destination)
+}
+
+/// Build the read-only sync plan for one currently registered skills
+/// destination. Ownership, target reads, and rows are scoped strictly
+/// to the normalized destination path; other destinations are never
+/// inspected or modified.
+pub fn plan_for_destination(
+    paths: &Paths,
+    state: &State,
+    destination: &SkillDestination,
+) -> Result<Vec<SkillPlanItem>> {
+    ensure_skill_destination_registered(paths, destination)?;
+    plan_for_destination_inner(paths, state, destination)
+}
+
+fn plan_for_destination_inner(
+    paths: &Paths,
+    state: &State,
+    destination: &SkillDestination,
+) -> Result<Vec<SkillPlanItem>> {
     let source_skills = read_source_skills(paths)?;
+    let destination_path = destination.path_buf();
+    let owned_map = state.installed_skills_for_destination(paths, &destination_path);
     let mut names: BTreeSet<String> = BTreeSet::new();
     for n in source_skills.keys() {
         validate_skill_name(n)
@@ -530,7 +592,7 @@ pub fn plan(paths: &Paths, state: &State) -> Result<Vec<SkillPlanItem>> {
             .with_context(|| format!("refusing source skill name `{n}` from checkout"))?;
         names.insert(n.clone());
     }
-    for n in state.installed_skills.keys() {
+    for n in owned_map.keys() {
         validate_skill_name(n)
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("refusing manifest skill name `{n}`"))?;
@@ -540,29 +602,83 @@ pub fn plan(paths: &Paths, state: &State) -> Result<Vec<SkillPlanItem>> {
     let mut items = Vec::new();
     for name in names {
         let source = source_skills.get(&name);
-        let owned = state.installed_skills.get(&name).cloned();
-        let target_path = derived_target_path(paths, &name)
+        let owned = owned_map.get(&name).cloned();
+        let target_path = derived_target_path(&destination_path, &name)
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("refusing manifest target name `{name}`"))?;
-        let destination = inspect_destination(&target_path);
+        let destination_state = inspect_destination(&target_path);
         items.push(classify(
             paths,
+            destination,
             &name,
             source,
             owned.as_ref(),
-            destination,
+            destination_state,
             target_path,
         ));
     }
     Ok(items)
 }
 
+/// Plan exactly one canonical skill for one currently registered
+/// skills destination. The selector must be one normal directory
+/// component and source-present in the configured checkout.
+pub fn plan_for_destination_skill(
+    paths: &Paths,
+    state: &State,
+    destination: &SkillDestination,
+    name: &str,
+) -> Result<SkillPlanItem> {
+    validate_skill_name(name)
+        .map_err(|e| anyhow!("skill scope `{name}` must be a plain skill directory name: {e}"))?;
+    let item = plan_for_destination(paths, state, destination)?
+        .into_iter()
+        .find(|item| item.name == name)
+        .ok_or_else(|| anyhow!("skill `{name}` is not in the canonical skills plan"))?;
+    if item.source_tree_hash.is_none() || item.skill_name.is_none() {
+        bail!("skill `{name}` is not present in the configured checkout's skills source");
+    }
+    Ok(item)
+}
+
+/// Plan all currently registered skills destinations. A missing or
+/// empty list produces an empty plan; there is no implicit destination.
+pub fn plan_all_destinations(paths: &Paths, state: &State) -> Result<Vec<SkillPlanItem>> {
+    let destinations = load_skill_destinations(paths)?;
+    let mut items = Vec::new();
+    for destination in &destinations {
+        items.extend(plan_for_destination_inner(paths, state, destination)?);
+    }
+    Ok(items)
+}
+
+/// Plan exactly one canonical skill by directory name for the legacy
+/// built-in OpenCode destination. The selector must be one normal
+/// directory component and must appear as a source-present row in the
+/// freshly computed canonical skills plan; missing, malformed,
+/// manifest-only (`Remove`/`Ghost`/`PreserveModified`), and traversal
+/// names fail closed before any write.
+pub fn plan_for_skill(paths: &Paths, state: &State, name: &str) -> Result<SkillPlanItem> {
+    validate_skill_name(name)
+        .map_err(|e| anyhow!("skill scope `{name}` must be a plain skill directory name: {e}"))?;
+    let item = plan(paths, state)?
+        .into_iter()
+        .find(|item| item.name == name)
+        .ok_or_else(|| anyhow!("skill `{name}` is not in the canonical skills plan"))?;
+    if item.source_tree_hash.is_none() || item.skill_name.is_none() {
+        bail!("skill `{name}` is not present in the configured checkout's skills source");
+    }
+    Ok(item)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn classify(
     paths: &Paths,
+    destination: &SkillDestination,
     name: &str,
     source: Option<&SourceSkill>,
     owned: Option<&OwnedSkill>,
-    destination: DestinationState,
+    destination_state: DestinationState,
     target_path: PathBuf,
 ) -> SkillPlanItem {
     // Derive the source path from the checkout root so the plan
@@ -577,11 +693,11 @@ fn classify(
     let source_tree_hash = source.map(|s| s.tree_hash.clone());
     let skill_name = source.map(|s| s.skill_name.clone());
     let owned_tree_hash = owned.map(|o| o.tree_hash.clone());
-    let target_tree_hash = match &destination {
+    let target_tree_hash = match &destination_state {
         DestinationState::Present { tree_hash } => Some(tree_hash.clone()),
         _ => None,
     };
-    let action = match (source, owned, &destination) {
+    let action = match (source, owned, &destination_state) {
         (Some(_), _, DestinationState::NotRegular { .. }) => SkillAction::Conflict,
         (Some(_), None, DestinationState::Absent) => SkillAction::Install,
         (Some(src), None, DestinationState::Present { tree_hash }) => {
@@ -613,6 +729,7 @@ fn classify(
         (None, None, _) => SkillAction::Conflict,
     };
     SkillPlanItem {
+        destination: destination.clone(),
         name: name.to_string(),
         action,
         skill_name,
@@ -643,11 +760,40 @@ pub fn apply(
     let mut outcomes = Vec::new();
     let original_state = state.clone();
     for item in items {
-        outcomes.push(apply_one(paths, &mut state, item));
+        outcomes.push(apply_one(paths, &mut state, item, false));
     }
     // Manifest persistence is scoped to actual changes so a
     // fully failed apply pass does not rewrite `state.json` with
     // an unchanged value.
+    if state != original_state {
+        write_state(&paths.state_file, &state)?;
+    }
+    Ok((state, outcomes))
+}
+
+/// Apply a plan produced for configured skills destinations. Every
+/// item's destination must still be exactly registered (same name and
+/// persisted path text) and pass live validation before any write;
+/// ownership is read and updated per destination path.
+pub fn apply_configured(
+    paths: &Paths,
+    mut state: State,
+    items: Vec<SkillPlanItem>,
+) -> Result<(State, Vec<SkillDestinationOutcome>)> {
+    require_skills_source(paths)?;
+    for item in &items {
+        prevalidate_configured_item(paths, item)?;
+    }
+    let mut outcomes = Vec::new();
+    let original_state = state.clone();
+    for item in items {
+        let destination = item.destination.clone();
+        let outcome = apply_one(paths, &mut state, item, true);
+        outcomes.push(SkillDestinationOutcome {
+            destination,
+            outcome,
+        });
+    }
     if state != original_state {
         write_state(&paths.state_file, &state)?;
     }
@@ -710,7 +856,7 @@ pub fn apply_controlled(
                 error: Some("cancelled before row".to_string()),
             };
         }
-        let outcome = apply_one(paths, &mut state, item);
+        let outcome = apply_one(paths, &mut state, item, false);
         outcomes.push(outcome);
         if state != last_persisted {
             if let Err(e) = write_state(&paths.state_file, &state) {
@@ -737,6 +883,476 @@ pub fn apply_controlled(
         partial: (state, outcomes),
         error: None,
     }
+}
+
+/// Destination-aware controlled apply. Mirrors [`apply_controlled`] but
+/// revalidates each row's destination registration and live path before
+/// mutation, and returns outcomes paired with their destination.
+pub fn apply_configured_controlled(
+    paths: &Paths,
+    mut state: State,
+    items: Vec<SkillPlanItem>,
+    token: &CancelToken,
+    sink: &mut dyn FnMut(Progress),
+) -> OperationReport<(State, Vec<SkillDestinationOutcome>)> {
+    if let Err(e) = require_skills_source(paths) {
+        return OperationReport {
+            finish: Finish::Failed,
+            partial: (state, Vec::new()),
+            error: Some(e.to_string()),
+        };
+    }
+    for item in &items {
+        if let Err(e) = prevalidate_configured_item(paths, item) {
+            return OperationReport {
+                finish: Finish::Failed,
+                partial: (state, Vec::new()),
+                error: Some(e.to_string()),
+            };
+        }
+    }
+    let total = items.len();
+    let mut outcomes = Vec::new();
+    let mut last_persisted = state.clone();
+    for (idx, item) in items.into_iter().enumerate() {
+        if run_cancel_checked(
+            token,
+            sink,
+            Progress {
+                stage: "skills: row",
+                item: Some(item.name.clone()),
+                processed: idx,
+                total: Some(total),
+            },
+        ) {
+            return OperationReport {
+                finish: Finish::Cancelled,
+                partial: (state, outcomes),
+                error: Some("cancelled before row".to_string()),
+            };
+        }
+        if let Err(e) = prevalidate_configured_item(paths, &item) {
+            return OperationReport {
+                finish: Finish::Failed,
+                partial: (state, outcomes),
+                error: Some(e.to_string()),
+            };
+        }
+        let destination = item.destination.clone();
+        let outcome = apply_one(paths, &mut state, item, true);
+        outcomes.push(SkillDestinationOutcome {
+            destination,
+            outcome,
+        });
+        if state != last_persisted {
+            if let Err(e) = write_state(&paths.state_file, &state) {
+                return OperationReport {
+                    finish: Finish::Failed,
+                    partial: (state, outcomes),
+                    error: Some(format!(
+                        "skills manifest write failed after row; manifest may have changed and was not saved: {}",
+                        e
+                    )),
+                };
+            }
+            last_persisted = state.clone();
+        }
+    }
+    sink(Progress {
+        stage: "skills: row",
+        item: None,
+        processed: total,
+        total: Some(total),
+    });
+    OperationReport {
+        finish: Finish::Completed,
+        partial: (state, outcomes),
+        error: None,
+    }
+}
+
+fn require_checkout_binding(
+    paths: &Paths,
+    expected_checkout_path: &str,
+) -> std::result::Result<(), String> {
+    if expected_checkout_path.trim().is_empty() {
+        return Err(
+            "removal evidence is missing checkout_path; refresh Skills before confirming removals"
+                .to_string(),
+        );
+    }
+    let settings = load_settings(&paths.settings_file)
+        .map_err(|e| format!("read settings: {e}"))?
+        .ok_or_else(|| {
+            "settings.json has no checkout_path configured; refresh Skills before confirming removals"
+                .to_string()
+        })?;
+    let current = PathBuf::from(&settings.checkout_path);
+    validate_checkout_path(&current)
+        .map_err(|e| format!("configured checkout `{}` is unusable: {e}", current.display()))?;
+    if current != Path::new(expected_checkout_path) {
+        return Err(format!(
+            "configured checkout changed from `{expected_checkout_path}` to `{}`; refresh Skills before confirming removals",
+            current.display()
+        ));
+    }
+    let source_checkout = paths.canonical_dir.parent().ok_or_else(|| {
+        format!(
+            "canonical source `{}` has no parent directory",
+            paths.canonical_dir.display()
+        )
+    })?;
+    if source_checkout != current.as_path() {
+        return Err(format!(
+            "skills source `{}` does not match configured checkout `{}`; refresh Skills before confirming removals",
+            paths.canonical_dir.display(),
+            current.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve explicitly selected skill removals with cooperative
+/// cancellation.
+///
+/// This is the only path that deletes a `Remove` target from the GUI
+/// Skills flow. Every selected row is revalidated against the exact
+/// checkout binding, registered destination, persisted ownership
+/// manifest, live source absence, and a fresh plan for the bound
+/// destination before `apply_one` removes it. The persisted manifest
+/// is re-read under the in-process state-manifest lock before each
+/// mutation; drift aborts without overwriting the external change.
+/// Any mismatch, manipulated name, duplicate selection, stale
+/// evidence, or unregistered destination is refused and leaves the
+/// target, state, and unselected skills untouched. Successful rows
+/// persist immediately (per-row partials without rollback).
+pub fn apply_skill_removals_controlled(
+    paths: &Paths,
+    mut state: State,
+    checkout_path: &str,
+    destination: &SkillDestination,
+    selections: Vec<SkillRemovalSelection>,
+    token: &CancelToken,
+    sink: &mut dyn FnMut(Progress),
+) -> OperationReport<(State, Vec<SkillDestinationOutcome>)> {
+    if selections.is_empty() {
+        return OperationReport {
+            finish: Finish::Failed,
+            partial: (state, Vec::new()),
+            error: Some(
+                "no skill removals selected; select at least one removal from the Skills result"
+                    .to_string(),
+            ),
+        };
+    }
+    let mut seen = BTreeSet::new();
+    for selection in &selections {
+        if let Err(detail) = validate_skill_name(&selection.name) {
+            return OperationReport {
+                finish: Finish::Failed,
+                partial: (state, Vec::new()),
+                error: Some(format!(
+                    "refusing to remove `{}`: {detail}",
+                    selection.name
+                )),
+            };
+        }
+        if !seen.insert(selection.name.clone()) {
+            return OperationReport {
+                finish: Finish::Failed,
+                partial: (state, Vec::new()),
+                error: Some(format!(
+                    "duplicate removal selection for `{}`",
+                    selection.name
+                )),
+            };
+        }
+        if selection.target_hash.trim().is_empty() || selection.owned_hash.trim().is_empty() {
+            return OperationReport {
+                finish: Finish::Failed,
+                partial: (state, Vec::new()),
+                error: Some(format!(
+                    "removal evidence for `{}` is incomplete; refresh Skills before confirming",
+                    selection.name
+                )),
+            };
+        }
+    }
+    if let Err(detail) = require_checkout_binding(paths, checkout_path) {
+        return OperationReport {
+            finish: Finish::Failed,
+            partial: (state, Vec::new()),
+            error: Some(detail),
+        };
+    }
+    if let Err(e) = require_skills_source(paths) {
+        return OperationReport {
+            finish: Finish::Failed,
+            partial: (state, Vec::new()),
+            error: Some(e.to_string()),
+        };
+    }
+    if let Err(e) = ensure_skill_destination_registered(paths, destination) {
+        return OperationReport {
+            finish: Finish::Failed,
+            partial: (state, Vec::new()),
+            error: Some(e.to_string()),
+        };
+    }
+    let destination_path = destination.path_buf();
+    let total = selections.len();
+    let mut outcomes = Vec::new();
+    let mut last_persisted = state.clone();
+    for (idx, selection) in selections.into_iter().enumerate() {
+        if run_cancel_checked(
+            token,
+            sink,
+            Progress {
+                stage: "skills: removal",
+                item: Some(selection.name.clone()),
+                processed: idx,
+                total: Some(total),
+            },
+        ) {
+            return OperationReport {
+                finish: Finish::Cancelled,
+                partial: (state, outcomes),
+                error: Some("cancelled before removal row".to_string()),
+            };
+        }
+        let error_outcome = |detail: String| SkillDestinationOutcome {
+            destination: destination.clone(),
+            outcome: SkillOutcome {
+                name: selection.name.clone(),
+                action: "error".to_string(),
+                detail,
+                conflict: false,
+                ok: false,
+            },
+        };
+        let _manifest_guard = lock_state_manifest();
+        if let Err(detail) = require_checkout_binding(paths, checkout_path) {
+            return OperationReport {
+                finish: Finish::Failed,
+                partial: (state, outcomes),
+                error: Some(detail),
+            };
+        }
+        if let Err(e) = ensure_skill_destination_registered(paths, destination) {
+            return OperationReport {
+                finish: Finish::Failed,
+                partial: (state, outcomes),
+                error: Some(e.to_string()),
+            };
+        }
+        let persisted = match State::load(&paths.state_file) {
+            Ok(persisted) => persisted,
+            Err(e) => {
+                return OperationReport {
+                    finish: Finish::Failed,
+                    partial: (state, outcomes),
+                    error: Some(format!("skills manifest revalidation failed: {e}")),
+                };
+            }
+        };
+        if persisted != state {
+            return OperationReport {
+                finish: Finish::Failed,
+                partial: (persisted, outcomes),
+                error: Some(
+                    "skills manifest changed on disk since confirmation; refresh Skills before confirming removals"
+                        .to_string(),
+                ),
+            };
+        }
+        let plan = match plan_for_destination(paths, &state, destination) {
+            Ok(plan) => plan,
+            Err(e) => {
+                outcomes.push(error_outcome(format!(
+                    "cannot revalidate skill removal plan: {e}"
+                )));
+                continue;
+            }
+        };
+        let Some(item) = plan.into_iter().find(|item| item.name == selection.name) else {
+            outcomes.push(error_outcome(format!(
+                "`{}` is not in the current skills plan; refresh before confirming removals",
+                selection.name
+            )));
+            continue;
+        };
+        if item.action != SkillAction::Remove {
+            outcomes.push(error_outcome(format!(
+                "{} is no longer a removal candidate ({}); refresh before confirming removals",
+                item.target_path.display(),
+                item.action.label()
+            )));
+            continue;
+        }
+        if item.source_tree_hash.is_some() || item.skill_name.is_some() {
+            outcomes.push(error_outcome(format!(
+                "{} source is still present; refresh before confirming removals",
+                item.source_path.display()
+            )));
+            continue;
+        }
+        let expected_source = match derived_source_path(paths, &selection.name) {
+            Ok(path) => path,
+            Err(detail) => {
+                outcomes.push(error_outcome(detail));
+                continue;
+            }
+        };
+        let expected_target = match derived_target_path(&destination_path, &selection.name) {
+            Ok(path) => path,
+            Err(detail) => {
+                outcomes.push(error_outcome(detail));
+                continue;
+            }
+        };
+        if item.source_path != expected_source || item.target_path != expected_target {
+            outcomes.push(error_outcome(format!(
+                "refusing to remove `{}`: planned path escaped the bound destination or source",
+                selection.name
+            )));
+            continue;
+        }
+        let owned = state.owned_skill(paths, &destination_path, &selection.name);
+        if item.owned_tree_hash.as_deref() != Some(selection.owned_hash.as_str())
+            || owned.as_ref().map(|entry| entry.tree_hash.as_str())
+                != Some(selection.owned_hash.as_str())
+        {
+            outcomes.push(error_outcome(format!(
+                "{} ownership changed since confirmation; refresh Skills before confirming removals",
+                item.target_path.display()
+            )));
+            continue;
+        }
+        if item.target_tree_hash.as_deref() != Some(selection.target_hash.as_str()) {
+            outcomes.push(error_outcome(format!(
+                "{} changed since confirmation; refresh Skills before confirming removals",
+                item.target_path.display()
+            )));
+            continue;
+        }
+        let persisted_before_apply = match State::load(&paths.state_file) {
+            Ok(persisted) => persisted,
+            Err(e) => {
+                return OperationReport {
+                    finish: Finish::Failed,
+                    partial: (state, outcomes),
+                    error: Some(format!("skills manifest revalidation failed: {e}")),
+                };
+            }
+        };
+        if persisted_before_apply != state {
+            return OperationReport {
+                finish: Finish::Failed,
+                partial: (persisted_before_apply, outcomes),
+                error: Some(
+                    "skills manifest changed on disk since confirmation; refresh Skills before confirming removals"
+                        .to_string(),
+                ),
+            };
+        }
+        let outcome = apply_one(paths, &mut state, item, true);
+        outcomes.push(SkillDestinationOutcome {
+            destination: destination.clone(),
+            outcome,
+        });
+        if state != last_persisted {
+            match State::load(&paths.state_file) {
+                Ok(persisted_now) if persisted_now == last_persisted => {}
+                Ok(persisted_now) => {
+                    return OperationReport {
+                        finish: Finish::Failed,
+                        partial: (persisted_now, outcomes),
+                        error: Some(format!(
+                            "skills manifest changed on disk during removal of `{}`; refresh Skills before confirming removals",
+                            selection.name
+                        )),
+                    };
+                }
+                Err(e) => {
+                    return OperationReport {
+                        finish: Finish::Failed,
+                        partial: (state, outcomes),
+                        error: Some(format!(
+                            "skills manifest revalidation failed after removing `{}`: {e}",
+                            selection.name
+                        )),
+                    };
+                }
+            }
+            if let Err(e) = write_state_locked(&paths.state_file, &state) {
+                return OperationReport {
+                    finish: Finish::Failed,
+                    partial: (state, outcomes),
+                    error: Some(format!(
+                        "skills manifest write failed after removing `{}`; manifest may have changed and was not saved: {}",
+                        selection.name, e
+                    )),
+                };
+            }
+            last_persisted = state.clone();
+        }
+    }
+    match State::load(&paths.state_file) {
+        Ok(persisted) if persisted == last_persisted => {}
+        Ok(persisted) => {
+            return OperationReport {
+                finish: Finish::Failed,
+                partial: (persisted, outcomes),
+                error: Some(
+                    "skills manifest changed on disk since confirmation; refresh Skills before confirming removals"
+                        .to_string(),
+                ),
+            };
+        }
+        Err(e) => {
+            return OperationReport {
+                finish: Finish::Failed,
+                partial: (state, outcomes),
+                error: Some(format!("skills manifest revalidation failed: {e}")),
+            };
+        }
+    }
+    sink(Progress {
+        stage: "skills: removal",
+        item: None,
+        processed: total,
+        total: Some(total),
+    });
+    OperationReport {
+        finish: Finish::Completed,
+        partial: (state, outcomes),
+        error: None,
+    }
+}
+
+fn prevalidate_configured_item(paths: &Paths, item: &SkillPlanItem) -> Result<()> {
+    ensure_skill_destination_registered(paths, &item.destination)?;
+    validate_skill_name(&item.name)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("refusing plan name `{}`", item.name))?;
+    let expected_source = derived_source_path(paths, &item.name).map_err(anyhow::Error::msg)?;
+    if item.source_path != expected_source {
+        bail!(
+            "plan source path `{}` does not match derived `{}`; refusing crafted path",
+            item.source_path.display(),
+            expected_source.display()
+        );
+    }
+    let expected_target =
+        derived_target_path(&item.destination.path_buf(), &item.name).map_err(anyhow::Error::msg)?;
+    if item.target_path != expected_target {
+        bail!(
+            "plan target path `{}` does not match derived `{}`; refusing crafted path",
+            item.target_path.display(),
+            expected_target.display()
+        );
+    }
+    Ok(())
 }
 
 /// Result of per-item source-side revalidation. `Present` carries
@@ -823,8 +1439,14 @@ fn revalidate_target(target_path: &Path) -> TargetLive {
     }
 }
 
-fn apply_one(paths: &Paths, state: &mut State, item: SkillPlanItem) -> SkillOutcome {
+fn apply_one(
+    paths: &Paths,
+    state: &mut State,
+    item: SkillPlanItem,
+    configured: bool,
+) -> SkillOutcome {
     let SkillPlanItem {
+        destination,
         name,
         action,
         skill_name,
@@ -844,9 +1466,48 @@ fn apply_one(paths: &Paths, state: &mut State, item: SkillPlanItem) -> SkillOutc
             name,
             action: "error".to_string(),
             detail,
+            conflict: false,
             ok: false,
         };
     }
+    if configured {
+        if let Err(e) = ensure_skill_destination_registered(paths, &destination) {
+            return SkillOutcome {
+                name,
+                action: "error".to_string(),
+                detail: e.to_string(),
+                conflict: false,
+                ok: false,
+            };
+        }
+    } else {
+        let expected_destination = default_skill_destination(paths);
+        if destination != expected_destination {
+            return SkillOutcome {
+                name,
+                action: "error".to_string(),
+                detail: format!(
+                    "plan destination `{}` at `{}` does not match the legacy OpenCode destination `{}` at `{}`; refusing crafted destination",
+                    destination.name,
+                    destination.path,
+                    expected_destination.name,
+                    expected_destination.path
+                ),
+                conflict: false,
+                ok: false,
+            };
+        }
+        if let Err(detail) = validate_skill_destination_with_agents(paths, &destination) {
+            return SkillOutcome {
+                name,
+                action: "error".to_string(),
+                detail: detail.to_string(),
+                conflict: false,
+                ok: false,
+            };
+        }
+    }
+    let destination_path = destination.path_buf();
     let expected_source = match derived_source_path(paths, &name) {
         Ok(p) => p,
         Err(detail) => {
@@ -854,17 +1515,19 @@ fn apply_one(paths: &Paths, state: &mut State, item: SkillPlanItem) -> SkillOutc
                 name,
                 action: "error".to_string(),
                 detail,
+                conflict: false,
                 ok: false,
             }
         }
     };
-    let expected_target = match derived_target_path(paths, &name) {
+    let expected_target = match derived_target_path(&destination_path, &name) {
         Ok(p) => p,
         Err(detail) => {
             return SkillOutcome {
                 name,
                 action: "error".to_string(),
                 detail,
+                conflict: false,
                 ok: false,
             }
         }
@@ -878,6 +1541,7 @@ fn apply_one(paths: &Paths, state: &mut State, item: SkillPlanItem) -> SkillOutc
                 source_path.display(),
                 expected_source.display()
             ),
+            conflict: false,
             ok: false,
         };
     }
@@ -890,24 +1554,25 @@ fn apply_one(paths: &Paths, state: &mut State, item: SkillPlanItem) -> SkillOutc
                 target_path.display(),
                 expected_target.display()
             ),
+            conflict: false,
             ok: false,
         };
     }
 
     // Manifest drift check: if the plan was built when the
     // manifest recorded a particular `owned_tree_hash`, the live
-    // manifest must still record the same value. A drift means
-    // another process touched the manifest, and we must refuse to
-    // honor the stale plan.
+    // manifest must still record the same value for this exact
+    // destination path. A drift means another process touched the
+    // manifest, and we must refuse to honor the stale plan.
     let manifest_hash = state
-        .installed_skills
-        .get(&name)
-        .map(|o| o.tree_hash.clone());
+        .owned_skill(paths, &destination_path, &name)
+        .map(|o| o.tree_hash);
     if owned_tree_hash.as_ref() != manifest_hash.as_ref() {
         return SkillOutcome {
             name,
             action: "error".to_string(),
             detail: "manifest drifted between plan and apply; refresh to re-plan".to_string(),
+            conflict: false,
             ok: false,
         };
     }
@@ -920,6 +1585,7 @@ fn apply_one(paths: &Paths, state: &mut State, item: SkillPlanItem) -> SkillOutc
                 name,
                 action: "error".to_string(),
                 detail,
+                conflict: false,
                 ok: false,
             }
         }
@@ -934,6 +1600,8 @@ fn apply_one(paths: &Paths, state: &mut State, item: SkillPlanItem) -> SkillOutc
             target_tree_hash.as_ref(),
             &target_path,
             target,
+            paths,
+            &destination_path,
             state,
         ),
         SkillAction::Adopt => adopt_outcome(
@@ -943,6 +1611,8 @@ fn apply_one(paths: &Paths, state: &mut State, item: SkillPlanItem) -> SkillOutc
             target_tree_hash.as_ref(),
             &target_path,
             target,
+            paths,
+            &destination_path,
             state,
         ),
         SkillAction::Update => update_outcome(
@@ -953,6 +1623,8 @@ fn apply_one(paths: &Paths, state: &mut State, item: SkillPlanItem) -> SkillOutc
             target_tree_hash.as_ref(),
             &target_path,
             target,
+            paths,
+            &destination_path,
             state,
         ),
         SkillAction::UpToDate => uptodate_outcome(
@@ -963,6 +1635,8 @@ fn apply_one(paths: &Paths, state: &mut State, item: SkillPlanItem) -> SkillOutc
             owned_tree_hash.as_ref(),
             &target_path,
             target,
+            paths,
+            &destination_path,
             state,
         ),
         SkillAction::Remove => remove_outcome(
@@ -972,6 +1646,8 @@ fn apply_one(paths: &Paths, state: &mut State, item: SkillPlanItem) -> SkillOutc
             target_tree_hash.as_ref(),
             &target_path,
             target,
+            paths,
+            &destination_path,
             state,
         ),
         SkillAction::PreserveModified => preserve_modified_outcome(
@@ -981,6 +1657,8 @@ fn apply_one(paths: &Paths, state: &mut State, item: SkillPlanItem) -> SkillOutc
             target_tree_hash.as_ref(),
             &target_path,
             target,
+            paths,
+            &destination_path,
             state,
         ),
         SkillAction::Ghost => ghost_outcome(
@@ -989,6 +1667,8 @@ fn apply_one(paths: &Paths, state: &mut State, item: SkillPlanItem) -> SkillOutc
             owned_tree_hash.as_ref(),
             &target_path,
             target,
+            paths,
+            &destination_path,
             state,
         ),
         SkillAction::Conflict => conflict_outcome(&name, &target_path, target),
@@ -997,6 +1677,7 @@ fn apply_one(paths: &Paths, state: &mut State, item: SkillPlanItem) -> SkillOutc
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_outcome(
     name: &str,
     source: &SourceLive,
@@ -1004,6 +1685,8 @@ fn install_outcome(
     target_tree_hash_plan: Option<&String>,
     target_path: &Path,
     target: TargetLive,
+    paths: &Paths,
+    destination_path: &Path,
     state: &mut State,
 ) -> SkillOutcome {
     let src = match source {
@@ -1020,6 +1703,7 @@ fn install_outcome(
                     "{} source vanished after plan; refresh to re-plan",
                     target_path.display()
                 ),
+                conflict: false,
                 ok: false,
             };
         }
@@ -1028,6 +1712,7 @@ fn install_outcome(
                 name: name.to_string(),
                 action: "error".to_string(),
                 detail: detail.clone(),
+                conflict: false,
                 ok: false,
             };
         }
@@ -1041,14 +1726,17 @@ fn install_outcome(
                 "{} source changed since plan; refresh to re-plan",
                 target_path.display()
             ),
+            conflict: false,
             ok: false,
         };
     }
     match target {
         TargetLive::Absent => match stage_and_publish(entries, target_path) {
             Ok(()) => {
-                state.installed_skills.insert(
-                    name.to_string(),
+                state.record_owned_skill(
+                    paths,
+                    destination_path,
+                    name,
                     OwnedSkill {
                         tree_hash: live_source_hash.clone(),
                         skill_name: live_skill_name.clone(),
@@ -1058,6 +1746,7 @@ fn install_outcome(
                     name: name.to_string(),
                     action: "installed".to_string(),
                     detail: format!("installed {}", target_path.display()),
+                    conflict: false,
                     ok: true,
                 }
             }
@@ -1065,6 +1754,7 @@ fn install_outcome(
                 name: name.to_string(),
                 action: "error".to_string(),
                 detail,
+                conflict: false,
                 ok: false,
             },
         },
@@ -1077,6 +1767,7 @@ fn install_outcome(
                         "{} target changed since plan; refresh to re-plan",
                         target_path.display()
                     ),
+                    conflict: false,
                     ok: false,
                 };
             }
@@ -1088,12 +1779,15 @@ fn install_outcome(
                         "{} already exists with different bytes; refusing to overwrite",
                         target_path.display()
                     ),
+                    conflict: false,
                     ok: true,
                 };
             }
             // Safe adoption: byte-identical unowned tree.
-            state.installed_skills.insert(
-                name.to_string(),
+            state.record_owned_skill(
+                paths,
+                destination_path,
+                name,
                 OwnedSkill {
                     tree_hash,
                     skill_name: live_skill_name.clone(),
@@ -1103,6 +1797,7 @@ fn install_outcome(
                 name: name.to_string(),
                 action: "adopted".to_string(),
                 detail: format!("adopted existing {}", target_path.display()),
+                conflict: false,
                 ok: true,
             }
         }
@@ -1110,6 +1805,7 @@ fn install_outcome(
             name: name.to_string(),
             action: "skipped".to_string(),
             detail,
+            conflict: false,
             ok: true,
         },
     }
@@ -1122,6 +1818,8 @@ fn adopt_outcome(
     target_tree_hash_plan: Option<&String>,
     target_path: &Path,
     target: TargetLive,
+    paths: &Paths,
+    destination_path: &Path,
     state: &mut State,
 ) -> SkillOutcome {
     let src = match source {
@@ -1138,6 +1836,7 @@ fn adopt_outcome(
                     "{} source vanished after plan; refresh to re-plan",
                     target_path.display()
                 ),
+                conflict: false,
                 ok: false,
             };
         }
@@ -1146,6 +1845,7 @@ fn adopt_outcome(
                 name: name.to_string(),
                 action: "error".to_string(),
                 detail: detail.clone(),
+                conflict: false,
                 ok: false,
             };
         }
@@ -1159,14 +1859,16 @@ fn adopt_outcome(
                 "{} source changed since plan; refresh to re-plan",
                 target_path.display()
             ),
+            conflict: false,
             ok: false,
         };
     }
-    if state.installed_skills.contains_key(name) {
+    if state.owned_skill(paths, destination_path, name).is_some() {
         return SkillOutcome {
             name: name.to_string(),
             action: "skipped".to_string(),
             detail: "manifest already records ownership; refresh to re-plan".to_string(),
+            conflict: false,
             ok: true,
         };
     }
@@ -1180,12 +1882,15 @@ fn adopt_outcome(
                         "{} target changed since plan; refresh to re-plan",
                         target_path.display()
                     ),
+                    conflict: false,
                     ok: false,
                 };
             }
             if tree_hash == *live_source_hash {
-                state.installed_skills.insert(
-                    name.to_string(),
+                state.record_owned_skill(
+                    paths,
+                    destination_path,
+                    name,
                     OwnedSkill {
                         tree_hash,
                         skill_name: live_skill_name.clone(),
@@ -1195,6 +1900,7 @@ fn adopt_outcome(
                     name: name.to_string(),
                     action: "adopted".to_string(),
                     detail: format!("adopted existing {}", target_path.display()),
+                    conflict: false,
                     ok: true,
                 }
             } else {
@@ -1205,6 +1911,7 @@ fn adopt_outcome(
                         "{} no longer matches source; refresh to re-plan",
                         target_path.display()
                     ),
+                    conflict: false,
                     ok: true,
                 }
             }
@@ -1216,12 +1923,14 @@ fn adopt_outcome(
                 "{} disappeared after plan; refresh to re-plan",
                 target_path.display()
             ),
+            conflict: false,
             ok: false,
         },
         TargetLive::NotRegular { detail } => SkillOutcome {
             name: name.to_string(),
             action: "skipped".to_string(),
             detail,
+            conflict: false,
             ok: true,
         },
     }
@@ -1236,6 +1945,8 @@ fn update_outcome(
     target_tree_hash_plan: Option<&String>,
     target_path: &Path,
     target: TargetLive,
+    paths: &Paths,
+    destination_path: &Path,
     state: &mut State,
 ) -> SkillOutcome {
     let entries = match source {
@@ -1252,6 +1963,7 @@ fn update_outcome(
                     "{} source vanished after plan; refresh to re-plan",
                     target_path.display()
                 ),
+                conflict: false,
                 ok: false,
             };
         }
@@ -1260,6 +1972,7 @@ fn update_outcome(
                 name: name.to_string(),
                 action: "error".to_string(),
                 detail: detail.clone(),
+                conflict: false,
                 ok: false,
             };
         }
@@ -1273,6 +1986,7 @@ fn update_outcome(
                 "{} source changed since plan; refresh to re-plan",
                 target_path.display()
             ),
+            conflict: false,
             ok: false,
         };
     }
@@ -1281,6 +1995,7 @@ fn update_outcome(
             name: name.to_string(),
             action: "error".to_string(),
             detail: "manifest drifted between plan and apply; refresh to re-plan".to_string(),
+            conflict: false,
             ok: false,
         };
     };
@@ -1292,6 +2007,7 @@ fn update_outcome(
                 "{} vanished after plan; refresh to re-plan",
                 target_path.display()
             ),
+            conflict: false,
             ok: false,
         };
     };
@@ -1303,6 +2019,7 @@ fn update_outcome(
                 "{} target changed since plan; refresh to re-plan",
                 target_path.display()
             ),
+            conflict: false,
             ok: false,
         };
     }
@@ -1314,13 +2031,16 @@ fn update_outcome(
                 "{} target drifted from owned hash; refresh to re-plan",
                 target_path.display()
             ),
+            conflict: false,
             ok: false,
         };
     }
     match replace_owned_tree(target_path, entries) {
         ReplaceOutcome::Published { retained_backup } => {
-            state.installed_skills.insert(
-                name.to_string(),
+            state.record_owned_skill(
+                paths,
+                destination_path,
+                name,
                 OwnedSkill {
                     tree_hash: live_source_hash.clone(),
                     skill_name: live_skill_name.clone(),
@@ -1338,6 +2058,7 @@ fn update_outcome(
                 name: name.to_string(),
                 action: "updated".to_string(),
                 detail,
+                conflict: false,
                 ok: true,
             }
         }
@@ -1345,6 +2066,7 @@ fn update_outcome(
             name: name.to_string(),
             action: "error".to_string(),
             detail,
+            conflict: false,
             ok: false,
         },
         ReplaceOutcome::TargetMissing => SkillOutcome {
@@ -1354,6 +2076,7 @@ fn update_outcome(
                 "{} vanished after plan; refresh to re-plan",
                 target_path.display()
             ),
+            conflict: false,
             ok: false,
         },
     }
@@ -1368,6 +2091,8 @@ fn uptodate_outcome(
     owned_tree_hash_plan: Option<&String>,
     target_path: &Path,
     target: TargetLive,
+    paths: &Paths,
+    destination_path: &Path,
     state: &mut State,
 ) -> SkillOutcome {
     let src = match source {
@@ -1384,6 +2109,7 @@ fn uptodate_outcome(
                     "{} source vanished after plan; refresh to re-plan",
                     target_path.display()
                 ),
+                conflict: false,
                 ok: false,
             };
         }
@@ -1392,6 +2118,7 @@ fn uptodate_outcome(
                 name: name.to_string(),
                 action: "error".to_string(),
                 detail: detail.clone(),
+                conflict: false,
                 ok: false,
             };
         }
@@ -1405,6 +2132,7 @@ fn uptodate_outcome(
                 "{} source changed since plan; refresh to re-plan",
                 target_path.display()
             ),
+            conflict: false,
             ok: false,
         };
     }
@@ -1418,6 +2146,7 @@ fn uptodate_outcome(
                         "{} target changed since plan; refresh to re-plan",
                         target_path.display()
                     ),
+                    conflict: false,
                     ok: false,
                 };
             }
@@ -1429,6 +2158,7 @@ fn uptodate_outcome(
                         "{} manifest drifted from target; refresh to re-plan",
                         target_path.display()
                     ),
+                    conflict: false,
                     ok: false,
                 };
             }
@@ -1440,6 +2170,7 @@ fn uptodate_outcome(
                         "{} source and target hashes disagree on revalidation; refresh to re-plan",
                         target_path.display()
                     ),
+                    conflict: false,
                     ok: false,
                 };
             }
@@ -1452,6 +2183,7 @@ fn uptodate_outcome(
                     "{} target vanished after plan; refresh to re-plan",
                     target_path.display()
                 ),
+                conflict: false,
                 ok: false,
             };
         }
@@ -1460,12 +2192,15 @@ fn uptodate_outcome(
                 name: name.to_string(),
                 action: "error".to_string(),
                 detail,
+                conflict: false,
                 ok: false,
             };
         }
     }
-    state.installed_skills.insert(
-        name.to_string(),
+    state.record_owned_skill(
+        paths,
+        destination_path,
+        name,
         OwnedSkill {
             tree_hash: live_source_hash.clone(),
             skill_name: live_skill_name.clone(),
@@ -1475,6 +2210,7 @@ fn uptodate_outcome(
         name: name.to_string(),
         action: "kept".to_string(),
         detail: "already in sync".to_string(),
+        conflict: false,
         ok: true,
     }
 }
@@ -1486,6 +2222,8 @@ fn remove_outcome(
     target_tree_hash_plan: Option<&String>,
     target_path: &Path,
     target: TargetLive,
+    paths: &Paths,
+    destination_path: &Path,
     state: &mut State,
 ) -> SkillOutcome {
     // `Remove` requires the source to be genuinely absent.
@@ -1500,6 +2238,7 @@ fn remove_outcome(
                 target_path.display(),
                 tree_hash
             ),
+            conflict: false,
             ok: false,
         };
     }
@@ -1508,6 +2247,7 @@ fn remove_outcome(
             name: name.to_string(),
             action: "error".to_string(),
             detail: detail.clone(),
+            conflict: false,
             ok: false,
         };
     }
@@ -1516,6 +2256,7 @@ fn remove_outcome(
             name: name.to_string(),
             action: "error".to_string(),
             detail: "manifest drifted between plan and apply; refresh to re-plan".to_string(),
+            conflict: false,
             ok: false,
         };
     };
@@ -1529,6 +2270,7 @@ fn remove_outcome(
                         "{} target changed since plan; refresh to re-plan",
                         target_path.display()
                     ),
+                    conflict: false,
                     ok: false,
                 };
             }
@@ -1540,6 +2282,7 @@ fn remove_outcome(
                         "{} target drifted from owned hash; refusing to remove",
                         target_path.display()
                     ),
+                    conflict: false,
                     ok: false,
                 };
             }
@@ -1557,16 +2300,17 @@ fn remove_outcome(
             // failure so the user can act manually.
             match rename_then_remove(target_path) {
                 Ok(None) => {
-                    state.installed_skills.remove(name);
+                    state.remove_owned_skill(paths, destination_path, name);
                     SkillOutcome {
                         name: name.to_string(),
                         action: "removed".to_string(),
                         detail: format!("removed {}", target_path.display()),
+                        conflict: false,
                         ok: true,
                     }
                 }
                 Ok(Some(retained)) => {
-                    state.installed_skills.remove(name);
+                    state.remove_owned_skill(paths, destination_path, name);
                     SkillOutcome {
                         name: name.to_string(),
                         action: "removed".to_string(),
@@ -1575,6 +2319,7 @@ fn remove_outcome(
                             target_path.display(),
                             retained.display()
                         ),
+                        conflict: false,
                         ok: true,
                     }
                 }
@@ -1582,16 +2327,18 @@ fn remove_outcome(
                     name: name.to_string(),
                     action: "error".to_string(),
                     detail,
+                    conflict: false,
                     ok: false,
                 },
             }
         }
         TargetLive::Absent => {
-            state.installed_skills.remove(name);
+            state.remove_owned_skill(paths, destination_path, name);
             SkillOutcome {
                 name: name.to_string(),
                 action: "removed".to_string(),
                 detail: format!("already absent: {}", target_path.display()),
+                conflict: false,
                 ok: true,
             }
         }
@@ -1599,6 +2346,7 @@ fn remove_outcome(
             name: name.to_string(),
             action: "skipped".to_string(),
             detail,
+            conflict: false,
             ok: true,
         },
     }
@@ -1611,6 +2359,8 @@ fn preserve_modified_outcome(
     target_tree_hash_plan: Option<&String>,
     target_path: &Path,
     target: TargetLive,
+    paths: &Paths,
+    destination_path: &Path,
     state: &mut State,
 ) -> SkillOutcome {
     // `PreserveModified` requires the source to be genuinely
@@ -1628,6 +2378,7 @@ fn preserve_modified_outcome(
                 target_path.display(),
                 tree_hash
             ),
+            conflict: false,
             ok: false,
         };
     }
@@ -1636,6 +2387,7 @@ fn preserve_modified_outcome(
             name: name.to_string(),
             action: "error".to_string(),
             detail: detail.clone(),
+            conflict: false,
             ok: false,
         };
     }
@@ -1644,6 +2396,7 @@ fn preserve_modified_outcome(
             name: name.to_string(),
             action: "error".to_string(),
             detail: "manifest drifted between plan and apply; refresh to re-plan".to_string(),
+            conflict: false,
             ok: false,
         };
     };
@@ -1657,6 +2410,7 @@ fn preserve_modified_outcome(
                         "{} target changed since plan; refresh to re-plan",
                         target_path.display()
                     ),
+                    conflict: false,
                     ok: false,
                 };
             }
@@ -1668,10 +2422,11 @@ fn preserve_modified_outcome(
                         "{} target now matches owned hash; refresh to re-plan",
                         target_path.display()
                     ),
+                    conflict: false,
                     ok: false,
                 };
             }
-            state.installed_skills.remove(name);
+            state.remove_owned_skill(paths, destination_path, name);
             SkillOutcome {
                 name: name.to_string(),
                 action: "released".to_string(),
@@ -1679,6 +2434,7 @@ fn preserve_modified_outcome(
                     "{} was modified externally; preserved",
                     target_path.display()
                 ),
+                conflict: false,
                 ok: true,
             }
         }
@@ -1687,7 +2443,7 @@ fn preserve_modified_outcome(
             // "preserved modification" to speak of. Treat as a
             // Ghost cleanup so the manifest entry is dropped and
             // the user sees a clean state on the next plan.
-            state.installed_skills.remove(name);
+            state.remove_owned_skill(paths, destination_path, name);
             SkillOutcome {
                 name: name.to_string(),
                 action: "cleaned".to_string(),
@@ -1695,6 +2451,7 @@ fn preserve_modified_outcome(
                     "{} vanished under PreserveModified; manifest entry dropped",
                     target_path.display()
                 ),
+                conflict: false,
                 ok: true,
             }
         }
@@ -1702,6 +2459,7 @@ fn preserve_modified_outcome(
             name: name.to_string(),
             action: "skipped".to_string(),
             detail,
+            conflict: false,
             ok: true,
         },
     }
@@ -1713,6 +2471,8 @@ fn ghost_outcome(
     owned_tree_hash_plan: Option<&String>,
     target_path: &Path,
     target: TargetLive,
+    paths: &Paths,
+    destination_path: &Path,
     state: &mut State,
 ) -> SkillOutcome {
     // `Ghost` requires both the source and the target to be
@@ -1728,6 +2488,7 @@ fn ghost_outcome(
                 target_path.display(),
                 tree_hash
             ),
+            conflict: false,
             ok: false,
         };
     }
@@ -1736,6 +2497,7 @@ fn ghost_outcome(
             name: name.to_string(),
             action: "error".to_string(),
             detail: detail.clone(),
+            conflict: false,
             ok: false,
         };
     }
@@ -1744,12 +2506,13 @@ fn ghost_outcome(
             name: name.to_string(),
             action: "error".to_string(),
             detail: "manifest drifted between plan and apply; refresh to re-plan".to_string(),
+            conflict: false,
             ok: false,
         };
     }
     match target {
         TargetLive::Absent => {
-            state.installed_skills.remove(name);
+            state.remove_owned_skill(paths, destination_path, name);
             SkillOutcome {
                 name: name.to_string(),
                 action: "cleaned".to_string(),
@@ -1757,6 +2520,7 @@ fn ghost_outcome(
                     "manifest entry had no source or target: {}",
                     target_path.display()
                 ),
+                conflict: false,
                 ok: true,
             }
         }
@@ -1768,6 +2532,7 @@ fn ghost_outcome(
                 target_path.display(),
                 tree_hash
             ),
+            conflict: false,
             ok: false,
         },
         TargetLive::NotRegular { detail } => SkillOutcome {
@@ -1778,6 +2543,7 @@ fn ghost_outcome(
                 target_path.display(),
                 detail
             ),
+            conflict: false,
             ok: false,
         },
     }
@@ -1797,6 +2563,7 @@ fn conflict_outcome(name: &str, target_path: &Path, target: TargetLive) -> Skill
         name: name.to_string(),
         action: "skipped".to_string(),
         detail,
+        conflict: true,
         ok: true,
     }
 }
@@ -1846,6 +2613,13 @@ fn scratch_root(target: &Path) -> std::result::Result<PathBuf, String> {
             parent.display()
         )
     })?;
+    if grand.parent().is_none() {
+        return Err(format!(
+            "target {} scratch root `{}` is the filesystem root; refusing to stage or back up there",
+            target.display(),
+            grand.display()
+        ));
+    }
     Ok(grand.to_path_buf())
 }
 
@@ -1862,7 +2636,7 @@ fn stage_and_publish(entries: &[FileEntry], target: &Path) -> std::result::Resul
     let scratch = scratch_root(target)?;
     fs::create_dir_all(&scratch)
         .map_err(|e| format!("create scratch root {}: {}", scratch.display(), e))?;
-    let staging = unique_staging_dir(&scratch);
+    let staging = reserve_temp_dir(&scratch, "staging")?;
     if let Err(e) = write_tree(&staging, entries) {
         let _ = fs::remove_dir_all(&staging);
         return Err(format!("stage {}: {}", staging.display(), e));
@@ -1953,19 +2727,30 @@ fn replace_owned_tree(target: &Path, entries: &[FileEntry]) -> ReplaceOutcome {
             detail: format!("create scratch root {}: {}", scratch.display(), e),
         };
     }
-    let staging = unique_staging_dir(&scratch);
+    let staging = match reserve_temp_dir(&scratch, "staging") {
+        Ok(path) => path,
+        Err(detail) => return ReplaceOutcome::Failed { detail },
+    };
     if let Err(e) = write_tree(&staging, entries) {
         let _ = fs::remove_dir_all(&staging);
         return ReplaceOutcome::Failed {
             detail: format!("stage {}: {}", staging.display(), e),
         };
     }
-    let backup = unique_backup_dir(&scratch);
+    let backup_container = match reserve_temp_dir(&scratch, "backup") {
+        Ok(path) => path,
+        Err(detail) => {
+            let _ = fs::remove_dir_all(&staging);
+            return ReplaceOutcome::Failed { detail };
+        }
+    };
+    let backup = backup_container.join(BACKUP_TREE_DIR);
     // Step 2: atomically move the existing target into the
-    // backup directory. If the target is already gone (drift)
-    // we report TargetMissing and clean up the staged tree.
+    // exclusively-reserved backup container. If the target is already
+    // gone (drift) we report TargetMissing and clean up the staged tree.
     if let Err(code) = rename_no_replace_seamed(target, &backup) {
         let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_dir(&backup_container);
         if is_not_found_code(code) {
             return ReplaceOutcome::TargetMissing;
         }
@@ -1986,14 +2771,18 @@ fn replace_owned_tree(target: &Path, entries: &[FileEntry]) -> ReplaceOutcome {
         let restore = rename_no_replace_seamed(&backup, target);
         let _ = fs::remove_dir_all(&staging);
         match restore {
-            Ok(()) => ReplaceOutcome::Failed {
-                detail: format!(
-                    "publish failed with OS error code {}; restored from backup",
-                    code
-                ),
-            },
+            Ok(()) => {
+                let _ = fs::remove_dir(&backup_container);
+                ReplaceOutcome::Failed {
+                    detail: format!(
+                        "publish failed with OS error code {}; restored from backup",
+                        code
+                    ),
+                }
+            }
             Err(restore_code) => {
                 if is_not_found_code(restore_code) {
+                    let _ = fs::remove_dir(&backup_container);
                     return ReplaceOutcome::Failed {
                         detail: format!(
                             "publish failed (OS error code {}); backup at {} vanished during restore — manual recovery required",
@@ -2012,9 +2801,9 @@ fn replace_owned_tree(target: &Path, entries: &[FileEntry]) -> ReplaceOutcome {
     } else {
         // Step 6: best-effort cleanup. Failure does not undo
         // the publish — the new tree is already at the target.
-        let retained = match fs::remove_dir_all(&backup) {
+        let retained = match fs::remove_dir_all(&backup_container) {
             Ok(()) => None,
-            Err(_) => Some(backup.clone()),
+            Err(_) => Some(backup_container.clone()),
         };
         ReplaceOutcome::Published {
             retained_backup: retained,
@@ -2042,10 +2831,12 @@ fn rename_then_remove(target: &Path) -> std::result::Result<Option<PathBuf>, Str
     let scratch = scratch_root(target)?;
     fs::create_dir_all(&scratch)
         .map_err(|e| format!("create scratch root {}: {}", scratch.display(), e))?;
-    let backup = unique_backup_dir(&scratch);
+    let backup_container = reserve_temp_dir(&scratch, "backup")?;
+    let backup = backup_container.join(BACKUP_TREE_DIR);
     match rename_no_replace_seamed(target, &backup) {
         Ok(()) => {}
         Err(code) => {
+            let _ = fs::remove_dir(&backup_container);
             if is_not_found_code(code) {
                 return Ok(None);
             }
@@ -2057,7 +2848,7 @@ fn rename_then_remove(target: &Path) -> std::result::Result<Option<PathBuf>, Str
             ));
         }
     }
-    match fs::remove_dir_all(&backup) {
+    match fs::remove_dir_all(&backup_container) {
         Ok(()) => Ok(None),
         Err(_) => Ok(Some(backup)),
     }
@@ -2087,7 +2878,19 @@ fn is_not_found_code(code: i32) -> bool {
 /// leave a half-formed file at the final path. The outer directory
 /// rename at the end is the atomicity boundary.
 fn write_tree(root: &Path, entries: &[FileEntry]) -> std::result::Result<(), String> {
-    fs::create_dir_all(root).map_err(|e| format!("create_dir_all {}: {}", root.display(), e))?;
+    // The caller must have reserved `root` exclusively with
+    // `reserve_temp_dir`. Refuse to adopt a missing/foreign/symlinked
+    // root instead of create_dir_all-ing into an unrelated directory.
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(format!(
+                "staging root {} is not an exclusive directory",
+                root.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return Err(format!("stat staging root {}: {}", root.display(), e)),
+    }
     for entry in entries {
         let path = root.join(entry.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         if let Some(dir) = path.parent() {
@@ -2113,41 +2916,51 @@ fn write_tree(root: &Path, entries: &[FileEntry]) -> std::result::Result<(), Str
     Ok(())
 }
 
-fn unique_staging_dir(parent: &Path) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let candidate = parent.join(format!(".{APP_TMP_PREFIX}-staging.{}.{:x}", pid, n));
-    if !candidate.exists() {
-        return candidate;
-    }
-    parent.join(format!(
-        ".{APP_TMP_PREFIX}-staging.{}.{:x}.fallback",
-        pid,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0)
-    ))
-}
+const BACKUP_TREE_DIR: &str = "tree";
 
-fn unique_backup_dir(parent: &Path) -> PathBuf {
+/// Reserve a fresh, exclusive temporary directory for `kind`
+/// (`staging`/`backup`) using `create_dir`. Any existing entry at the
+/// candidate path (directory, file, or symlink) is a collision: retry
+/// the next counter value and never clean or publish the foreign entry.
+fn reserve_temp_dir(parent: &Path, kind: &str) -> std::result::Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Some(forced) = temp_seam::take_forced_candidate(kind) {
+        match fs::create_dir(&forced) {
+            Ok(()) => return Ok(forced),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(format!(
+                    "create {} temp dir {}: {}",
+                    kind,
+                    forced.display(),
+                    e
+                ))
+            }
+        }
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let candidate = parent.join(format!(".{APP_TMP_PREFIX}-backup.{}.{:x}", pid, n));
-    if !candidate.exists() {
-        return candidate;
+    for _ in 0..1000 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{APP_TMP_PREFIX}-{kind}.{}.{:x}", pid, n));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "create {} temp dir {}: {}",
+                    kind,
+                    candidate.display(),
+                    e
+                ))
+            }
+        }
     }
-    parent.join(format!(
-        ".{APP_TMP_PREFIX}-backup.{}.{:x}.fallback",
-        pid,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0)
+    Err(format!(
+        "could not reserve a unique {} temp dir in {}",
+        kind,
+        parent.display()
     ))
 }
 
@@ -2157,6 +2970,41 @@ fn unique_staging_file(parent: &Path) -> PathBuf {
     let pid = std::process::id();
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     parent.join(format!(".{APP_TMP_PREFIX}-tmp.{}.{:x}", pid, n))
+}
+
+/// Test seam: lets regression tests force the next temporary-directory
+/// candidate for a given kind to a pre-existing path so collision retry
+/// behavior can be exercised deterministically. No-op outside tests.
+#[cfg(test)]
+mod temp_seam {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    thread_local! {
+        static FORCED: RefCell<Option<(String, PathBuf)>> = const { RefCell::new(None) };
+    }
+
+    pub fn arm_forced_candidate(kind: &str, path: PathBuf) {
+        FORCED.with(|cell| *cell.borrow_mut() = Some((kind.to_string(), path)));
+    }
+
+    pub fn take_forced_candidate(kind: &str) -> Option<PathBuf> {
+        FORCED.with(|cell| {
+            let mut current = cell.borrow_mut();
+            if current
+                .as_ref()
+                .is_some_and(|(armed_kind, _)| armed_kind == kind)
+            {
+                current.take().map(|(_, path)| path)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn clear() {
+        FORCED.with(|cell| *cell.borrow_mut() = None);
+    }
 }
 
 /// Test seam: allows tests to force specific `rename_no_replace`

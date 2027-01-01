@@ -7,14 +7,15 @@
 //! always the user-configured checkout's `agents/` directory; the
 //! historical local-mode default (`<agenthd_root>/agents`) and the
 //! bundled starter seed step are gone. Sync of the canonical bytes
-//! to the OpenCode / Pi target directories lives in `super::sync`.
+//! to the configured destination directories lives in `super::sync`.
 
-use super::{hash_file, require_canonical_source, sha256_hex, write_target, Paths};
+use super::{hash_file, require_canonical_source, sha256_hex, unique_temp, write_target, Paths};
 use crate::agent::{canonical_path, Agent};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// Load all canonical agents. Errors include the file path.
 ///
@@ -151,27 +152,135 @@ pub fn save_canonical(paths: &Paths, agent: &Agent, prior_hash: Option<&str>) ->
         ),
         _ => {}
     }
-    write_target(&path, agent.render().as_bytes())
+    match (&current_hash, prior_hash) {
+        (None, None) => write_new_file_no_clobber(&path, agent.render().as_bytes()),
+        _ => write_target(&path, agent.render().as_bytes()),
+    }
 }
 
-/// Rename an agent in canonical storage.
+/// Atomically publish a brand-new file without ever replacing an existing
+/// path. The temp file is fully written and synced before a hard-link
+/// makes it visible at `target`; `hard_link` fails with `AlreadyExists`
+/// instead of clobbering a racing writer. The temp name is always removed.
+fn write_new_file_no_clobber(target: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow!("target {} has no parent directory", target.display()))?;
+    let temp = unique_temp(parent);
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .with_context(|| format!("create temp {}", temp.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("write {}", temp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync {}", temp.display()))?;
+    }
+    let result = match fs::hard_link(&temp, target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(anyhow!("file already exists: {}", target.display()))
+        }
+        Err(e) => Err(anyhow!("create {}: {}", target.display(), e)),
+    };
+    match (result, fs::remove_file(&temp)) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(cleanup)) => {
+            let remove_target = fs::remove_file(target);
+            match remove_target {
+                Ok(()) => Err(anyhow!("cleanup temp {}: {}", temp.display(), cleanup)),
+                Err(remove_err) => Err(anyhow!(
+                    "cleanup temp {}: {}; could not remove created {}: {}",
+                    temp.display(),
+                    cleanup,
+                    target.display(),
+                    remove_err
+                )),
+            }
+        }
+        (Err(err), Ok(())) => Err(err),
+        (Err(err), Err(cleanup)) => Err(anyhow!(
+            "{}; cleanup temp {}: {}",
+            err,
+            temp.display(),
+            cleanup
+        )),
+    }
+}
+
+/// Create a new canonical agent file without overwriting an existing one.
+/// Used by the rename workflow, which writes the final material at the new
+/// name only after every precondition (hash and collision) has passed.
+pub(crate) fn write_new_canonical(paths: &Paths, name: &str, bytes: &[u8]) -> Result<()> {
+    Agent::validate_name(name)?;
+    require_canonical_source(paths)?;
+    let path = canonical_path(&paths.canonical_dir, name)?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => bail!("file already exists: {}", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(anyhow!("stat {}: {}", path.display(), e)),
+    }
+    write_new_file_no_clobber(&path, bytes)
+}
+
+/// Rename an agent in canonical storage without overwriting the destination.
+/// Uses an atomic no-clobber hard link so the original bytes and metadata are
+/// preserved verbatim, then removes the old name (rolling back the link if
+/// removal fails).
 pub fn rename_canonical(paths: &Paths, old_name: &str, new_name: &str) -> Result<()> {
+    Agent::validate_name(old_name)?;
     Agent::validate_name(new_name)?;
     require_canonical_source(paths)?;
     let old_path = canonical_path(&paths.canonical_dir, old_name)?;
     let new_path = canonical_path(&paths.canonical_dir, new_name)?;
-    if new_path.exists() {
-        bail!("cannot rename to `{}`: file already exists", new_name);
+    let meta =
+        fs::symlink_metadata(&old_path).with_context(|| format!("stat {}", old_path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "agent file {} is a symlink; refusing to rename",
+            old_path.display()
+        );
     }
-    let bytes = fs::read(&old_path).with_context(|| format!("read {}", old_path.display()))?;
-    write_target(&new_path, &bytes)?;
+    if !meta.file_type().is_file() {
+        bail!("agent file {} is not a regular file", old_path.display());
+    }
+    match fs::symlink_metadata(&new_path) {
+        Ok(_) => bail!("cannot rename to `{}`: file already exists", new_name),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(anyhow!("stat {}: {}", new_path.display(), e)),
+    }
+    match fs::hard_link(&old_path, &new_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("cannot rename to `{}`: file already exists", new_name)
+        }
+        Err(e) => {
+            return Err(anyhow!(
+                "rename {} -> {}: {}",
+                old_path.display(),
+                new_path.display(),
+                e
+            ))
+        }
+    }
     if let Err(e) = fs::remove_file(&old_path) {
-        let _ = fs::remove_file(&new_path);
+        let cleanup = fs::remove_file(&new_path);
+        let suffix = match cleanup {
+            Ok(()) => String::new(),
+            Err(cleanup_err) => format!(
+                "; cleanup failed: could not remove {}: {}",
+                new_path.display(),
+                cleanup_err
+            ),
+        };
         return Err(anyhow!(
-            "rename failed: wrote {} but could not remove {}: {}",
+            "rename failed: wrote {} but could not remove {}: {}{}",
             new_path.display(),
             old_path.display(),
-            e
+            e,
+            suffix
         ));
     }
     Ok(())

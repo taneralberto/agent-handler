@@ -69,6 +69,48 @@ servidor web local). Ver
 "Estado del spike" abajo y `GUI_ROADMAP.md` → "Decisiones
 pendientes → D1".
 
+## Alcance actual: destinos configurables y sync
+
+Actualización funcional sobre el prototipo histórico de abajo (las secciones
+históricas se conservan como evidencia; donde digan OpenCode/Pi fijos o
+render Pi, aplica esta sección):
+
+- **Settings (TUI y GUI):** la lista de destinos empieza vacía en settings
+  nuevos. La GUI lista, agrega y elimina destinos con nombre arbitrario y
+  directorio absoluto (`list_destinations`, `add_destination`,
+  `remove_destination`; `settings_status` también devuelve `destinations`).
+  El TUI usa `a` para agregar (nombre y luego directorio absoluto), `x` para
+  desregistrar el seleccionado y `↑/↓` para seleccionar. Validación: nombre no
+  vacío, ruta absoluta, sin symlink/no-dir si existe, rutas normalizadas
+  distintas y sin solapamiento con el checkout canónico. Desregistrar cambia
+  solo settings: **nunca borra archivos ni historial**.
+- **Install/Update y Sync:** selecciona destinos configurados (o Skills); no
+  hay botones fijos OpenCode/Pi. Sin destinos, la UI muestra guía para agregar
+  uno en Settings. Las listas largas hacen scroll con la selección. La
+  confirmación, los planes y `op_start`/`operation_plan` cargan el nombre
+  exacto más la ruta esperada; una reasignación de ruta con el mismo nombre o
+  una baja se rechaza antes del binding y otra vez antes de escribir (sin
+  escrituras). Los IDs de plan están namespaced (`destination:<name>` vs
+  `skills`), por lo que un destino llamado `skills` no colisiona.
+- **Markdown directo:** todos los destinos reciben el Markdown canónico de
+  `<checkout>/agents/*.md` directamente; conserva `model` (con `#variant`) y
+  `fallback_models` en orden y no hay conversión/render Pi. Los planes y la
+  sincronización reportan nombres de destino arbitrarios y preservan
+  conflictos/parciales sin rollback.
+- **Legacy e historial inerte:** `state.json` antiguo con `installed` /
+  `pi_installed` se preserva pero es inerte (no autoriza escrituras, borrados
+  ni limpieza); la propiedad nueva es por directorio en
+  `installed_by_destination`. Para volver a gestionar un directorio histórico,
+  re-regístralo con su ruta absoluta.
+- **Skills:** el flujo separado de `skills/` al root global de OpenCode queda
+  sin cambios y es independiente de la lista de destinos.
+- **Seguridad web/desktop:** se mantienen los límites loopback/same-origin,
+  CSP/headers, precondiciones fail-closed y reservas short/long; los nuevos
+  comandos de destinos pasan por la misma superficie guardada.
+- **Instalación:** sin cambios; sigue usando la orquestadora raíz o el detalle
+  manual `npm ci` → `npm run build` → `cargo install ... --features
+  custom-protocol` de abajo.
+
 ## Instalación recomendada (orquestadora en raíz)
 
 Para instalar el CLI + companion binario en una sola pasada,
@@ -86,10 +128,10 @@ eso.
 
 ## Qué demuestra
 
-Cinco comandos Tauri: tres read-only + dos mutantes (Fase
-5 — slices verticales de mutación pequeña síncrona
-aprobados). Todos compuestos sobre el lib `agenthd`
-(single source of truth):
+Los primeros cinco comandos Tauri (tres read-only + dos
+mutantes de Fase 5; el contrato actual añade destinos
+configurables y operaciones largas). Todos
+compuestos sobre el lib `agenthd` (single source of truth):
 
 1. **`settings_status`** → clasifica `settings.json` en
    `Empty` / `Ready` / `Stale` / `Error` usando
@@ -98,7 +140,8 @@ aprobados). Todos compuestos sobre el lib `agenthd`
 2. **`list_agents`** → re-lee el checkout configurado vía
    `read_checkout` + `Paths::with_settings` +
    `workflows::list_canonical_agents`, y proyecta
-   `name` / `mode` / `model` / `description`.
+   `name` / `mode` / `model` (con `#variant`) / `fallback_models` /
+   `description`.
 3. **`apply_checkout`** (Fase 5, slice mutación pequeña
    síncrona de Settings) → envuelve
    `agenthd::workflows::apply_checkout` (el mismo workflow
@@ -563,7 +606,7 @@ en el botón activo) y una workspace a la derecha con
 header (breadcrumb, título, descripción, contador, badge
 semántico) y panel global compacto de operación + conexión
 siempre visible. Las vistas lógicas — Agents, Sync &
-Plans, Tools, Models, Settings, Job — se ocultan con
+Plans, Skills, Tools, Models, Settings — se ocultan con
 `[hidden]` (CSS fuerza `display: none !important`); los
 drafts del editor, las confirmaciones armadas, el panel Job
 y el catálogo de tools se preservan al navegar. El panel

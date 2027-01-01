@@ -119,10 +119,15 @@
 use agenthd::agent::PERMISSION_KEYS;
 use agenthd::models::{discover_models_controlled, Discovery as LibDiscovery};
 use agenthd::operation::{CancelToken, Finish, OperationReport, Progress};
-use agenthd::store::{State, SyncTarget};
+use agenthd::store::{
+    apply_removals_controlled, apply_skill_removals_controlled, load_destinations, plan_for,
+    plan_for_agent, plan_for_destination as plan_skills_for_destination, ConflictSelection,
+    Destination, RemovalSelection, SkillAction, SkillDestination, State, SyncStatus,
+};
 use agenthd::tools::{ToolCatalogEntry, DEFAULT_CATALOG};
 use agenthd::workflows::{
-    plan_then_apply_agents_safe_controlled, plan_then_apply_skills_controlled,
+    plan_then_apply_agents_safe_controlled_scoped,
+    plan_then_apply_skills_safe_for_destination_controlled_scoped,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -188,6 +193,17 @@ fn default_thread_factory(builder: thread::Builder, worker: JobWorker) -> Result
     Ok(())
 }
 
+/// Deserialize an optional string selector where only field omission means
+/// `None`: an explicit JSON `null` fails instead of silently widening the
+/// request (for example installing all skills or selecting the legacy
+/// default destination). `#[serde(default)]` handles the omitted case.
+fn deserialize_optional_present_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
 /// Strongly-typed request kind. The frontend never sends
 /// raw URLs, paths, hashes, or anything else; the backend
 /// resolves every field from the lib. The discriminant
@@ -197,16 +213,100 @@ fn default_thread_factory(builder: thread::Builder, worker: JobWorker) -> Result
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OperationRequest {
-    /// Sync the configured checkout's agents to one of the
-    /// installed harnesses. The frontend picks the target; the
-    /// backend runs the same
-    /// `plan_then_apply_agents_safe_controlled` workflow the
-    /// TUI's `apply_safe_install` handler uses.
-    SyncAgents { target: SyncAgentTarget },
-    /// Install the configured checkout's skills into
-    /// `paths.skills_dir`. Always `OpenCode`-only — Pi does
-    /// not have a skills tree in this slice.
-    InstallSkills,
+    /// Sync the configured checkout's agents to one configured
+    /// named destination. The frontend carries the selected name and
+    /// expected absolute directory path; the resolver rejects stale
+    /// same-name path reassignment before binding the exact registered
+    /// destination, then the worker runs the GUI-safe workflow that
+    /// never deletes `Remove` rows and skips conflict overwrites.
+    /// `agent` optionally limits the run to one exact plain `.md`
+    /// filename (matching a plan row `name`); omitted means the whole
+    /// destination, an explicit JSON `null` is rejected instead of
+    /// widening the scope, and a scoped run cannot touch other files
+    /// or prune foreign ownership.
+    SyncAgents {
+        destination: String,
+        destination_path: String,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_optional_present_string",
+            skip_serializing_if = "Option::is_none"
+        )]
+        agent: Option<String>,
+    },
+    /// Resolve one or more conflicts explicitly selected and confirmed from
+    /// a Sync result. The frontend carries the bound destination exactly as
+    /// for `SyncAgents` plus, per file, the rendered source hash and target
+    /// hash that the Sync result exposed. The backend replans and rejects
+    /// stale evidence, non-conflicts, symlinks/non-regular files, manipulated
+    /// filenames, and unregistered destinations before touching any target.
+    ResolveSyncConflicts {
+        destination: String,
+        destination_path: String,
+        conflicts: Vec<SyncConflictSelection>,
+    },
+    /// Delete one or more `Remove` targets explicitly selected and
+    /// confirmed from a Sync result. The frontend sends the bound
+    /// destination plus per-file target and owned hashes; the backend
+    /// replans each row and rejects stale evidence, non-removals,
+    /// symlinks/non-regular entries, manipulated filenames, duplicates,
+    /// and unregistered destinations before deleting anything.
+    ConfirmSyncRemovals {
+        destination: String,
+        destination_path: String,
+        removals: Vec<SyncRemovalSelection>,
+    },
+    /// Install the configured checkout's skills into one currently
+    /// registered skills destination bound by exact name and persisted
+    /// path. `skill` optionally limits the run to one exact canonical
+    /// skill directory name from that destination's skills plan; omitted
+    /// means install all skills for that destination. Omitting both
+    /// `destination` and `destination_path` is the legacy request shape
+    /// and is accepted only when the OpenCode destination is explicitly
+    /// registered with its exact default name and path. The GUI flow
+    /// never deletes `Remove` rows; pending removals are returned as
+    /// advisory evidence and confirmed only through
+    /// `ConfirmSkillRemovals`.
+    InstallSkills {
+        #[serde(
+            default,
+            deserialize_with = "deserialize_optional_present_string",
+            skip_serializing_if = "Option::is_none"
+        )]
+        destination: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_optional_present_string",
+            skip_serializing_if = "Option::is_none"
+        )]
+        destination_path: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_optional_present_string",
+            skip_serializing_if = "Option::is_none"
+        )]
+        skill: Option<String>,
+    },
+    /// Delete one or more owned skill targets explicitly selected and
+    /// confirmed from a Skills result. The frontend sends the checkout
+    /// path, bound destination, and per-skill target/owned hashes from
+    /// the evidence. The backend replans each row against the current
+    /// checkout, destination, and persisted manifest, rejecting stale
+    /// evidence, non-removals, reappeared sources, ownership drift,
+    /// manipulated names, duplicates, and unregistered destinations
+    /// before touching that row. Preflight rejects malformed/duplicate
+    /// selections before any deletion. Like `ConfirmSyncRemovals`,
+    /// processing is per-row: successful rows persist immediately with
+    /// no rollback and invalid rows return `ok=false` `error` outcomes
+    /// while other selected rows may still complete; destination,
+    /// checkout, or manifest drift aborts the job as `failed` with the
+    /// partial outcomes/state.
+    ConfirmSkillRemovals {
+        checkout_path: String,
+        destination: String,
+        destination_path: String,
+        removals: Vec<SkillRemovalSelection>,
+    },
     /// Install a single tool from the bundled
     /// `DEFAULT_CATALOG` by id. The backend looks the entry
     /// up itself; the frontend never supplies a URL / hash /
@@ -220,27 +320,83 @@ pub enum OperationRequest {
     DiscoverModels,
 }
 
-/// Wire mirror of [`agenthd::store::SyncTarget`]. The lib
-/// enum serializes to `"OpenCode"` / `"Pi"`, but the
-/// `snake_case` discriminant the spike uses elsewhere prefers
-/// lowercase, so the wire form is the lowercase form. The
-/// helper [`SyncAgentTarget::as_lib_target`] is the single
-/// source of truth for the conversion — the lib never sees
-/// the wire form.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SyncAgentTarget {
-    Opencode,
-    Pi,
+/// One conflict selected from a Sync result and echoed back for
+/// confirmation. `source_hash` is the canonical base bytes hash and
+/// `target_hash` is the current conflicting target file hash; both must
+/// still match when the backend revalidates the resolution.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SyncConflictSelection {
+    pub filename: String,
+    pub source_hash: String,
+    pub target_hash: String,
 }
 
-impl SyncAgentTarget {
-    pub fn as_lib_target(self) -> SyncTarget {
-        match self {
-            SyncAgentTarget::Opencode => SyncTarget::OpenCode,
-            SyncAgentTarget::Pi => SyncTarget::Pi,
-        }
-    }
+/// Conflict evidence attached to a Sync result so the frontend can render a
+/// confirmation bound to the exact destination, file, and content hashes the
+/// planner observed. It is advisory evidence only: `ResolveSyncConflicts`
+/// revalidates everything against the live plan and bytes before writing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConflictEvidence {
+    pub destination: String,
+    pub destination_path: String,
+    pub filename: String,
+    pub source_hash: String,
+    pub target_hash: String,
+}
+
+/// One removal selected from a Sync result and echoed back for
+/// confirmation. Both hashes come from the `Remove` plan row; the
+/// backend replans and refuses the row if the status or either hash
+/// no longer matches.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SyncRemovalSelection {
+    pub filename: String,
+    pub target_hash: String,
+    pub owned_hash: String,
+}
+
+/// Removal evidence attached to a Sync result. It is advisory only:
+/// `ConfirmSyncRemovals` revalidates destination, filename, status,
+/// live target hash, and manifest ownership before deleting.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RemovalEvidence {
+    pub destination: String,
+    pub destination_path: String,
+    pub filename: String,
+    pub target_hash: String,
+    pub owned_hash: String,
+}
+
+/// One skill removal selected from a Skills result and echoed back for
+/// confirmation. Both hashes come from the `Remove` plan row; the
+/// backend replans and refuses the row if the status, source absence,
+/// ownership, or either hash no longer matches.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SkillRemovalSelection {
+    pub name: String,
+    pub target_hash: String,
+    pub owned_hash: String,
+}
+
+/// Skill removal evidence attached to an `InstallSkills` report. It is
+/// advisory only: `ConfirmSkillRemovals` revalidates the checkout
+/// binding, exact destination registration, persisted manifest
+/// ownership, plan status, source absence, and both hashes before
+/// deleting.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SkillRemovalEvidence {
+    pub checkout_path: String,
+    pub destination: String,
+    pub destination_path: String,
+    pub name: String,
+    pub target_hash: String,
+    pub owned_hash: String,
 }
 
 /// Terminal `Finish` shape the frontend renders. Mirrors
@@ -303,12 +459,25 @@ impl From<Progress> for JobProgress {
 /// frontend can render as a list row. The lib's `ok` flag
 /// is honored as-is so a `skipped` row stays `skipped`
 /// (no `ok = true` flattening).
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RowOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_path: Option<String>,
     pub name: String,
     pub action: String,
     pub detail: String,
     pub ok: bool,
+    /// Structured conflict discriminator. Kept false/omitted for non-conflict
+    /// rows and for legacy skipped outcomes; `action` and `detail` retain
+    /// their historical values.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub conflict: bool,
 }
 
 /// Wire projection of `install_tool_controlled`'s
@@ -386,9 +555,34 @@ pub enum JobReport {
     SyncAgents {
         outcomes: Vec<RowOutcome>,
         #[serde(default)]
+        conflicts: Vec<ConflictEvidence>,
+        #[serde(default)]
+        removals: Vec<RemovalEvidence>,
+        #[serde(default)]
+        observed_state: Option<serde_json::Value>,
+    },
+    ResolveSyncConflicts {
+        outcomes: Vec<RowOutcome>,
+        #[serde(default)]
+        observed_state: Option<serde_json::Value>,
+    },
+    ConfirmSyncRemovals {
+        outcomes: Vec<RowOutcome>,
+        #[serde(default)]
         observed_state: Option<serde_json::Value>,
     },
     InstallSkills {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination_path: Option<String>,
+        outcomes: Vec<RowOutcome>,
+        #[serde(default)]
+        removals: Vec<SkillRemovalEvidence>,
+        #[serde(default)]
+        observed_state: Option<serde_json::Value>,
+    },
+    ConfirmSkillRemovals {
         outcomes: Vec<RowOutcome>,
         #[serde(default)]
         observed_state: Option<serde_json::Value>,
@@ -1099,6 +1293,14 @@ pub(super) fn resolve_ready_scoped_paths(
 pub struct JobContext {
     pub paths: Option<agenthd::store::Paths>,
     pub state: Option<State>,
+    /// Exact registered destination bound for SyncAgents. The worker
+    /// uses this bound name+path snapshot; core rechecks exact
+    /// registration before each write so removal/redirection fails closed.
+    pub destination: Option<Destination>,
+    /// Exact registered skills destination bound for InstallSkills. The
+    /// worker uses this bound name+path snapshot; core rechecks exact
+    /// registration before each write so removal/redirection fails closed.
+    pub skill_destination: Option<SkillDestination>,
 }
 
 /// Resolve a [`JobContext`] for the given `request`. The
@@ -1154,13 +1356,93 @@ where
     F: FnOnce() -> Result<agenthd::store::Paths, OperationError>,
 {
     match request {
-        OperationRequest::SyncAgents { .. } | OperationRequest::InstallSkills => {
+        OperationRequest::SyncAgents {
+            destination,
+            destination_path,
+            ..
+        }
+        | OperationRequest::ResolveSyncConflicts {
+            destination,
+            destination_path,
+            ..
+        }
+        | OperationRequest::ConfirmSyncRemovals {
+            destination,
+            destination_path,
+            ..
+        } => {
             let paths = paths_factory()?;
             let scoped = resolve_ready_scoped_paths(&paths)?;
+            let bound = lookup_registered_destination(&scoped, &destination, &destination_path)?;
             let state = load_state_for(&scoped)?;
             Ok(JobContext {
                 paths: Some(scoped),
                 state: Some(state),
+                destination: Some(bound),
+                skill_destination: None,
+            })
+        }
+        OperationRequest::InstallSkills {
+            destination,
+            destination_path,
+            ..
+        } => {
+            let paths = paths_factory()?;
+            let scoped = resolve_ready_scoped_paths(&paths)?;
+            let bound = crate::resolve_skill_install_destination(
+                &scoped,
+                destination.as_deref(),
+                destination_path.as_deref(),
+            )
+            .map_err(|message| OperationError::FailedPreconditions { message })?;
+            let state = load_state_for(&scoped)?;
+            Ok(JobContext {
+                paths: Some(scoped),
+                state: Some(state),
+                destination: None,
+                skill_destination: Some(bound),
+            })
+        }
+        OperationRequest::ConfirmSkillRemovals {
+            checkout_path,
+            destination,
+            destination_path,
+            ..
+        } => {
+            let paths = paths_factory()?;
+            let scoped = resolve_ready_scoped_paths(&paths)?;
+            let current_checkout = scoped
+                .canonical_dir
+                .parent()
+                .map(|path| path.to_path_buf())
+                .ok_or_else(|| OperationError::FailedPreconditions {
+                    message: format!(
+                        "canonical source `{}` has no parent directory",
+                        scoped.canonical_dir.display()
+                    ),
+                })?;
+            if checkout_path.trim().is_empty()
+                || PathBuf::from(&checkout_path) != current_checkout
+            {
+                return Err(OperationError::FailedPreconditions {
+                    message: format!(
+                        "configured checkout changed from `{checkout_path}` to `{}`; refresh Skills before confirming removals",
+                        current_checkout.display()
+                    ),
+                });
+            }
+            let bound = crate::resolve_skill_install_destination(
+                &scoped,
+                Some(&destination),
+                Some(&destination_path),
+            )
+            .map_err(|message| OperationError::FailedPreconditions { message })?;
+            let state = load_state_for(&scoped)?;
+            Ok(JobContext {
+                paths: Some(scoped),
+                state: Some(state),
+                destination: None,
+                skill_destination: Some(bound),
             })
         }
         OperationRequest::InstallTool { .. } => {
@@ -1173,6 +1455,8 @@ where
             Ok(JobContext {
                 paths: Some(paths),
                 state: None,
+                destination: None,
+                skill_destination: None,
             })
         }
         OperationRequest::DiscoverModels => {
@@ -1185,9 +1469,43 @@ where
             Ok(JobContext {
                 paths: None,
                 state: None,
+                destination: None,
+                skill_destination: None,
             })
         }
     }
+}
+
+/// Bind the exact currently registered destination by name using the
+/// scoped paths. A removed/renamed destination fails before any worker
+/// mutation; a later redirect is rejected by core's per-row exact
+/// registration recheck because the bound path snapshot is used.
+fn lookup_registered_destination(
+    scoped: &agenthd::store::Paths,
+    name: &str,
+    expected_path: &str,
+) -> Result<Destination, OperationError> {
+    let destinations =
+        load_destinations(scoped).map_err(|e| OperationError::FailedPreconditions {
+            message: format!("read destinations: {e}"),
+        })?;
+    let destination = destinations
+        .into_iter()
+        .find(|destination| destination.name == name)
+        .ok_or_else(|| OperationError::FailedPreconditions {
+            message: format!(
+                "destination `{name}` is not registered; configure it in Settings before syncing"
+            ),
+        })?;
+    if expected_path.trim().is_empty() || destination.path.as_str() != expected_path {
+        return Err(OperationError::FailedPreconditions {
+            message: format!(
+                "destination `{name}` path changed from `{expected_path}` to `{}`; refresh destinations before syncing",
+                destination.path
+            ),
+        });
+    }
+    Ok(destination)
 }
 
 /// Production wrapper: the factory is
@@ -1237,23 +1555,159 @@ fn lookup_catalog_entry(tool_id: &str) -> Result<&'static ToolCatalogEntry, Oper
 fn project_agents_outcomes(outcomes: Vec<agenthd::store::ApplyOutcome>) -> Vec<RowOutcome> {
     outcomes
         .into_iter()
-        .map(|o| RowOutcome {
-            name: o.filename,
-            action: o.action,
-            detail: o.detail,
-            ok: o.ok,
+        .map(|o| {
+            let conflict = o.action == "skipped"
+                && o.detail == format!("status: {}", SyncStatus::Conflict.label());
+            RowOutcome {
+                destination: None,
+                destination_path: None,
+                name: o.filename,
+                action: o.action,
+                detail: o.detail,
+                ok: o.ok,
+                conflict,
+            }
         })
         .collect()
 }
 
-fn project_skills_outcomes(outcomes: Vec<agenthd::store::SkillOutcome>) -> Vec<RowOutcome> {
+/// Collect the current conflict rows for the bound destination after a Sync
+/// run. Read-only re-plan; failures are best-effort (the Sync report still
+/// preserves its outcomes even if the evidence refresh cannot run).
+fn collect_conflict_evidence(
+    paths: &agenthd::store::Paths,
+    state: &State,
+    destination: &Destination,
+    agent: Option<&str>,
+) -> Vec<ConflictEvidence> {
+    let items = match agent {
+        Some(filename) => match plan_for_agent(paths, state, destination, filename) {
+            Ok(Some(item)) => vec![item],
+            _ => return Vec::new(),
+        },
+        None => match plan_for(paths, state, destination) {
+            Ok(items) => items,
+            Err(_) => return Vec::new(),
+        },
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            if item.status != SyncStatus::Conflict {
+                return None;
+            }
+            let source_hash = item.canonical_hash?;
+            let target_hash = item.target_hash?;
+            Some(ConflictEvidence {
+                destination: destination.name.clone(),
+                destination_path: destination.path.clone(),
+                filename: item.filename,
+                source_hash,
+                target_hash,
+            })
+        })
+        .collect()
+}
+
+/// Collect the current `Remove` rows for the bound skill destination
+/// after an `InstallSkills` run. Same read-only best-effort contract as
+/// agent removals: only rows whose action is `Remove` are exposed, and
+/// scoped runs report only the selected skill.
+fn collect_skill_removal_evidence(
+    paths: &agenthd::store::Paths,
+    state: &State,
+    destination: &SkillDestination,
+    skill: Option<&str>,
+) -> Vec<SkillRemovalEvidence> {
+    let Some(checkout_path) = paths
+        .canonical_dir
+        .parent()
+        .map(|path| path.to_string_lossy().into_owned())
+    else {
+        return Vec::new();
+    };
+    let items = match plan_skills_for_destination(paths, state, destination) {
+        Ok(items) => items,
+        Err(_) => return Vec::new(),
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            if item.action != SkillAction::Remove {
+                return None;
+            }
+            if item.source_tree_hash.is_some() || item.skill_name.is_some() {
+                return None;
+            }
+            if let Some(skill) = skill {
+                if item.name != skill {
+                    return None;
+                }
+            }
+            let target_hash = item.target_tree_hash?;
+            let owned_hash = item.owned_tree_hash?;
+            Some(SkillRemovalEvidence {
+                checkout_path: checkout_path.clone(),
+                destination: destination.name.clone(),
+                destination_path: destination.path.clone(),
+                name: item.name,
+                target_hash,
+                owned_hash,
+            })
+        })
+        .collect()
+}
+
+/// Collect the current `Remove` rows for the bound destination after a
+/// Sync run. Same read-only best-effort contract as conflicts.
+fn collect_removal_evidence(
+    paths: &agenthd::store::Paths,
+    state: &State,
+    destination: &Destination,
+    agent: Option<&str>,
+) -> Vec<RemovalEvidence> {
+    let items = match agent {
+        Some(filename) => match plan_for_agent(paths, state, destination, filename) {
+            Ok(Some(item)) => vec![item],
+            _ => return Vec::new(),
+        },
+        None => match plan_for(paths, state, destination) {
+            Ok(items) => items,
+            Err(_) => return Vec::new(),
+        },
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            if item.status != SyncStatus::Remove {
+                return None;
+            }
+            let target_hash = item.target_hash?;
+            let owned_hash = item.last_installed_hash?;
+            Some(RemovalEvidence {
+                destination: destination.name.clone(),
+                destination_path: destination.path.clone(),
+                filename: item.filename,
+                target_hash,
+                owned_hash,
+            })
+        })
+        .collect()
+}
+
+fn project_skill_destination_outcomes(
+    outcomes: Vec<agenthd::store::SkillDestinationOutcome>,
+) -> Vec<RowOutcome> {
     outcomes
         .into_iter()
-        .map(|o| RowOutcome {
-            name: o.name,
-            action: o.action,
-            detail: o.detail,
-            ok: o.ok,
+        .map(|entry| RowOutcome {
+            destination: Some(entry.destination.name),
+            destination_path: Some(entry.destination.path),
+            name: entry.outcome.name,
+            action: entry.outcome.action,
+            detail: entry.outcome.detail,
+            ok: entry.outcome.ok,
+            conflict: entry.outcome.conflict,
         })
         .collect()
 }
@@ -1587,7 +2041,11 @@ fn run_worker(
     let sink = progress_sink(Arc::clone(&registry), Arc::clone(&emit), job_id.clone());
     let mut sink = sink;
     match request {
-        OperationRequest::SyncAgents { target } => {
+        OperationRequest::SyncAgents {
+            destination,
+            destination_path,
+            agent,
+        } => {
             // Sync and Skills carry `state`; Tools and
             // Discovery do not. The non-`None` arms
             // unwrap because the production resolver
@@ -1601,11 +2059,213 @@ fn run_worker(
                 .paths
                 .as_ref()
                 .expect("sync resolver must populate paths");
+            let bound = ctx
+                .destination
+                .expect("sync resolver must bind registered destination");
             let boxed: &mut dyn FnMut(Progress) = &mut sink;
-            let report = plan_then_apply_agents_safe_controlled(
+            let report = plan_then_apply_agents_safe_controlled_scoped(
                 paths,
                 state,
-                target.as_lib_target(),
+                &bound,
+                agent.as_deref(),
+                &token,
+                boxed,
+            );
+            let (post_state, outcomes) = report.partial;
+            let conflicts = collect_conflict_evidence(paths, &post_state, &bound, agent.as_deref());
+            let removals = collect_removal_evidence(paths, &post_state, &bound, agent.as_deref());
+            let observed = project_observed_state(&post_state);
+            publish_terminal(
+                &registry,
+                &emit,
+                &job_id,
+                &OperationRequest::SyncAgents {
+                    destination,
+                    destination_path,
+                    agent,
+                },
+                report.finish,
+                report.error,
+                JobReport::SyncAgents {
+                    outcomes: project_agents_outcomes(outcomes),
+                    conflicts,
+                    removals,
+                    observed_state: Some(observed),
+                },
+            );
+        }
+        OperationRequest::ResolveSyncConflicts {
+            destination,
+            destination_path,
+            conflicts,
+        } => {
+            let state = ctx.state.expect("conflict resolver must populate state");
+            let paths = ctx
+                .paths
+                .as_ref()
+                .expect("conflict resolver must populate paths");
+            let bound = ctx
+                .destination
+                .expect("conflict resolver must bind registered destination");
+            let report_request = OperationRequest::ResolveSyncConflicts {
+                destination: destination.clone(),
+                destination_path: destination_path.clone(),
+                conflicts: conflicts.clone(),
+            };
+            let selections: Vec<ConflictSelection> = conflicts
+                .into_iter()
+                .map(|selection| ConflictSelection {
+                    filename: selection.filename,
+                    source_hash: selection.source_hash,
+                    target_hash: selection.target_hash,
+                })
+                .collect();
+            let boxed: &mut dyn FnMut(Progress) = &mut sink;
+            let report = agenthd::store::apply_conflict_resolutions_controlled(
+                paths, state, &bound, selections, &token, boxed,
+            );
+            let (post_state, outcomes) = report.partial;
+            let observed = project_observed_state(&post_state);
+            publish_terminal(
+                &registry,
+                &emit,
+                &job_id,
+                &report_request,
+                report.finish,
+                report.error,
+                JobReport::ResolveSyncConflicts {
+                    outcomes: project_agents_outcomes(outcomes),
+                    observed_state: Some(observed),
+                },
+            );
+        }
+        OperationRequest::ConfirmSyncRemovals {
+            destination,
+            destination_path,
+            removals,
+        } => {
+            let state = ctx.state.expect("removal resolver must populate state");
+            let paths = ctx
+                .paths
+                .as_ref()
+                .expect("removal resolver must populate paths");
+            let bound = ctx
+                .destination
+                .expect("removal resolver must bind registered destination");
+            let report_request = OperationRequest::ConfirmSyncRemovals {
+                destination: destination.clone(),
+                destination_path: destination_path.clone(),
+                removals: removals.clone(),
+            };
+            let selections: Vec<RemovalSelection> = removals
+                .into_iter()
+                .map(|selection| RemovalSelection {
+                    filename: selection.filename,
+                    target_hash: selection.target_hash,
+                    owned_hash: selection.owned_hash,
+                })
+                .collect();
+            let boxed: &mut dyn FnMut(Progress) = &mut sink;
+            let report = apply_removals_controlled(paths, state, &bound, selections, &token, boxed);
+            let (post_state, outcomes) = report.partial;
+            let observed = project_observed_state(&post_state);
+            publish_terminal(
+                &registry,
+                &emit,
+                &job_id,
+                &report_request,
+                report.finish,
+                report.error,
+                JobReport::ConfirmSyncRemovals {
+                    outcomes: project_agents_outcomes(outcomes),
+                    observed_state: Some(observed),
+                },
+            );
+        }
+        OperationRequest::InstallSkills {
+            destination,
+            destination_path,
+            skill,
+        } => {
+            let state = ctx.state.expect("skills resolver must populate state");
+            let paths = ctx
+                .paths
+                .as_ref()
+                .expect("skills resolver must populate paths");
+            let bound = ctx
+                .skill_destination
+                .expect("skills resolver must bind registered skill destination");
+            let report_request = OperationRequest::InstallSkills {
+                destination: destination.clone(),
+                destination_path: destination_path.clone(),
+                skill: skill.clone(),
+            };
+            let bound_name = bound.name.clone();
+            let bound_path = bound.path.clone();
+            let boxed: &mut dyn FnMut(Progress) = &mut sink;
+            let report = plan_then_apply_skills_safe_for_destination_controlled_scoped(
+                paths,
+                state,
+                &bound,
+                skill.as_deref(),
+                &token,
+                boxed,
+            );
+            let (post_state, outcomes) = report.partial;
+            let removals =
+                collect_skill_removal_evidence(paths, &post_state, &bound, skill.as_deref());
+            let observed = project_observed_state(&post_state);
+            publish_terminal(
+                &registry,
+                &emit,
+                &job_id,
+                &report_request,
+                report.finish,
+                report.error,
+                JobReport::InstallSkills {
+                    destination: Some(bound_name),
+                    destination_path: Some(bound_path),
+                    outcomes: project_skill_destination_outcomes(outcomes),
+                    removals,
+                    observed_state: Some(observed),
+                },
+            );
+        }
+        OperationRequest::ConfirmSkillRemovals {
+            checkout_path,
+            destination,
+            destination_path,
+            removals,
+        } => {
+            let state = ctx.state.expect("skill removal resolver must populate state");
+            let paths = ctx
+                .paths
+                .as_ref()
+                .expect("skill removal resolver must populate paths");
+            let bound = ctx
+                .skill_destination
+                .expect("skill removal resolver must bind registered skill destination");
+            let report_request = OperationRequest::ConfirmSkillRemovals {
+                checkout_path: checkout_path.clone(),
+                destination: destination.clone(),
+                destination_path: destination_path.clone(),
+                removals: removals.clone(),
+            };
+            let selections: Vec<agenthd::store::SkillRemovalSelection> = removals
+                .into_iter()
+                .map(|selection| agenthd::store::SkillRemovalSelection {
+                    name: selection.name,
+                    target_hash: selection.target_hash,
+                    owned_hash: selection.owned_hash,
+                })
+                .collect();
+            let boxed: &mut dyn FnMut(Progress) = &mut sink;
+            let report = apply_skill_removals_controlled(
+                paths,
+                state,
+                &checkout_path,
+                &bound,
+                selections,
                 &token,
                 boxed,
             );
@@ -1615,34 +2275,11 @@ fn run_worker(
                 &registry,
                 &emit,
                 &job_id,
-                &OperationRequest::SyncAgents { target },
+                &report_request,
                 report.finish,
                 report.error,
-                JobReport::SyncAgents {
-                    outcomes: project_agents_outcomes(outcomes),
-                    observed_state: Some(observed),
-                },
-            );
-        }
-        OperationRequest::InstallSkills => {
-            let state = ctx.state.expect("skills resolver must populate state");
-            let paths = ctx
-                .paths
-                .as_ref()
-                .expect("skills resolver must populate paths");
-            let boxed: &mut dyn FnMut(Progress) = &mut sink;
-            let report = plan_then_apply_skills_controlled(paths, state, &token, boxed);
-            let (post_state, outcomes) = report.partial;
-            let observed = project_observed_state(&post_state);
-            publish_terminal(
-                &registry,
-                &emit,
-                &job_id,
-                &OperationRequest::InstallSkills,
-                report.finish,
-                report.error,
-                JobReport::InstallSkills {
-                    outcomes: project_skills_outcomes(outcomes),
+                JobReport::ConfirmSkillRemovals {
+                    outcomes: project_skill_destination_outcomes(outcomes),
                     observed_state: Some(observed),
                 },
             );
@@ -1991,6 +2628,19 @@ pub fn guarded_short<F, I>(
 where
     F: FnOnce(I) -> Result<String, String>,
 {
+    guarded_short_result(registry, input, helper)
+}
+
+/// Generic form of [`guarded_short`] for short mutations whose result
+/// is a typed response instead of a string.
+pub fn guarded_short_result<F, I, T>(
+    registry: &OperationRegistry,
+    input: I,
+    helper: F,
+) -> ShortOutcome<T>
+where
+    F: FnOnce(I) -> Result<T, String>,
+{
     let _guard = ShortGuard::try_acquire(registry)?;
     let outcome = helper(input);
     outcome.map_err(|message| OperationError::FailedPreconditions { message })
@@ -2106,12 +2756,20 @@ mod tests {
     fn sample_request(kind: &str) -> OperationRequest {
         match kind {
             "sync_opencode" => OperationRequest::SyncAgents {
-                target: SyncAgentTarget::Opencode,
+                destination: "OpenCode".to_string(),
+                destination_path: String::new(),
+                agent: None,
             },
             "sync_pi" => OperationRequest::SyncAgents {
-                target: SyncAgentTarget::Pi,
+                destination: "Pi".to_string(),
+                destination_path: String::new(),
+                agent: None,
             },
-            "skills" => OperationRequest::InstallSkills,
+            "skills" => OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: None,
+            },
             "tool" => OperationRequest::InstallTool {
                 tool_id: DEFAULT_CATALOG
                     .first()
@@ -2769,29 +3427,25 @@ mod tests {
     fn resolver_for(paths: &agenthd::store::Paths) -> JobContextResolver {
         let paths = paths.clone();
         Box::new(move |request: OperationRequest| {
-            // Read settings.json so we know whether the
-            // fixture is Ready / Empty / Stale. A
-            // `Ready` checkout re-points canonical_dir
-            // through `with_settings`, mirroring the
-            // production path.
             let settings_bytes = match std::fs::read(&paths.settings_file) {
                 Ok(b) => b,
                 Err(_) => {
                     return Ok(JobContext {
                         paths: Some(paths.clone()),
                         state: Some(State::default()),
+                        destination: None,
+                        skill_destination: None,
                     })
                 }
             };
             let parsed: Option<agenthd::store::Settings> =
                 serde_json::from_slice(&settings_bytes).ok();
-            let scoped_paths = match parsed.and_then(|s| {
-                let checkout_path = s.checkout_path;
-                let trimmed = checkout_path.trim();
+            let scoped_paths = match parsed.as_ref().and_then(|s| {
+                let trimmed = s.checkout_path.trim();
                 if trimmed.is_empty() {
                     return None;
                 }
-                Some(agenthd::store::Settings::new(trimmed.to_string()))
+                Some(s.clone())
             }) {
                 Some(s) => match paths.clone().with_settings(&s) {
                     Ok(scoped) => scoped,
@@ -2800,28 +3454,81 @@ mod tests {
                 None => paths.clone(),
             };
             match request {
-                OperationRequest::SyncAgents { .. } | OperationRequest::InstallSkills => {
+                OperationRequest::SyncAgents {
+                    destination,
+                    destination_path,
+                    ..
+                }
+                | OperationRequest::ResolveSyncConflicts {
+                    destination,
+                    destination_path,
+                    ..
+                }
+                | OperationRequest::ConfirmSyncRemovals {
+                    destination,
+                    destination_path,
+                    ..
+                } => {
+                    let destination = lookup_registered_destination(
+                        &scoped_paths,
+                        &destination,
+                        &destination_path,
+                    )?;
                     Ok(JobContext {
                         paths: Some(scoped_paths),
                         state: Some(State::default()),
+                        destination: Some(destination),
+                        skill_destination: None,
+                    })
+                }
+                OperationRequest::InstallSkills {
+                    destination,
+                    destination_path,
+                    ..
+                } => {
+                    let bound = crate::resolve_skill_install_destination(
+                        &scoped_paths,
+                        destination.as_deref(),
+                        destination_path.as_deref(),
+                    )
+                    .map_err(|message| OperationError::FailedPreconditions { message })?;
+                    Ok(JobContext {
+                        paths: Some(scoped_paths),
+                        state: Some(State::default()),
+                        destination: None,
+                        skill_destination: Some(bound),
+                    })
+                }
+                OperationRequest::ConfirmSkillRemovals {
+                    destination,
+                    destination_path,
+                    ..
+                } => {
+                    let bound = crate::resolve_skill_install_destination(
+                        &scoped_paths,
+                        Some(&destination),
+                        Some(&destination_path),
+                    )
+                    .map_err(|message| OperationError::FailedPreconditions { message })?;
+                    Ok(JobContext {
+                        paths: Some(scoped_paths),
+                        state: Some(State::default()),
+                        destination: None,
+                        skill_destination: Some(bound),
                     })
                 }
                 OperationRequest::InstallTool { .. } => Ok(JobContext {
                     paths: Some(paths.clone()),
                     state: None,
+                    destination: None,
+                    skill_destination: None,
                 }),
-                OperationRequest::DiscoverModels => {
-                    // Discovery is orthogonal to the
-                    // configured checkout: the production
-                    // resolver skips `Paths::from_env()`
-                    // for this arm, so the fixture
-                    // mirrors that and returns
-                    // `paths: None`.
-                    Ok(JobContext {
-                        paths: None,
-                        state: None,
-                    })
-                }
+                OperationRequest::DiscoverModels => Ok(JobContext {
+                    paths: None,
+                    state: None,
+                    destination: None,
+                    skill_destination: None,
+                }),
             }
         })
     }
@@ -2837,19 +3544,27 @@ mod tests {
     fn raw_resolver_for(paths: &agenthd::store::Paths) -> JobContextResolver {
         let paths = paths.clone();
         Box::new(move |request: OperationRequest| match request {
-            OperationRequest::SyncAgents { .. } | OperationRequest::InstallSkills => {
-                Ok(JobContext {
-                    paths: Some(paths.clone()),
-                    state: Some(State::default()),
-                })
-            }
+            OperationRequest::SyncAgents { .. }
+            | OperationRequest::ResolveSyncConflicts { .. }
+            | OperationRequest::ConfirmSyncRemovals { .. }
+            | OperationRequest::InstallSkills { .. }
+            | OperationRequest::ConfirmSkillRemovals { .. } => Ok(JobContext {
+                paths: Some(paths.clone()),
+                state: Some(State::default()),
+                destination: None,
+                skill_destination: Some(agenthd::store::default_skill_destination(&paths)),
+            }),
             OperationRequest::InstallTool { .. } => Ok(JobContext {
                 paths: Some(paths.clone()),
                 state: None,
+                destination: None,
+                skill_destination: None,
             }),
             OperationRequest::DiscoverModels => Ok(JobContext {
                 paths: None,
                 state: None,
+                destination: None,
+                skill_destination: None,
             }),
         })
     }
@@ -2926,7 +3641,9 @@ mod tests {
     #[test]
     fn operation_request_serializes_with_kind_discriminant() {
         let req = OperationRequest::SyncAgents {
-            target: SyncAgentTarget::Opencode,
+            destination: "OpenCode".to_string(),
+            destination_path: "/targets/opencode".to_string(),
+            agent: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         let obj = json.as_object().unwrap();
@@ -2934,7 +3651,14 @@ mod tests {
             obj.get("kind").and_then(|v| v.as_str()),
             Some("sync_agents")
         );
-        assert_eq!(obj.get("target").and_then(|v| v.as_str()), Some("opencode"));
+        assert_eq!(
+            obj.get("destination").and_then(|v| v.as_str()),
+            Some("OpenCode")
+        );
+        assert_eq!(
+            obj.get("destination_path").and_then(|v| v.as_str()),
+            Some("/targets/opencode")
+        );
     }
 
     #[test]
@@ -3037,17 +3761,22 @@ mod tests {
         let checkout = dir.path().join("checkout");
         let agents_dir = checkout.join("agents");
         std::fs::create_dir_all(&agents_dir).unwrap();
-        agenthd::store::save_settings(
-            &paths.settings_file,
-            &agenthd::store::Settings::new(checkout.to_string_lossy().into_owned()),
-        )
-        .unwrap();
+        let mut settings = agenthd::store::Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = vec![agenthd::store::Destination::new(
+            "OpenCode",
+            paths.target_dir.to_string_lossy().into_owned(),
+        )];
+        agenthd::store::save_settings(&paths.settings_file, &settings).unwrap();
         empty_state(&paths);
         let registry = Arc::new(OperationRegistry::new());
         let view = run_to_terminal(
             Arc::clone(&registry),
             &paths,
-            sample_request("sync_opencode"),
+            OperationRequest::SyncAgents {
+                destination: "OpenCode".to_string(),
+                destination_path: paths.target_dir.to_string_lossy().into_owned(),
+                agent: None,
+            },
         );
         let job = view.job.expect("terminal snapshot");
         assert_eq!(job.phase, JobPhase::Finished);
@@ -3055,6 +3784,8 @@ mod tests {
         match report {
             JobReport::SyncAgents {
                 outcomes,
+                conflicts,
+                removals,
                 observed_state,
             } => {
                 // No agents on a fresh fixture, so the
@@ -3064,6 +3795,7 @@ mod tests {
                 // ownership manifest the workflow
                 // produced.
                 assert!(outcomes.is_empty());
+                assert!(conflicts.is_empty());
                 assert!(observed_state.is_some());
             }
             other => panic!("expected SyncAgents, got {other:?}"),
@@ -3178,9 +3910,13 @@ mod tests {
         match parsed {
             JobReport::SyncAgents {
                 outcomes,
+                conflicts,
+                removals,
                 observed_state,
             } => {
                 assert!(outcomes.is_empty());
+                assert!(conflicts.is_empty());
+                assert!(removals.is_empty());
                 assert!(observed_state.is_none());
             }
             other => panic!("expected SyncAgents, got {other:?}"),
@@ -3448,11 +4184,22 @@ mod tests {
     fn sync_and_skills_wire_shapes_unchanged_after_installtool_fix() {
         let sync_populated = JobReport::SyncAgents {
             outcomes: vec![RowOutcome {
+                destination: None,
+                destination_path: None,
                 name: "scout".to_string(),
                 action: "wrote".to_string(),
                 detail: "ok".to_string(),
                 ok: true,
+                conflict: false,
             }],
+            conflicts: vec![ConflictEvidence {
+                destination: "OpenCode".to_string(),
+                destination_path: "/targets/opencode".to_string(),
+                filename: "scout.md".to_string(),
+                source_hash: "source".to_string(),
+                target_hash: "target".to_string(),
+            }],
+            removals: vec![],
             observed_state: Some(serde_json::json!({"a": 1, "b": 2})),
         };
         let value = serde_json::to_value(&sync_populated).expect("serialize");
@@ -3461,12 +4208,16 @@ mod tests {
             Some("sync_agents")
         );
         assert!(value.get("outcomes").is_some());
+        assert!(value.get("conflicts").is_some());
         assert!(value.get("observed_state").is_some());
         let parsed: JobReport = serde_json::from_value(value).expect("parse");
         assert!(matches!(parsed, JobReport::SyncAgents { .. }));
 
         let skills_null = JobReport::InstallSkills {
+            destination: None,
+            destination_path: None,
             outcomes: vec![],
+            removals: vec![],
             observed_state: None,
         };
         let value = serde_json::to_value(&skills_null).expect("serialize");
@@ -4062,18 +4813,22 @@ mod tests {
             "---\ndescription: default decoy\nmode: subagent\n---\nDECOY body — must not be overwritten\n",
         )
         .unwrap();
-        // Apply the configured checkout via settings.
-        agenthd::store::save_settings(
-            &paths.settings_file,
-            &agenthd::store::Settings::new(checkout.to_string_lossy().into_owned()),
-        )
-        .unwrap();
+        // Apply the configured checkout via settings with the
+        // destination this sync targets.
+        let mut settings = agenthd::store::Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = vec![agenthd::store::Destination::new(
+            "OpenCode",
+            paths.target_dir.to_string_lossy().into_owned(),
+        )];
+        agenthd::store::save_settings(&paths.settings_file, &settings).unwrap();
         let registry = Arc::new(OperationRegistry::new());
         let view = run_to_terminal(
             Arc::clone(&registry),
             &paths,
             OperationRequest::SyncAgents {
-                target: SyncAgentTarget::Opencode,
+                destination: "OpenCode".to_string(),
+                destination_path: paths.target_dir.to_string_lossy().into_owned(),
+                agent: None,
             },
         );
         let job = view.job.expect("terminal snapshot");
@@ -4085,6 +4840,158 @@ mod tests {
             decoy_bytes.contains("DECOY body"),
             "default canonical_dir must not have been overwritten, got: {decoy_bytes}"
         );
+    }
+
+    #[test]
+    fn sync_job_rejects_same_name_path_reassignment_before_binding_without_writes() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths_in(&dir);
+        let checkout = dir.path().join("checkout");
+        let agents_dir = checkout.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("scout.md"),
+            "---\ndescription: configured\nmode: subagent\n---\nbody\n",
+        )
+        .unwrap();
+        let target_a = dir.path().join("dest-a");
+        let target_b = dir.path().join("dest-b");
+        std::fs::create_dir_all(&target_a).unwrap();
+        std::fs::create_dir_all(&target_b).unwrap();
+        let mut settings = agenthd::store::Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = vec![agenthd::store::Destination::new(
+            "Team",
+            target_b.to_string_lossy().into_owned(),
+        )];
+        agenthd::store::save_settings(&paths.settings_file, &settings).unwrap();
+
+        let request = OperationRequest::SyncAgents {
+            destination: "Team".to_string(),
+            destination_path: target_a.to_string_lossy().into_owned(),
+            agent: None,
+        };
+        let err = production_request_resolve_paths_state_with_paths_factory(
+            || Ok(paths.clone()),
+            request.clone(),
+        )
+        .unwrap_err();
+        match err {
+            OperationError::FailedPreconditions { message } => {
+                assert!(message.contains("path changed"), "got: {message}");
+            }
+            other => panic!("expected FailedPreconditions, got: {other:?}"),
+        }
+        let registry = Arc::new(OperationRegistry::new());
+        let resolver_paths = paths.clone();
+        assert!(start_operation_with(
+            Arc::clone(&registry),
+            noop_emit_fn(),
+            Box::new(move |req| {
+                production_request_resolve_paths_state_with_paths_factory(
+                    || Ok(resolver_paths.clone()),
+                    req,
+                )
+            }),
+            request,
+        )
+        .is_err());
+        assert!(registry.active_job_id().is_none());
+        assert!(!target_a.join("scout.md").exists());
+        assert!(!target_b.join("scout.md").exists());
+
+        // Removal before binding also fails closed with no writes.
+        settings.destinations = Vec::new();
+        agenthd::store::save_settings(&paths.settings_file, &settings).unwrap();
+        let err = production_request_resolve_paths_state_with_paths_factory(
+            || Ok(paths.clone()),
+            OperationRequest::SyncAgents {
+                destination: "Team".to_string(),
+                destination_path: target_b.to_string_lossy().into_owned(),
+                agent: None,
+            },
+        )
+        .unwrap_err();
+        match err {
+            OperationError::FailedPreconditions { message } => {
+                assert!(message.contains("not registered"), "got: {message}");
+            }
+            other => panic!("expected FailedPreconditions, got: {other:?}"),
+        }
+        assert!(!target_a.join("scout.md").exists());
+        assert!(!target_b.join("scout.md").exists());
+    }
+
+    #[test]
+    fn sync_job_binds_exact_registered_destination_and_rejects_midrun_redirect() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths_in(&dir);
+        let checkout = dir.path().join("checkout");
+        let agents_dir = checkout.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("scout.md"),
+            "---\ndescription: configured\nmode: subagent\n---\nbody\n",
+        )
+        .unwrap();
+        let target_a = dir.path().join("dest-a");
+        let target_b = dir.path().join("dest-b");
+        std::fs::create_dir_all(&target_a).unwrap();
+        std::fs::create_dir_all(&target_b).unwrap();
+        let mut settings = agenthd::store::Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = vec![agenthd::store::Destination::new(
+            "Team",
+            target_a.to_string_lossy().into_owned(),
+        )];
+        agenthd::store::save_settings(&paths.settings_file, &settings).unwrap();
+        empty_state(&paths);
+
+        let resolver_paths = paths.clone();
+        let settings_file = paths.settings_file.clone();
+        let target_b_for_redirect = target_b.clone();
+        let resolver: JobContextResolver = Box::new(move |request| {
+            // Bind the exact destination from current settings, then
+            // simulate a redirect before the worker runs.
+            let ctx = production_request_resolve_paths_state_with_paths_factory(
+                || Ok(resolver_paths.clone()),
+                request,
+            )?;
+            let mut redirected = agenthd::store::load_settings(&settings_file)
+                .unwrap()
+                .unwrap();
+            redirected.destinations = vec![agenthd::store::Destination::new(
+                "Team",
+                target_b_for_redirect.to_string_lossy().into_owned(),
+            )];
+            agenthd::store::save_settings(&settings_file, &redirected).unwrap();
+            Ok(ctx)
+        });
+        let registry = Arc::new(OperationRegistry::new());
+        start_operation_with(
+            Arc::clone(&registry),
+            noop_emit_fn(),
+            resolver,
+            OperationRequest::SyncAgents {
+                destination: "Team".to_string(),
+                destination_path: target_a.to_string_lossy().into_owned(),
+                agent: None,
+            },
+        )
+        .unwrap();
+        for _ in 0..5000 {
+            if registry.active_job_id().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let view = registry.current_view();
+        let job = view.job.expect("terminal snapshot");
+        assert_eq!(job.finish, Some(JobFinish::Failed));
+        assert!(job
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("not currently registered")));
+        assert!(!target_a.join("scout.md").exists());
+        assert!(!target_b.join("scout.md").exists());
     }
 
     /// **Pre-fix runtime path bug (Skills).** Mirror of
@@ -4101,17 +5008,21 @@ mod tests {
         // Empty skills source: the planner finds no rows
         // and the workflow completes cleanly.
         std::fs::create_dir_all(&skills_dir).unwrap();
-        // Apply the configured checkout.
-        agenthd::store::save_settings(
-            &paths.settings_file,
-            &agenthd::store::Settings::new(checkout.to_string_lossy().into_owned()),
-        )
-        .unwrap();
+        // Apply the configured checkout with an explicit OpenCode
+        // skills destination for the legacy request shape.
+        let mut settings =
+            agenthd::store::Settings::new(checkout.to_string_lossy().into_owned());
+        settings.skill_destinations = vec![agenthd::store::default_skill_destination(&paths)];
+        agenthd::store::save_settings(&paths.settings_file, &settings).unwrap();
         let registry = Arc::new(OperationRegistry::new());
         let view = run_to_terminal(
             Arc::clone(&registry),
             &paths,
-            OperationRequest::InstallSkills,
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: None,
+            },
         );
         let job = view.job.expect("terminal snapshot");
         assert_eq!(job.phase, JobPhase::Finished);
@@ -4306,7 +5217,9 @@ mod tests {
                 })
             },
             OperationRequest::SyncAgents {
-                target: SyncAgentTarget::Opencode,
+                destination: "OpenCode".to_string(),
+                destination_path: "/unused-because-factory-fails".to_string(),
+                agent: None,
             },
         )
         .unwrap_err();
@@ -4323,6 +5236,646 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, OperationError::FailedPreconditions { .. }));
+    }
+
+    // ---------- Explicit Sync conflict resolution ----------
+
+    fn conflict_sync_fixture(
+        dir: &TempDir,
+    ) -> (agenthd::store::Paths, agenthd::store::Destination, PathBuf) {
+        let paths = paths_in(dir);
+        let checkout = dir.path().join("checkout");
+        let agents = checkout.join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        for name in ["scout", "worker", "other"] {
+            fs::write(
+                agents.join(format!("{name}.md")),
+                format!("---\ndescription: {name}\nmode: subagent\n---\ncanonical {name} body\n"),
+            )
+            .unwrap();
+        }
+        let target_dir = dir.path().join("team");
+        fs::create_dir_all(&target_dir).unwrap();
+        for name in ["scout", "worker", "other"] {
+            fs::write(
+                target_dir.join(format!("{name}.md")),
+                format!("external {name} bytes"),
+            )
+            .unwrap();
+        }
+        let destination =
+            agenthd::store::Destination::new("Team", target_dir.to_string_lossy().into_owned());
+        let mut settings = agenthd::store::Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = vec![destination.clone()];
+        agenthd::store::save_settings(&paths.settings_file, &settings).unwrap();
+        empty_state(&paths);
+        let paths = paths.with_settings(&settings).unwrap();
+        (paths, destination, target_dir)
+    }
+
+    fn run_to_terminal_loading_state(
+        registry: Arc<OperationRegistry>,
+        paths: &agenthd::store::Paths,
+        request: OperationRequest,
+    ) -> CurrentView {
+        let resolver_paths = paths.clone();
+        let resolver: JobContextResolver = Box::new(move |request| {
+            production_request_resolve_paths_state_with_paths_factory(
+                || Ok(resolver_paths.clone()),
+                request,
+            )
+        });
+        start_operation_with(Arc::clone(&registry), noop_emit_fn(), resolver, request)
+            .expect("start");
+        for _ in 0..5000 {
+            if registry.active_job_id().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        registry.current_view()
+    }
+
+    fn run_sync_conflict_evidence(
+        paths: &agenthd::store::Paths,
+        destination: &Destination,
+    ) -> (CurrentView, Vec<ConflictEvidence>) {
+        let view = run_to_terminal_loading_state(
+            Arc::new(OperationRegistry::new()),
+            paths,
+            OperationRequest::SyncAgents {
+                destination: destination.name.clone(),
+                destination_path: destination.path.clone(),
+                agent: None,
+            },
+        );
+        let report = view
+            .job
+            .as_ref()
+            .and_then(|job| job.report.as_ref())
+            .expect("sync terminal report");
+        let conflicts = match report {
+            JobReport::SyncAgents { conflicts, .. } => conflicts.clone(),
+            other => panic!("expected SyncAgents report, got {other:?}"),
+        };
+        (view, conflicts)
+    }
+
+    fn selection_from(evidence: &ConflictEvidence) -> SyncConflictSelection {
+        SyncConflictSelection {
+            filename: evidence.filename.clone(),
+            source_hash: evidence.source_hash.clone(),
+            target_hash: evidence.target_hash.clone(),
+        }
+    }
+
+    fn resolve_conflicts_request(
+        destination: &Destination,
+        conflicts: Vec<SyncConflictSelection>,
+    ) -> OperationRequest {
+        OperationRequest::ResolveSyncConflicts {
+            destination: destination.name.clone(),
+            destination_path: destination.path.clone(),
+            conflicts,
+        }
+    }
+
+    #[test]
+    fn resolve_sync_conflicts_resolves_selected_conflicts_and_persists_ownership() {
+        let dir = TempDir::new().unwrap();
+        let (paths, destination, target_dir) = conflict_sync_fixture(&dir);
+        let (sync_view, evidence) = run_sync_conflict_evidence(&paths, &destination);
+        let sync_job = sync_view.job.expect("sync terminal");
+        assert_eq!(sync_job.finish, Some(JobFinish::Completed));
+        assert_eq!(evidence.len(), 3);
+        let scout = evidence
+            .iter()
+            .find(|entry| entry.filename == "scout.md")
+            .unwrap()
+            .clone();
+        let worker = evidence
+            .iter()
+            .find(|entry| entry.filename == "worker.md")
+            .unwrap()
+            .clone();
+        assert_eq!(scout.destination, "Team");
+        assert_eq!(scout.destination_path, destination.path);
+        assert_eq!(
+            scout.source_hash,
+            agenthd::store::hash_file(&paths.canonical_dir.join("scout.md"))
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(
+            scout.target_hash,
+            agenthd::store::hash_file(&target_dir.join("scout.md"))
+                .unwrap()
+                .unwrap()
+        );
+
+        let request = resolve_conflicts_request(
+            &destination,
+            vec![selection_from(&scout), selection_from(&worker)],
+        );
+        let view =
+            run_to_terminal_loading_state(Arc::new(OperationRegistry::new()), &paths, request);
+        let job = view.job.expect("resolve terminal");
+        assert_eq!(job.phase, JobPhase::Finished);
+        assert_eq!(job.finish, Some(JobFinish::Completed));
+        let report = job.report.expect("resolve report");
+        match report {
+            JobReport::ResolveSyncConflicts {
+                outcomes,
+                observed_state,
+            } => {
+                assert_eq!(outcomes.len(), 2);
+                assert!(outcomes
+                    .iter()
+                    .all(|outcome| outcome.ok && outcome.action == "resolved"));
+                assert!(observed_state.is_some());
+            }
+            other => panic!("expected ResolveSyncConflicts, got {other:?}"),
+        }
+
+        assert_eq!(
+            fs::read(target_dir.join("scout.md")).unwrap(),
+            fs::read(paths.canonical_dir.join("scout.md")).unwrap()
+        );
+        assert_eq!(
+            fs::read(target_dir.join("worker.md")).unwrap(),
+            fs::read(paths.canonical_dir.join("worker.md")).unwrap()
+        );
+        assert_eq!(
+            fs::read(target_dir.join("other.md")).unwrap(),
+            b"external other bytes"
+        );
+        let state = State::load(&paths.state_file).unwrap();
+        let owned = state.installed_for_destination(&paths, &target_dir);
+        assert_eq!(owned.get("scout.md"), Some(&scout.source_hash));
+        assert_eq!(owned.get("worker.md"), Some(&worker.source_hash));
+        assert!(!owned.contains_key("other.md"));
+
+        let (_second_sync, remaining) = run_sync_conflict_evidence(&paths, &destination);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].filename, "other.md");
+    }
+
+    #[test]
+    fn resolve_sync_conflicts_partial_preserves_valid_row_and_rejects_changed_target() {
+        let dir = TempDir::new().unwrap();
+        let (paths, destination, target_dir) = conflict_sync_fixture(&dir);
+        let (_sync_view, evidence) = run_sync_conflict_evidence(&paths, &destination);
+        let scout = evidence
+            .iter()
+            .find(|entry| entry.filename == "scout.md")
+            .unwrap()
+            .clone();
+        let worker = evidence
+            .iter()
+            .find(|entry| entry.filename == "worker.md")
+            .unwrap()
+            .clone();
+        fs::write(target_dir.join("worker.md"), b"changed after confirmation").unwrap();
+
+        let request = resolve_conflicts_request(
+            &destination,
+            vec![selection_from(&scout), selection_from(&worker)],
+        );
+        let view =
+            run_to_terminal_loading_state(Arc::new(OperationRegistry::new()), &paths, request);
+        let job = view.job.expect("resolve terminal");
+        assert_eq!(job.finish, Some(JobFinish::Completed));
+        let report = job.report.expect("resolve report");
+        let outcomes = match report {
+            JobReport::ResolveSyncConflicts { outcomes, .. } => outcomes,
+            other => panic!("expected ResolveSyncConflicts, got {other:?}"),
+        };
+        assert_eq!(outcomes.len(), 2);
+        let scout_outcome = outcomes
+            .iter()
+            .find(|outcome| outcome.name == "scout.md")
+            .unwrap();
+        assert!(scout_outcome.ok);
+        assert_eq!(scout_outcome.action, "resolved");
+        let worker_outcome = outcomes
+            .iter()
+            .find(|outcome| outcome.name == "worker.md")
+            .unwrap();
+        assert!(!worker_outcome.ok);
+        assert_eq!(worker_outcome.action, "error");
+        assert!(
+            worker_outcome.detail.contains("changed since confirmation"),
+            "got: {}",
+            worker_outcome.detail
+        );
+
+        assert_eq!(
+            fs::read(target_dir.join("scout.md")).unwrap(),
+            fs::read(paths.canonical_dir.join("scout.md")).unwrap()
+        );
+        assert_eq!(
+            fs::read(target_dir.join("worker.md")).unwrap(),
+            b"changed after confirmation"
+        );
+        let state = State::load(&paths.state_file).unwrap();
+        let owned = state.installed_for_destination(&paths, &target_dir);
+        assert_eq!(owned.get("scout.md"), Some(&scout.source_hash));
+        assert!(!owned.contains_key("worker.md"));
+    }
+
+    #[test]
+    fn resolve_sync_conflicts_rejects_manipulated_paths_and_empty_or_duplicate_selection_without_writes(
+    ) {
+        let dir = TempDir::new().unwrap();
+        let (paths, destination, target_dir) = conflict_sync_fixture(&dir);
+        let (_sync_view, evidence) = run_sync_conflict_evidence(&paths, &destination);
+        let scout = evidence
+            .iter()
+            .find(|entry| entry.filename == "scout.md")
+            .unwrap()
+            .clone();
+        let target_before = fs::read(target_dir.join("scout.md")).unwrap();
+        let state_before = fs::read(&paths.state_file).unwrap();
+
+        let view = run_to_terminal_loading_state(
+            Arc::new(OperationRegistry::new()),
+            &paths,
+            resolve_conflicts_request(&destination, Vec::new()),
+        );
+        let job = view.job.expect("empty selection terminal");
+        assert_eq!(job.finish, Some(JobFinish::Failed));
+        assert!(job
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("no conflicts selected")));
+
+        for bad in [
+            "../escape.md",
+            "/tmp/escape.md",
+            "nested/scout.md",
+            "scout.txt",
+            "..",
+        ] {
+            let request = resolve_conflicts_request(
+                &destination,
+                vec![SyncConflictSelection {
+                    filename: bad.to_string(),
+                    source_hash: scout.source_hash.clone(),
+                    target_hash: scout.target_hash.clone(),
+                }],
+            );
+            let view =
+                run_to_terminal_loading_state(Arc::new(OperationRegistry::new()), &paths, request);
+            let job = view.job.expect("manipulated path terminal");
+            assert_eq!(job.finish, Some(JobFinish::Failed), "filename {bad}");
+            assert!(
+                job.error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("plain .md")),
+                "filename {bad}, error: {:?}",
+                job.error
+            );
+        }
+        let view = run_to_terminal_loading_state(
+            Arc::new(OperationRegistry::new()),
+            &paths,
+            resolve_conflicts_request(
+                &destination,
+                vec![selection_from(&scout), selection_from(&scout)],
+            ),
+        );
+        let job = view.job.expect("duplicate terminal");
+        assert_eq!(job.finish, Some(JobFinish::Failed));
+        assert!(job
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("duplicate conflict selection")));
+
+        assert_eq!(
+            fs::read(target_dir.join("scout.md")).unwrap(),
+            target_before
+        );
+        assert_eq!(fs::read(&paths.state_file).unwrap(), state_before);
+        assert!(!dir.path().join("escape.md").exists());
+        assert!(!target_dir.join("nested").exists());
+    }
+
+    #[test]
+    fn resolve_sync_conflicts_rejects_non_conflict_and_changed_source_without_touching_target() {
+        let dir = TempDir::new().unwrap();
+        let (paths, destination, target_dir) = conflict_sync_fixture(&dir);
+        let (_sync_view, evidence) = run_sync_conflict_evidence(&paths, &destination);
+        let scout = evidence
+            .iter()
+            .find(|entry| entry.filename == "scout.md")
+            .unwrap()
+            .clone();
+
+        // Target now matches canonical: UpToDate is a non-conflict and must
+        // not be overwritten/adopted through the conflict resolver.
+        fs::copy(
+            paths.canonical_dir.join("scout.md"),
+            target_dir.join("scout.md"),
+        )
+        .unwrap();
+        let view = run_to_terminal_loading_state(
+            Arc::new(OperationRegistry::new()),
+            &paths,
+            resolve_conflicts_request(&destination, vec![selection_from(&scout)]),
+        );
+        let job = view.job.expect("non-conflict terminal");
+        assert_eq!(job.finish, Some(JobFinish::Completed));
+        let outcomes = match job.report.expect("report") {
+            JobReport::ResolveSyncConflicts { outcomes, .. } => outcomes,
+            other => panic!("expected ResolveSyncConflicts, got {other:?}"),
+        };
+        assert_eq!(outcomes.len(), 1);
+        assert!(!outcomes[0].ok);
+        assert!(outcomes[0].detail.contains("no longer a conflict"));
+        assert_eq!(
+            fs::read(target_dir.join("scout.md")).unwrap(),
+            fs::read(paths.canonical_dir.join("scout.md")).unwrap()
+        );
+        let state = State::load(&paths.state_file).unwrap();
+        assert!(!state
+            .installed_for_destination(&paths, &target_dir)
+            .contains_key("scout.md"));
+
+        // Source changed after confirmation: stale evidence is refused.
+        let dir2 = TempDir::new().unwrap();
+        let (paths2, destination2, target_dir2) = conflict_sync_fixture(&dir2);
+        let (_sync_view2, evidence2) = run_sync_conflict_evidence(&paths2, &destination2);
+        let scout2 = evidence2
+            .iter()
+            .find(|entry| entry.filename == "scout.md")
+            .unwrap()
+            .clone();
+        fs::write(
+            paths2.canonical_dir.join("scout.md"),
+            "---\ndescription: changed\nmode: subagent\n---\nchanged canonical body\n",
+        )
+        .unwrap();
+        let view2 = run_to_terminal_loading_state(
+            Arc::new(OperationRegistry::new()),
+            &paths2,
+            resolve_conflicts_request(&destination2, vec![selection_from(&scout2)]),
+        );
+        let job2 = view2.job.expect("changed source terminal");
+        assert_eq!(job2.finish, Some(JobFinish::Completed));
+        let outcomes2 = match job2.report.expect("report") {
+            JobReport::ResolveSyncConflicts { outcomes, .. } => outcomes,
+            other => panic!("expected ResolveSyncConflicts, got {other:?}"),
+        };
+        assert_eq!(outcomes2.len(), 1);
+        assert!(!outcomes2[0].ok);
+        assert!(
+            outcomes2[0].detail.contains("changed since confirmation"),
+            "got: {}",
+            outcomes2[0].detail
+        );
+        assert_eq!(
+            fs::read(target_dir2.join("scout.md")).unwrap(),
+            b"external scout bytes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_sync_conflicts_rejects_symlink_targets_without_touching_link_or_external_file() {
+        let dir = TempDir::new().unwrap();
+        let (paths, destination, target_dir) = conflict_sync_fixture(&dir);
+        let (_sync_view, evidence) = run_sync_conflict_evidence(&paths, &destination);
+        let scout = evidence
+            .iter()
+            .find(|entry| entry.filename == "scout.md")
+            .unwrap()
+            .clone();
+        let external = dir.path().join("external.md");
+        fs::write(&external, b"outside bytes").unwrap();
+        fs::remove_file(target_dir.join("scout.md")).unwrap();
+        std::os::unix::fs::symlink(&external, target_dir.join("scout.md")).unwrap();
+
+        let view = run_to_terminal_loading_state(
+            Arc::new(OperationRegistry::new()),
+            &paths,
+            resolve_conflicts_request(&destination, vec![selection_from(&scout)]),
+        );
+        let job = view.job.expect("symlink terminal");
+        assert_eq!(job.finish, Some(JobFinish::Completed));
+        let outcomes = match job.report.expect("report") {
+            JobReport::ResolveSyncConflicts { outcomes, .. } => outcomes,
+            other => panic!("expected ResolveSyncConflicts, got {other:?}"),
+        };
+        assert_eq!(outcomes.len(), 1);
+        assert!(!outcomes[0].ok);
+        assert!(outcomes[0].detail.contains("not a regular file"));
+        assert!(fs::symlink_metadata(target_dir.join("scout.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&external).unwrap(), b"outside bytes");
+        assert!(!State::load(&paths.state_file)
+            .unwrap()
+            .installed_for_destination(&paths, &target_dir)
+            .contains_key("scout.md"));
+    }
+
+    #[test]
+    fn resolve_sync_conflicts_rejects_unregistered_or_redirected_destination_before_worker() {
+        let dir = TempDir::new().unwrap();
+        let (paths, destination, target_dir) = conflict_sync_fixture(&dir);
+        let (_sync_view, evidence) = run_sync_conflict_evidence(&paths, &destination);
+        let scout = evidence
+            .iter()
+            .find(|entry| entry.filename == "scout.md")
+            .unwrap()
+            .clone();
+        let request = resolve_conflicts_request(&destination, vec![selection_from(&scout)]);
+
+        let mut settings = agenthd::store::load_settings(&paths.settings_file)
+            .unwrap()
+            .unwrap();
+        settings.destinations = Vec::new();
+        agenthd::store::save_settings(&paths.settings_file, &settings).unwrap();
+        let err = production_request_resolve_paths_state_with_paths_factory(
+            || Ok(paths.clone()),
+            request.clone(),
+        )
+        .unwrap_err();
+        match err {
+            OperationError::FailedPreconditions { message } => {
+                assert!(message.contains("not registered"), "got: {message}");
+            }
+            other => panic!("expected FailedPreconditions, got {other:?}"),
+        }
+        let registry = Arc::new(OperationRegistry::new());
+        let registry_paths = paths.clone();
+        let err = start_operation_with(
+            Arc::clone(&registry),
+            noop_emit_fn(),
+            Box::new(move |request| {
+                production_request_resolve_paths_state_with_paths_factory(
+                    || Ok(registry_paths.clone()),
+                    request,
+                )
+            }),
+            request,
+        )
+        .unwrap_err();
+        assert!(matches!(err, OperationError::FailedPreconditions { .. }));
+        assert!(registry.active_job_id().is_none());
+        assert_eq!(
+            fs::read(target_dir.join("scout.md")).unwrap(),
+            b"external scout bytes"
+        );
+
+        // Same-name path reassignment is also refused before the worker.
+        let other_dir = dir.path().join("other-team");
+        fs::create_dir_all(&other_dir).unwrap();
+        settings.destinations = vec![agenthd::store::Destination::new(
+            "Team",
+            other_dir.to_string_lossy().into_owned(),
+        )];
+        agenthd::store::save_settings(&paths.settings_file, &settings).unwrap();
+        let err = production_request_resolve_paths_state_with_paths_factory(
+            || Ok(paths.clone()),
+            resolve_conflicts_request(&destination, vec![selection_from(&scout)]),
+        )
+        .unwrap_err();
+        match err {
+            OperationError::FailedPreconditions { message } => {
+                assert!(message.contains("path changed"), "got: {message}");
+            }
+            other => panic!("expected FailedPreconditions, got {other:?}"),
+        }
+        assert!(!other_dir.join("scout.md").exists());
+    }
+
+    #[test]
+    fn normal_sync_remains_safe_and_exposes_conflict_evidence() {
+        let dir = TempDir::new().unwrap();
+        let (paths, destination, target_dir) = conflict_sync_fixture(&dir);
+        let state_before = fs::read(&paths.state_file).unwrap();
+        let (view, evidence) = run_sync_conflict_evidence(&paths, &destination);
+        let job = view.job.expect("sync terminal");
+        assert_eq!(job.finish, Some(JobFinish::Completed));
+        let outcomes = match job.report.expect("sync report") {
+            JobReport::SyncAgents { outcomes, .. } => outcomes,
+            other => panic!("expected SyncAgents, got {other:?}"),
+        };
+        assert_eq!(outcomes.len(), 3);
+        assert!(outcomes
+            .iter()
+            .all(|outcome| outcome.ok && outcome.action == "skipped" && outcome.conflict));
+        assert_eq!(evidence.len(), 3);
+        for evidence in &evidence {
+            assert_eq!(evidence.destination, destination.name);
+            assert_eq!(evidence.destination_path, destination.path);
+            assert_eq!(
+                evidence.source_hash,
+                agenthd::store::hash_file(&paths.canonical_dir.join(&evidence.filename))
+                    .unwrap()
+                    .unwrap()
+            );
+            assert_eq!(
+                evidence.target_hash,
+                agenthd::store::hash_file(&target_dir.join(&evidence.filename))
+                    .unwrap()
+                    .unwrap()
+            );
+        }
+        for name in ["scout", "worker", "other"] {
+            assert_eq!(
+                fs::read_to_string(target_dir.join(format!("{name}.md"))).unwrap(),
+                format!("external {name} bytes")
+            );
+        }
+        assert_eq!(fs::read(&paths.state_file).unwrap(), state_before);
+    }
+
+    #[test]
+    fn resolve_sync_conflicts_wire_contract_pins_shapes_and_rejects_unknown_fields() {
+        let request_json = serde_json::json!({
+            "kind": "resolve_sync_conflicts",
+            "destination": "Team",
+            "destination_path": "/team",
+            "conflicts": [{
+                "filename": "scout.md",
+                "source_hash": "source",
+                "target_hash": "target"
+            }]
+        });
+        let request: OperationRequest = serde_json::from_value(request_json).unwrap();
+        match request {
+            OperationRequest::ResolveSyncConflicts {
+                destination,
+                destination_path,
+                conflicts,
+            } => {
+                assert_eq!(destination, "Team");
+                assert_eq!(destination_path, "/team");
+                assert_eq!(conflicts.len(), 1);
+                assert_eq!(conflicts[0].filename, "scout.md");
+                assert_eq!(conflicts[0].source_hash, "source");
+                assert_eq!(conflicts[0].target_hash, "target");
+            }
+            other => panic!("expected ResolveSyncConflicts, got {other:?}"),
+        }
+        let extra_request = serde_json::json!({
+            "kind": "resolve_sync_conflicts",
+            "destination": "Team",
+            "destination_path": "/team",
+            "conflicts": [{
+                "filename": "scout.md",
+                "source_hash": "source",
+                "target_hash": "target",
+                "extra": true
+            }]
+        });
+        assert!(serde_json::from_value::<OperationRequest>(extra_request).is_err());
+        let missing_request = serde_json::json!({
+            "kind": "resolve_sync_conflicts",
+            "destination": "Team",
+            "destination_path": "/team",
+            "conflicts": [{"filename": "scout.md", "source_hash": "source"}]
+        });
+        assert!(serde_json::from_value::<OperationRequest>(missing_request).is_err());
+
+        let evidence = ConflictEvidence {
+            destination: "Team".to_string(),
+            destination_path: "/team".to_string(),
+            filename: "scout.md".to_string(),
+            source_hash: "source".to_string(),
+            target_hash: "target".to_string(),
+        };
+        let evidence_value = serde_json::to_value(&evidence).unwrap();
+        assert_eq!(evidence_value["destination"], "Team");
+        assert_eq!(evidence_value["destination_path"], "/team");
+        assert_eq!(evidence_value["filename"], "scout.md");
+        assert_eq!(evidence_value["source_hash"], "source");
+        assert_eq!(evidence_value["target_hash"], "target");
+
+        let report = JobReport::ResolveSyncConflicts {
+            outcomes: vec![RowOutcome {
+                destination: None,
+                destination_path: None,
+                name: "scout.md".to_string(),
+                action: "resolved".to_string(),
+                detail: "ok".to_string(),
+                ok: true,
+                conflict: false,
+            }],
+            observed_state: Some(serde_json::json!({"a": 1})),
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            value.get("kind").and_then(|v| v.as_str()),
+            Some("resolve_sync_conflicts")
+        );
+        assert!(value.get("outcomes").is_some());
+        assert!(value.get("observed_state").is_some());
+        let parsed: JobReport = serde_json::from_value(value).unwrap();
+        assert!(matches!(parsed, JobReport::ResolveSyncConflicts { .. }));
     }
 
     /// **InstallTool uses raw paths, no state.** A
@@ -4358,5 +5911,2133 @@ mod tests {
             JobReport::InstallTool { terminal: _ } => {}
             other => panic!("expected InstallTool, got {other:?}"),
         }
+    }
+
+    // ---------- GUI-safe Sync removals, agent scope, wire contracts ----------
+
+    fn safe_sync_fixture(
+        dir: &TempDir,
+    ) -> (agenthd::store::Paths, agenthd::store::Destination, PathBuf) {
+        let paths = paths_in(dir);
+        let checkout = dir.path().join("checkout");
+        let agents = checkout.join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        for name in ["scout", "worker"] {
+            fs::write(
+                agents.join(format!("{name}.md")),
+                format!("---\ndescription: {name}\nmode: subagent\n---\ncanonical {name} v1\n"),
+            )
+            .unwrap();
+        }
+        let target_dir = dir.path().join("team");
+        let destination =
+            agenthd::store::Destination::new("Team", target_dir.to_string_lossy().into_owned());
+        let mut settings = agenthd::store::Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = vec![destination.clone()];
+        agenthd::store::save_settings(&paths.settings_file, &settings).unwrap();
+        empty_state(&paths);
+        let paths = paths.with_settings(&settings).unwrap();
+        (paths, destination, target_dir)
+    }
+
+    fn run_sync_agents(
+        paths: &agenthd::store::Paths,
+        destination: &Destination,
+        agent: Option<&str>,
+    ) -> (CurrentView, JobReport) {
+        let view = run_to_terminal_loading_state(
+            Arc::new(OperationRegistry::new()),
+            paths,
+            OperationRequest::SyncAgents {
+                destination: destination.name.clone(),
+                destination_path: destination.path.clone(),
+                agent: agent.map(str::to_string),
+            },
+        );
+        let report = view
+            .job
+            .as_ref()
+            .and_then(|job| job.report.as_ref())
+            .expect("sync terminal report")
+            .clone();
+        (view, report)
+    }
+
+    #[test]
+    fn sync_base_ignores_legacy_active_profile_and_preserves_profile_backups() {
+        let dir = TempDir::new().unwrap();
+        let (paths, destination, target_dir) = safe_sync_fixture(&dir);
+        let checkout = paths.canonical_dir.parent().unwrap();
+        fs::write(
+            paths.canonical_dir.join("scout.md"),
+            "---\ndescription: scout\nmode: subagent\nmodel: prov/base#high\nfallbackModels: [\"prov/fallback#low\"]\n---\ncanonical scout base\n",
+        )
+        .unwrap();
+        let profiles_dir = checkout.join("profiles");
+        fs::create_dir_all(&profiles_dir).unwrap();
+        let fast = profiles_dir.join("fast.json");
+        fs::write(
+            &fast,
+            br#"{"name":"Fast","description":"backup","agents":{"scout":{"model":"prov/override","fallback_models":["prov/fast#low"],"variant":"fast"}}}"#,
+        )
+        .unwrap();
+        let broken = profiles_dir.join("broken.json");
+        fs::write(&broken, b"{not-json").unwrap();
+        let fast_before = fs::read(&fast).unwrap();
+        let broken_before = fs::read(&broken).unwrap();
+
+        let mut settings: serde_json::Value =
+            serde_json::from_slice(&fs::read(&paths.settings_file).unwrap()).unwrap();
+        settings["activeProfile"] = serde_json::json!("fast");
+        fs::write(
+            &paths.settings_file,
+            serde_json::to_vec_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+        let settings_before = fs::read(&paths.settings_file).unwrap();
+
+        let (view, _) = run_sync_agents(&paths, &destination, None);
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        let installed = fs::read_to_string(target_dir.join("scout.md")).unwrap();
+        assert!(installed.contains("prov/base#high"));
+        assert!(installed.contains("prov/fallback#low"));
+        assert!(!installed.contains("prov/override"));
+        assert_eq!(fs::read(&fast).unwrap(), fast_before);
+        assert_eq!(fs::read(&broken).unwrap(), broken_before);
+        assert_eq!(fs::read(&paths.settings_file).unwrap(), settings_before);
+    }
+
+    #[test]
+    fn sync_skips_remove_rows_until_explicit_removal_confirmation() {
+        let dir = TempDir::new().unwrap();
+        let (paths, destination, target_dir) = safe_sync_fixture(&dir);
+        let (view, _) = run_sync_agents(&paths, &destination, None);
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        assert!(target_dir.join("scout.md").is_file());
+
+        fs::remove_file(paths.canonical_dir.join("scout.md")).unwrap();
+        let (view, report) = run_sync_agents(&paths, &destination, None);
+        let job = view.job.unwrap();
+        assert_eq!(job.finish, Some(JobFinish::Completed));
+        let evidence = match report {
+            JobReport::SyncAgents {
+                outcomes, removals, ..
+            } => {
+                let scout_outcome = outcomes
+                    .iter()
+                    .find(|outcome| outcome.name == "scout.md")
+                    .expect("scout removal outcome");
+                assert_eq!(scout_outcome.action, "skipped");
+                assert!(!scout_outcome.conflict);
+                assert!(scout_outcome
+                    .detail
+                    .contains("removal requires explicit confirmation"));
+                assert!(
+                    target_dir.join("scout.md").is_file(),
+                    "one-click safe Sync must not delete Remove rows"
+                );
+                removals
+            }
+            other => panic!("expected SyncAgents report, got {other:?}"),
+        };
+        assert_eq!(evidence.len(), 1);
+        let removal = evidence[0].clone();
+        assert_eq!(removal.destination, "Team");
+        assert_eq!(removal.destination_path, destination.path);
+        assert_eq!(removal.filename, "scout.md");
+        assert_eq!(
+            removal.target_hash,
+            agenthd::store::hash_file(&target_dir.join("scout.md"))
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(removal.owned_hash, removal.target_hash);
+
+        let request = OperationRequest::ConfirmSyncRemovals {
+            destination: destination.name.clone(),
+            destination_path: destination.path.clone(),
+            removals: vec![SyncRemovalSelection {
+                filename: removal.filename.clone(),
+                target_hash: removal.target_hash.clone(),
+                owned_hash: removal.owned_hash.clone(),
+            }],
+        };
+        let view =
+            run_to_terminal_loading_state(Arc::new(OperationRegistry::new()), &paths, request);
+        let job = view.job.unwrap();
+        assert_eq!(job.finish, Some(JobFinish::Completed));
+        let report = job.report.unwrap();
+        match report {
+            JobReport::ConfirmSyncRemovals {
+                outcomes,
+                observed_state,
+            } => {
+                assert_eq!(outcomes.len(), 1);
+                assert_eq!(outcomes[0].name, "scout.md");
+                assert_eq!(outcomes[0].action, "removed");
+                assert!(outcomes[0].ok);
+                assert!(observed_state.is_some());
+            }
+            other => panic!("expected ConfirmSyncRemovals report, got {other:?}"),
+        }
+        assert!(!target_dir.join("scout.md").exists());
+        assert!(target_dir.join("worker.md").is_file());
+        let state = State::load(&paths.state_file).unwrap();
+        let owned = state.installed_for_destination(&paths, &target_dir);
+        assert!(!owned.contains_key("scout.md"));
+        assert!(owned.contains_key("worker.md"));
+    }
+
+    #[test]
+    fn confirm_sync_removals_rejects_stale_evidence_and_destination_binding() {
+        let dir = TempDir::new().unwrap();
+        let (paths, destination, target_dir) = safe_sync_fixture(&dir);
+        let (_view, _) = run_sync_agents(&paths, &destination, None);
+        fs::remove_file(paths.canonical_dir.join("scout.md")).unwrap();
+        fs::remove_file(paths.canonical_dir.join("worker.md")).unwrap();
+        let (_view, report) = run_sync_agents(&paths, &destination, None);
+        let evidence = match report {
+            JobReport::SyncAgents { removals, .. } => removals,
+            other => panic!("expected SyncAgents report, got {other:?}"),
+        };
+        assert_eq!(evidence.len(), 2);
+        let scout = evidence
+            .iter()
+            .find(|entry| entry.filename == "scout.md")
+            .unwrap()
+            .clone();
+        let worker = evidence
+            .iter()
+            .find(|entry| entry.filename == "worker.md")
+            .unwrap()
+            .clone();
+        let wrong_path = dir.path().join("other-team");
+        let err = production_request_resolve_paths_state_with_paths_factory(
+            || Ok(paths.clone()),
+            OperationRequest::ConfirmSyncRemovals {
+                destination: destination.name.clone(),
+                destination_path: wrong_path.to_string_lossy().into_owned(),
+                removals: vec![SyncRemovalSelection {
+                    filename: scout.filename.clone(),
+                    target_hash: scout.target_hash.clone(),
+                    owned_hash: scout.owned_hash.clone(),
+                }],
+            },
+        )
+        .unwrap_err();
+        match err {
+            OperationError::FailedPreconditions { message } => {
+                assert!(message.contains("path changed"), "got: {message}");
+            }
+            other => panic!("expected FailedPreconditions, got {other:?}"),
+        }
+        assert!(target_dir.join("scout.md").is_file());
+
+        // Worker target changed after confirmation and scout's hash is stale.
+        fs::write(target_dir.join("worker.md"), b"changed externally").unwrap();
+        let request = OperationRequest::ConfirmSyncRemovals {
+            destination: destination.name.clone(),
+            destination_path: destination.path.clone(),
+            removals: vec![
+                SyncRemovalSelection {
+                    filename: scout.filename.clone(),
+                    target_hash: "0".repeat(64),
+                    owned_hash: scout.owned_hash.clone(),
+                },
+                SyncRemovalSelection {
+                    filename: worker.filename.clone(),
+                    target_hash: worker.target_hash.clone(),
+                    owned_hash: worker.owned_hash.clone(),
+                },
+            ],
+        };
+        let view =
+            run_to_terminal_loading_state(Arc::new(OperationRegistry::new()), &paths, request);
+        let job = view.job.unwrap();
+        assert_eq!(job.finish, Some(JobFinish::Completed));
+        let report = job.report.unwrap();
+        let outcomes = match report {
+            JobReport::ConfirmSyncRemovals { outcomes, .. } => outcomes,
+            other => panic!("expected ConfirmSyncRemovals report, got {other:?}"),
+        };
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().all(|outcome| !outcome.ok));
+        let scout_outcome = outcomes
+            .iter()
+            .find(|outcome| outcome.name == "scout.md")
+            .unwrap();
+        assert!(scout_outcome.detail.contains("changed since confirmation"));
+        let worker_outcome = outcomes
+            .iter()
+            .find(|outcome| outcome.name == "worker.md")
+            .unwrap();
+        assert!(worker_outcome
+            .detail
+            .contains("no longer a removal candidate"));
+        assert!(target_dir.join("scout.md").is_file());
+        assert_eq!(
+            fs::read(target_dir.join("worker.md")).unwrap(),
+            b"changed externally"
+        );
+    }
+
+    #[test]
+    fn sync_with_agent_scope_updates_only_that_agent_and_rejects_traversal() {
+        let dir = TempDir::new().unwrap();
+        let (paths, destination, target_dir) = safe_sync_fixture(&dir);
+        let (view, _) = run_sync_agents(&paths, &destination, None);
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        let worker_before = fs::read(target_dir.join("worker.md")).unwrap();
+        let state_before = State::load(&paths.state_file).unwrap();
+        fs::write(
+            paths.canonical_dir.join("scout.md"),
+            "---\ndescription: scout\nmode: subagent\n---\ncanonical scout v2\n",
+        )
+        .unwrap();
+
+        let (view, report) = run_sync_agents(&paths, &destination, Some("scout.md"));
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        match report {
+            JobReport::SyncAgents { outcomes, .. } => {
+                assert_eq!(outcomes.len(), 1);
+                assert_eq!(outcomes[0].name, "scout.md");
+                assert_eq!(outcomes[0].action, "updated");
+            }
+            other => panic!("expected SyncAgents report, got {other:?}"),
+        }
+        assert!(fs::read_to_string(target_dir.join("scout.md"))
+            .unwrap()
+            .contains("scout v2"));
+        assert_eq!(
+            fs::read(target_dir.join("worker.md")).unwrap(),
+            worker_before,
+            "scoped sync must not touch another agent"
+        );
+        let state_after = State::load(&paths.state_file).unwrap();
+        assert_eq!(
+            state_after
+                .installed_for_destination(&paths, &target_dir)
+                .get("worker.md"),
+            state_before
+                .installed_for_destination(&paths, &target_dir)
+                .get("worker.md")
+        );
+
+        let (view, _) = run_sync_agents(&paths, &destination, Some("../scout.md"));
+        let job = view.job.unwrap();
+        assert_eq!(job.finish, Some(JobFinish::Failed));
+        assert!(job
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("plain .md file name")));
+        assert!(target_dir.join("scout.md").is_file());
+    }
+
+    #[test]
+    fn sync_agent_scope_and_removal_request_wire_contract() {
+        let none = OperationRequest::SyncAgents {
+            destination: "Team".to_string(),
+            destination_path: "/team".to_string(),
+            agent: None,
+        };
+        let value = serde_json::to_value(&none).unwrap();
+        assert!(value.get("agent").is_none());
+        let parsed: OperationRequest = serde_json::from_value(serde_json::json!({
+            "kind": "sync_agents",
+            "destination": "Team",
+            "destination_path": "/team"
+        }))
+        .unwrap();
+        assert_eq!(parsed, none);
+
+        let scoped = OperationRequest::SyncAgents {
+            destination: "Team".to_string(),
+            destination_path: "/team".to_string(),
+            agent: Some("scout.md".to_string()),
+        };
+        let value = serde_json::to_value(&scoped).unwrap();
+        assert_eq!(
+            value.get("agent").and_then(|v| v.as_str()),
+            Some("scout.md")
+        );
+        let parsed: OperationRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, scoped);
+
+        let confirm = OperationRequest::ConfirmSyncRemovals {
+            destination: "Team".to_string(),
+            destination_path: "/team".to_string(),
+            removals: vec![SyncRemovalSelection {
+                filename: "scout.md".to_string(),
+                target_hash: "target".to_string(),
+                owned_hash: "owned".to_string(),
+            }],
+        };
+        let value = serde_json::to_value(&confirm).unwrap();
+        assert_eq!(
+            value.get("kind").and_then(|v| v.as_str()),
+            Some("confirm_sync_removals")
+        );
+        let parsed: OperationRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, confirm);
+        let bad: Result<OperationRequest, _> = serde_json::from_value(serde_json::json!({
+            "kind": "confirm_sync_removals",
+            "destination": "Team",
+            "destination_path": "/team",
+            "removals": [],
+            "rogue": true
+        }));
+        assert!(bad.is_err());
+
+        let report = JobReport::ConfirmSyncRemovals {
+            outcomes: vec![],
+            observed_state: Some(serde_json::json!({"a": 1})),
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            value.get("kind").and_then(|v| v.as_str()),
+            Some("confirm_sync_removals")
+        );
+        let parsed: JobReport = serde_json::from_value(value).unwrap();
+        assert!(matches!(parsed, JobReport::ConfirmSyncRemovals { .. }));
+
+        let sync_report = JobReport::SyncAgents {
+            outcomes: vec![],
+            conflicts: vec![],
+            removals: vec![RemovalEvidence {
+                destination: "Team".to_string(),
+                destination_path: "/team".to_string(),
+                filename: "scout.md".to_string(),
+                target_hash: "target".to_string(),
+                owned_hash: "owned".to_string(),
+            }],
+            observed_state: None,
+        };
+        let value = serde_json::to_value(&sync_report).unwrap();
+        assert_eq!(value.get("removals").unwrap().as_array().unwrap().len(), 1);
+        let parsed: JobReport = serde_json::from_value(value).unwrap();
+        match parsed {
+            JobReport::SyncAgents { removals, .. } => {
+                assert_eq!(removals.len(), 1);
+                assert_eq!(removals[0].filename, "scout.md");
+            }
+            other => panic!("expected SyncAgents report, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sync_agents_rejects_explicit_null_agent_instead_of_widening_scope() {
+        let omitted: OperationRequest = serde_json::from_value(serde_json::json!({
+            "kind": "sync_agents",
+            "destination": "Team",
+            "destination_path": "/team"
+        }))
+        .expect("omitted agent must select the whole destination");
+        assert!(matches!(omitted, OperationRequest::SyncAgents { agent: None, .. }));
+
+        let scoped: OperationRequest = serde_json::from_value(serde_json::json!({
+            "kind": "sync_agents",
+            "destination": "Team",
+            "destination_path": "/team",
+            "agent": "scout.md"
+        }))
+        .expect("present agent must remain scoped");
+        assert!(matches!(
+            scoped,
+            OperationRequest::SyncAgents { agent: Some(ref name), .. } if name == "scout.md"
+        ));
+
+        let null_agent: Result<OperationRequest, _> = serde_json::from_value(serde_json::json!({
+            "kind": "sync_agents",
+            "destination": "Team",
+            "destination_path": "/team",
+            "agent": null
+        }));
+        assert!(
+            null_agent.is_err(),
+            "explicit null agent must not deserialize as None and widen to the whole destination"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_removal_and_conflict_jobs_reject_symlink_alias_after_reassignment() {
+        let dir = TempDir::new().unwrap();
+        let (paths, destination, target_dir) = safe_sync_fixture(&dir);
+        fs::create_dir_all(&target_dir).unwrap();
+        let alias = dir.path().join("alias-team");
+        std::os::unix::fs::symlink(&target_dir, &alias).unwrap();
+        let stale_alias = alias.to_string_lossy().into_owned();
+        let requests = [
+            OperationRequest::SyncAgents {
+                destination: destination.name.clone(),
+                destination_path: stale_alias.clone(),
+                agent: None,
+            },
+            OperationRequest::ResolveSyncConflicts {
+                destination: destination.name.clone(),
+                destination_path: stale_alias.clone(),
+                conflicts: vec![],
+            },
+            OperationRequest::ConfirmSyncRemovals {
+                destination: destination.name.clone(),
+                destination_path: stale_alias.clone(),
+                removals: vec![],
+            },
+        ];
+        for request in requests {
+            let err = production_request_resolve_paths_state_with_paths_factory(
+                || Ok(paths.clone()),
+                request,
+            )
+            .unwrap_err();
+            match err {
+                OperationError::FailedPreconditions { message } => {
+                    assert!(message.contains("path changed"), "got: {message}");
+                }
+                other => panic!("expected FailedPreconditions, got {other:?}"),
+            }
+        }
+        assert!(!target_dir.join("scout.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_jobs_revalidation_rejects_symlink_alias_redirect_midrun() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths_in(&dir);
+        let checkout = dir.path().join("checkout");
+        let agents = checkout.join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(
+            agents.join("scout.md"),
+            "---\ndescription: scout\nmode: subagent\n---\nbody\n",
+        )
+        .unwrap();
+        let real_parent = dir.path().join("real-parent");
+        let target_dir = real_parent.join("team");
+        fs::create_dir_all(&target_dir).unwrap();
+        let link_parent = dir.path().join("link-parent");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+        let alias = link_parent.join("team");
+        let canonical = target_dir.clone();
+        let mut settings = agenthd::store::Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = vec![Destination::new(
+            "Team",
+            alias.to_string_lossy().into_owned(),
+        )];
+        agenthd::store::save_settings(&paths.settings_file, &settings).unwrap();
+        empty_state(&paths);
+        let paths = paths.with_settings(&settings).unwrap();
+
+        let resolver_paths = paths.clone();
+        let settings_file = paths.settings_file.clone();
+        let canonical_for_redirect = canonical.clone();
+        let resolver: JobContextResolver = Box::new(move |request| {
+            let ctx = production_request_resolve_paths_state_with_paths_factory(
+                || Ok(resolver_paths.clone()),
+                request,
+            )?;
+            let mut redirected = agenthd::store::load_settings(&settings_file)
+                .unwrap()
+                .unwrap();
+            redirected.destinations = vec![Destination::new(
+                "Team",
+                canonical_for_redirect.to_string_lossy().into_owned(),
+            )];
+            agenthd::store::save_settings(&settings_file, &redirected).unwrap();
+            Ok(ctx)
+        });
+        let registry = Arc::new(OperationRegistry::new());
+        start_operation_with(
+            Arc::clone(&registry),
+            noop_emit_fn(),
+            resolver,
+            OperationRequest::SyncAgents {
+                destination: "Team".to_string(),
+                destination_path: alias.to_string_lossy().into_owned(),
+                agent: None,
+            },
+        )
+        .unwrap();
+        for _ in 0..5000 {
+            if registry.active_job_id().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let view = registry.current_view();
+        let job = view.job.expect("terminal snapshot");
+        assert_eq!(job.finish, Some(JobFinish::Failed));
+        assert!(job
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("not currently registered")));
+        assert!(
+            !target_dir.join("scout.md").exists(),
+            "symlink alias redirect must not authorize a write"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_jobs_accept_persisted_path_with_trailing_slash_for_sync_and_removal() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths_in(&dir);
+        let checkout = dir.path().join("checkout");
+        let agents = checkout.join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(
+            agents.join("scout.md"),
+            "---\ndescription: scout\nmode: subagent\n---\nbody\n",
+        )
+        .unwrap();
+        let target_dir = dir.path().join("team");
+        fs::create_dir_all(&target_dir).unwrap();
+        let raw_with_slash = format!("{}/", target_dir.to_string_lossy());
+        let mut settings = agenthd::store::Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = vec![Destination::new("Team", raw_with_slash.clone())];
+        agenthd::store::save_settings(&paths.settings_file, &settings).unwrap();
+        empty_state(&paths);
+        let paths = paths.with_settings(&settings).unwrap();
+
+        let (view, report) = run_sync_agents(
+            &paths,
+            &Destination::new("Team", raw_with_slash.clone()),
+            None,
+        );
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        assert!(target_dir.join("scout.md").is_file());
+        assert!(matches!(report, JobReport::SyncAgents { removals, .. } if removals.is_empty()));
+
+        fs::remove_file(paths.canonical_dir.join("scout.md")).unwrap();
+        let (view, report) = run_sync_agents(
+            &paths,
+            &Destination::new("Team", raw_with_slash.clone()),
+            None,
+        );
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        let evidence = match report {
+            JobReport::SyncAgents { removals, .. } => removals,
+            other => panic!("expected SyncAgents report, got {other:?}"),
+        };
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].destination_path, raw_with_slash);
+        let request = OperationRequest::ConfirmSyncRemovals {
+            destination: "Team".to_string(),
+            destination_path: raw_with_slash,
+            removals: vec![SyncRemovalSelection {
+                filename: evidence[0].filename.clone(),
+                target_hash: evidence[0].target_hash.clone(),
+                owned_hash: evidence[0].owned_hash.clone(),
+            }],
+        };
+        let view =
+            run_to_terminal_loading_state(Arc::new(OperationRegistry::new()), &paths, request);
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        assert!(!target_dir.join("scout.md").exists());
+    }
+
+    // ---------- Single-skill install scope ----------
+
+    fn skills_fixture(dir: &TempDir) -> agenthd::store::Paths {
+        let paths = paths_in(dir);
+        let checkout = dir.path().join("checkout");
+        fs::create_dir_all(checkout.join("agents")).unwrap();
+        fs::create_dir_all(checkout.join("skills")).unwrap();
+        let mut settings =
+            agenthd::store::Settings::new(checkout.to_string_lossy().into_owned());
+        settings.skill_destinations = vec![agenthd::store::default_skill_destination(&paths)];
+        agenthd::store::save_settings(&paths.settings_file, &settings).unwrap();
+        empty_state(&paths);
+        paths.with_settings(&settings).unwrap()
+    }
+
+    fn write_job_skill(root: &std::path::Path, name: &str, body: &str, files: &[(&str, &[u8])]) {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: test\n---\n{body}\n"),
+        )
+        .unwrap();
+        for (rel, bytes) in files {
+            let path = dir.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, bytes).unwrap();
+        }
+    }
+
+    fn run_install_skills(
+        paths: &agenthd::store::Paths,
+        skill: Option<&str>,
+    ) -> (CurrentView, JobReport) {
+        let view = run_to_terminal_loading_state(
+            Arc::new(OperationRegistry::new()),
+            paths,
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: skill.map(str::to_string),
+            },
+        );
+        let report = view
+            .job
+            .as_ref()
+            .and_then(|job| job.report.as_ref())
+            .expect("skills terminal report")
+            .clone();
+        (view, report)
+    }
+
+    #[test]
+    fn install_skills_scope_wire_contract_is_backward_compatible() {
+        let all = OperationRequest::InstallSkills {
+            destination: None,
+            destination_path: None,
+            skill: None,
+        };
+        let value = serde_json::to_value(&all).unwrap();
+        assert_eq!(value, serde_json::json!({"kind": "install_skills"}));
+        let parsed: OperationRequest =
+            serde_json::from_value(serde_json::json!({"kind": "install_skills"})).unwrap();
+        assert_eq!(parsed, all);
+        let null_skill: Result<OperationRequest, _> = serde_json::from_value(serde_json::json!({
+            "kind": "install_skills",
+            "skill": null
+        }));
+        assert!(
+            null_skill.is_err(),
+            "explicit null must be rejected; omit `skill` to install all"
+        );
+
+        let scoped = OperationRequest::InstallSkills {
+            destination: None,
+            destination_path: None,
+            skill: Some("alpha".to_string()),
+        };
+        let value = serde_json::to_value(&scoped).unwrap();
+        assert_eq!(
+            value.get("kind").and_then(|v| v.as_str()),
+            Some("install_skills")
+        );
+        assert_eq!(value.get("skill").and_then(|v| v.as_str()), Some("alpha"));
+        let parsed: OperationRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, scoped);
+
+        let explicit = OperationRequest::InstallSkills {
+            destination: Some("A".to_string()),
+            destination_path: Some("/a/skills".to_string()),
+            skill: Some("alpha".to_string()),
+        };
+        let value = serde_json::to_value(&explicit).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "kind": "install_skills",
+                "destination": "A",
+                "destination_path": "/a/skills",
+                "skill": "alpha"
+            })
+        );
+        let parsed: OperationRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, explicit);
+
+        let report = JobReport::InstallSkills {
+            destination: Some("A".to_string()),
+            destination_path: Some("/a/skills".to_string()),
+            outcomes: vec![RowOutcome {
+                destination: Some("A".to_string()),
+                destination_path: Some("/a/skills".to_string()),
+                name: "alpha".to_string(),
+                action: "installed".to_string(),
+                detail: "ok".to_string(),
+                ok: true,
+                conflict: false,
+            }],
+            removals: vec![],
+            observed_state: None,
+        };
+        let report_value = serde_json::to_value(&report).unwrap();
+        assert_eq!(report_value["destination"], "A");
+        assert_eq!(report_value["destination_path"], "/a/skills");
+        assert_eq!(report_value["outcomes"][0]["destination"], "A");
+        assert_eq!(report_value["outcomes"][0]["destination_path"], "/a/skills");
+        assert_eq!(
+            serde_json::from_value::<JobReport>(report_value).unwrap(),
+            report
+        );
+
+        let partial: OperationRequest = serde_json::from_value(serde_json::json!({
+            "kind": "install_skills",
+            "destination": "A"
+        }))
+        .unwrap();
+        assert_eq!(
+            partial,
+            OperationRequest::InstallSkills {
+                destination: Some("A".to_string()),
+                destination_path: None,
+                skill: None,
+            }
+        );
+
+        for field in ["destination", "destination_path", "skill"] {
+            let mut wire = serde_json::json!({"kind": "install_skills"});
+            wire[field] = serde_json::Value::Null;
+            assert!(
+                serde_json::from_value::<OperationRequest>(wire).is_err(),
+                "explicit null `{field}` must be rejected"
+            );
+        }
+
+        let bad: Result<OperationRequest, _> = serde_json::from_value(serde_json::json!({
+            "kind": "install_skills",
+            "skill": "alpha",
+            "rogue": true
+        }));
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn install_skills_without_scope_installs_all_skills() {
+        let dir = TempDir::new().unwrap();
+        let paths = skills_fixture(&dir);
+        let skills_src = paths.canonical_dir.parent().unwrap().join("skills");
+        write_job_skill(&skills_src, "alpha", "alpha body", &[("refs/a.md", b"a\n")]);
+        write_job_skill(&skills_src, "beta", "beta body", &[]);
+        let (view, report) = run_install_skills(&paths, None);
+        let job = view.job.unwrap();
+        assert_eq!(job.finish, Some(JobFinish::Completed));
+        match report {
+            JobReport::InstallSkills { outcomes, .. } => {
+                let mut names: Vec<_> = outcomes.iter().map(|o| o.name.clone()).collect();
+                names.sort();
+                assert_eq!(names, vec!["alpha", "beta"]);
+                assert!(outcomes.iter().all(|o| o.ok && o.action == "installed"));
+            }
+            other => panic!("expected InstallSkills report, got {other:?}"),
+        }
+        assert!(paths.skills_dir.join("alpha/SKILL.md").is_file());
+        assert!(paths.skills_dir.join("beta/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn install_skills_with_scope_installs_one_complete_skill_without_touching_others() {
+        let dir = TempDir::new().unwrap();
+        let paths = skills_fixture(&dir);
+        let checkout = paths.canonical_dir.parent().unwrap();
+        let skills_src = checkout.join("skills");
+        write_job_skill(
+            &skills_src,
+            "alpha",
+            "alpha v1",
+            &[
+                ("references/guide.md", b"guide v1\n"),
+                ("scripts/run.sh", b"#!/bin/sh\necho alpha\n"),
+            ],
+        );
+        write_job_skill(&skills_src, "beta", "beta v1", &[("only.md", b"beta v1\n")]);
+        write_job_skill(&skills_src, "orphan", "orphan v1", &[]);
+
+        let (view, _) = run_install_skills(&paths, None);
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        let state_before = State::load(&paths.state_file).unwrap();
+        let beta_target = paths.skills_dir.join("beta");
+        let orphan_target = paths.skills_dir.join("orphan");
+        let beta_before = fs::read(beta_target.join("SKILL.md")).unwrap();
+        let orphan_before = fs::read(orphan_target.join("SKILL.md")).unwrap();
+        let owned_beta_before = state_before.installed_skills.get("beta").cloned();
+        let owned_orphan_before = state_before.installed_skills.get("orphan").cloned();
+
+        let alpha = skills_src.join("alpha");
+        fs::write(
+            alpha.join("SKILL.md"),
+            b"---\nname: alpha\ndescription: test\n---\nalpha v2\n",
+        )
+        .unwrap();
+        fs::write(alpha.join("references/guide.md"), b"guide v2\n").unwrap();
+        fs::create_dir_all(alpha.join("references/deep")).unwrap();
+        fs::write(alpha.join("references/deep/new.md"), b"new v2\n").unwrap();
+        write_job_skill(&skills_src, "beta", "beta v2", &[("only.md", b"beta v2\n")]);
+        fs::remove_dir_all(skills_src.join("orphan")).unwrap();
+        let foreign = paths.skills_dir.join("pi-psql");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join("SKILL.md"), b"foreign third-party skill").unwrap();
+
+        let (view, report) = run_install_skills(&paths, Some("alpha"));
+        let job = view.job.unwrap();
+        assert_eq!(job.finish, Some(JobFinish::Completed));
+        match job.request {
+            OperationRequest::InstallSkills {
+                destination,
+                destination_path,
+                skill,
+            } => {
+                assert_eq!(destination, None);
+                assert_eq!(destination_path, None);
+                assert_eq!(skill.as_deref(), Some("alpha"));
+            }
+            other => panic!("expected InstallSkills request, got {other:?}"),
+        }
+        match report {
+            JobReport::InstallSkills {
+                outcomes,
+                removals,
+                observed_state,
+                ..
+            } => {
+                assert_eq!(outcomes.len(), 1);
+                assert_eq!(outcomes[0].name, "alpha");
+                assert_eq!(outcomes[0].action, "updated");
+                assert!(outcomes[0].ok);
+                assert!(
+                    removals.is_empty(),
+                    "scoped install of a source-present skill must not expose another skill's removal"
+                );
+                assert!(observed_state.is_some());
+            }
+            other => panic!("expected InstallSkills report, got {other:?}"),
+        }
+        assert!(fs::read_to_string(paths.skills_dir.join("alpha/SKILL.md"))
+            .unwrap()
+            .contains("alpha v2"));
+        assert_eq!(
+            fs::read(paths.skills_dir.join("alpha/references/guide.md")).unwrap(),
+            b"guide v2\n"
+        );
+        assert_eq!(
+            fs::read(paths.skills_dir.join("alpha/references/deep/new.md")).unwrap(),
+            b"new v2\n"
+        );
+        assert_eq!(
+            fs::read(paths.skills_dir.join("alpha/scripts/run.sh")).unwrap(),
+            b"#!/bin/sh\necho alpha\n"
+        );
+        assert_eq!(
+            fs::read(beta_target.join("SKILL.md")).unwrap(),
+            beta_before,
+            "scoped skill install must not update beta"
+        );
+        assert_eq!(
+            fs::read(orphan_target.join("SKILL.md")).unwrap(),
+            orphan_before,
+            "scoped skill install must not remove orphan-owned skill"
+        );
+        assert_eq!(
+            fs::read(foreign.join("SKILL.md")).unwrap(),
+            b"foreign third-party skill"
+        );
+        let state_after = State::load(&paths.state_file).unwrap();
+        assert_eq!(
+            state_after.installed_skills.get("beta"),
+            owned_beta_before.as_ref()
+        );
+        assert_eq!(
+            state_after.installed_skills.get("orphan"),
+            owned_orphan_before.as_ref()
+        );
+        assert!(!state_after.installed_skills.contains_key("pi-psql"));
+        assert!(state_after.installed_skills.contains_key("alpha"));
+    }
+
+    #[test]
+    fn install_skills_with_scope_rejects_invalid_and_non_source_names() {
+        let dir = TempDir::new().unwrap();
+        let paths = skills_fixture(&dir);
+        let skills_src = paths.canonical_dir.parent().unwrap().join("skills");
+        write_job_skill(&skills_src, "alpha", "alpha v1", &[("refs/a.md", b"a\n")]);
+        let (view, _) = run_install_skills(&paths, None);
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        let target = paths.skills_dir.join("alpha/SKILL.md");
+        let target_before = fs::read(&target).unwrap();
+        let state_file_before = fs::read(&paths.state_file).unwrap();
+        fs::remove_dir_all(skills_src.join("alpha")).unwrap();
+
+        for (bad, expected) in [
+            ("../alpha", "exactly one directory component"),
+            ("sub/alpha", "exactly one directory component"),
+            ("", "empty skill name"),
+            ("missing", "not in the canonical skills plan"),
+            (
+                "alpha",
+                "not present in the configured checkout's skills source",
+            ),
+        ] {
+            let (view, report) = run_install_skills(&paths, Some(bad));
+            let job = view.job.unwrap();
+            assert_eq!(job.finish, Some(JobFinish::Failed), "{bad:?}");
+            assert!(
+                job.error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(expected)),
+                "{bad:?}: {:?}",
+                job.error
+            );
+            match report {
+                JobReport::InstallSkills { outcomes, .. } => {
+                    assert!(outcomes.is_empty(), "{bad:?}");
+                }
+                other => panic!("expected InstallSkills report, got {other:?}"),
+            }
+        }
+        assert_eq!(fs::read(&target).unwrap(), target_before);
+        assert_eq!(fs::read(&paths.state_file).unwrap(), state_file_before);
+    }
+
+    #[test]
+    fn install_skills_with_scope_preserves_conflict_refusal() {
+        let dir = TempDir::new().unwrap();
+        let paths = skills_fixture(&dir);
+        let skills_src = paths.canonical_dir.parent().unwrap().join("skills");
+        write_job_skill(
+            &skills_src,
+            "alpha",
+            "source body",
+            &[("references/guide.md", b"source guide\n")],
+        );
+        let target = paths.skills_dir.join("alpha");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(
+            target.join("SKILL.md"),
+            b"---\nname: alpha\ndescription: test\n---\nforeign body\n",
+        )
+        .unwrap();
+        let foreign_before = fs::read(target.join("SKILL.md")).unwrap();
+        let (view, report) = run_install_skills(&paths, Some("alpha"));
+        let job = view.job.unwrap();
+        assert_eq!(job.finish, Some(JobFinish::Completed));
+        match report {
+            JobReport::InstallSkills { outcomes, .. } => {
+                assert_eq!(outcomes.len(), 1);
+                assert_eq!(outcomes[0].name, "alpha");
+                assert_eq!(outcomes[0].action, "skipped");
+                assert!(outcomes[0].ok);
+                assert!(outcomes[0].conflict);
+                assert!(outcomes[0].detail.contains("refusing to overwrite"));
+            }
+            other => panic!("expected InstallSkills report, got {other:?}"),
+        }
+        assert_eq!(fs::read(target.join("SKILL.md")).unwrap(), foreign_before);
+        let state_after = State::load(&paths.state_file).unwrap();
+        assert!(!state_after.installed_skills.contains_key("alpha"));
+    }
+
+    fn skill_destinations_fixture(
+        paths: &agenthd::store::Paths,
+        destinations: Vec<SkillDestination>,
+    ) {
+        let mut settings = agenthd::store::load_settings(&paths.settings_file)
+            .unwrap()
+            .expect("settings");
+        settings.skill_destinations = destinations;
+        agenthd::store::save_settings(&paths.settings_file, &settings).unwrap();
+    }
+
+    #[test]
+    fn install_skills_binds_exact_destination_and_keeps_history_separate() {
+        let dir = TempDir::new().unwrap();
+        let paths = skills_fixture(&dir);
+        let skills_src = paths.canonical_dir.parent().unwrap().join("skills");
+        write_job_skill(&skills_src, "alpha", "alpha body", &[("refs/a.md", b"a\n")]);
+        write_job_skill(&skills_src, "beta", "beta body", &[]);
+        let dest_a_dir = dir.path().join("dest-a/skills");
+        let dest_b_dir = dir.path().join("dest-b/skills");
+        let raw_a = dest_a_dir.to_string_lossy().into_owned();
+        let raw_b = dest_b_dir.to_string_lossy().into_owned();
+        let dest_a = SkillDestination::new("A", raw_a.clone());
+        let dest_b = SkillDestination::new("B", raw_b.clone());
+        skill_destinations_fixture(&paths, vec![dest_a.clone(), dest_b.clone()]);
+
+        let request_a = OperationRequest::InstallSkills {
+            destination: Some("A".to_string()),
+            destination_path: Some(raw_a.clone()),
+            skill: None,
+        };
+        let view = run_to_terminal_loading_state(
+            Arc::new(OperationRegistry::new()),
+            &paths,
+            request_a.clone(),
+        );
+        let job = view.job.expect("terminal snapshot");
+        assert_eq!(job.finish, Some(JobFinish::Completed), "{:?}", job.error);
+        assert_eq!(job.request, request_a);
+        match job.report.expect("skills report") {
+            JobReport::InstallSkills {
+                destination,
+                destination_path,
+                outcomes,
+                observed_state,
+                ..
+            } => {
+                assert_eq!(destination.as_deref(), Some("A"));
+                assert_eq!(destination_path.as_deref(), Some(raw_a.as_str()));
+                assert_eq!(outcomes.len(), 2);
+                for outcome in &outcomes {
+                    assert_eq!(outcome.destination.as_deref(), Some("A"));
+                    assert_eq!(outcome.destination_path.as_deref(), Some(raw_a.as_str()));
+                    assert!(outcome.ok);
+                }
+                let observed = observed_state.expect("observed state");
+                assert!(observed["installed_skills"].as_object().unwrap().is_empty());
+                assert!(!observed["installed_skills_by_destination"]
+                    .as_object()
+                    .unwrap()
+                    .is_empty());
+            }
+            other => panic!("expected InstallSkills report, got {other:?}"),
+        }
+        assert!(dest_a_dir.join("alpha/SKILL.md").is_file());
+        assert!(dest_a_dir.join("beta/SKILL.md").is_file());
+        assert!(
+            !dest_b_dir.exists(),
+            "selected destination B must stay untouched"
+        );
+        assert!(
+            !paths.skills_dir.join("alpha").exists(),
+            "legacy OpenCode default must not be revived by an explicit destination"
+        );
+        let state = State::load(&paths.state_file).unwrap();
+        assert!(state.installed_skills.is_empty());
+        assert!(
+            state.installed_by_destination.is_empty(),
+            "agent destination history must stay separate from skills"
+        );
+        assert!(state
+            .installed_skills_for_destination(&paths, &dest_a_dir)
+            .contains_key("alpha"));
+        assert!(state
+            .installed_skills_for_destination(&paths, &dest_a_dir)
+            .contains_key("beta"));
+        assert!(state
+            .installed_skills_for_destination(&paths, &dest_b_dir)
+            .is_empty());
+
+        let a_alpha_before = fs::read(dest_a_dir.join("alpha/SKILL.md")).unwrap();
+        let request_b = OperationRequest::InstallSkills {
+            destination: Some("B".to_string()),
+            destination_path: Some(raw_b.clone()),
+            skill: Some("alpha".to_string()),
+        };
+        let view =
+            run_to_terminal_loading_state(Arc::new(OperationRegistry::new()), &paths, request_b);
+        let job = view.job.expect("terminal snapshot");
+        assert_eq!(job.finish, Some(JobFinish::Completed), "{:?}", job.error);
+        match job.report.expect("skills report") {
+            JobReport::InstallSkills {
+                destination,
+                destination_path,
+                outcomes,
+                ..
+            } => {
+                assert_eq!(destination.as_deref(), Some("B"));
+                assert_eq!(destination_path.as_deref(), Some(raw_b.as_str()));
+                assert_eq!(outcomes.len(), 1);
+                assert_eq!(outcomes[0].destination.as_deref(), Some("B"));
+                assert_eq!(
+                    outcomes[0].destination_path.as_deref(),
+                    Some(raw_b.as_str())
+                );
+                assert_eq!(outcomes[0].name, "alpha");
+            }
+            other => panic!("expected InstallSkills report, got {other:?}"),
+        }
+        assert!(dest_b_dir.join("alpha/SKILL.md").is_file());
+        assert_eq!(
+            fs::read(dest_a_dir.join("alpha/SKILL.md")).unwrap(),
+            a_alpha_before,
+            "installing into B must not rewrite A"
+        );
+        assert!(!dest_b_dir.join("beta").exists());
+        let state_after = State::load(&paths.state_file).unwrap();
+        assert!(state_after.installed_skills.is_empty());
+        assert!(state_after.installed_by_destination.is_empty());
+        assert!(state_after
+            .installed_skills_for_destination(&paths, &dest_a_dir)
+            .contains_key("beta"));
+        assert!(state_after
+            .installed_skills_for_destination(&paths, &dest_b_dir)
+            .contains_key("alpha"));
+    }
+
+    #[test]
+    fn install_skills_rejects_partial_stale_removed_and_legacy_removed_default_without_writes() {
+        let dir = TempDir::new().unwrap();
+        let paths = skills_fixture(&dir);
+        let skills_src = paths.canonical_dir.parent().unwrap().join("skills");
+        write_job_skill(&skills_src, "alpha", "alpha body", &[]);
+        let dest_a_dir = dir.path().join("dest-a/skills");
+        let dest_b_dir = dir.path().join("dest-b/skills");
+        let raw_a = dest_a_dir.to_string_lossy().into_owned();
+        let raw_b = dest_b_dir.to_string_lossy().into_owned();
+        let dest_a = SkillDestination::new("A", raw_a.clone());
+        skill_destinations_fixture(&paths, vec![dest_a]);
+        let state_before = fs::read(&paths.state_file).unwrap();
+
+        let resolve = |request: OperationRequest| {
+            let resolver_paths = paths.clone();
+            production_request_resolve_paths_state_with_paths_factory(
+                || Ok(resolver_paths.clone()),
+                request,
+            )
+        };
+
+        for request in [
+            OperationRequest::InstallSkills {
+                destination: Some("A".to_string()),
+                destination_path: None,
+                skill: None,
+            },
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: Some(raw_a.clone()),
+                skill: None,
+            },
+        ] {
+            let err = resolve(request).unwrap_err();
+            match err {
+                OperationError::FailedPreconditions { message } => {
+                    assert!(
+                        message.contains("both destination and destination_path"),
+                        "got: {message}"
+                    );
+                }
+                other => panic!("expected FailedPreconditions, got {other:?}"),
+            }
+        }
+
+        let stale = resolve(OperationRequest::InstallSkills {
+            destination: Some("A".to_string()),
+            destination_path: Some(raw_b.clone()),
+            skill: None,
+        })
+        .unwrap_err();
+        match stale {
+            OperationError::FailedPreconditions { message } => {
+                assert!(message.contains("path changed"), "got: {message}");
+            }
+            other => panic!("expected FailedPreconditions, got {other:?}"),
+        }
+
+        let missing = resolve(OperationRequest::InstallSkills {
+            destination: Some("Missing".to_string()),
+            destination_path: Some(raw_a.clone()),
+            skill: None,
+        })
+        .unwrap_err();
+        match missing {
+            OperationError::FailedPreconditions { message } => {
+                assert!(message.contains("not registered"), "got: {message}");
+            }
+            other => panic!("expected FailedPreconditions, got {other:?}"),
+        }
+
+        // Legacy no-destination request while OpenCode default is
+        // explicitly removed must fail, not revive or redirect to A.
+        let legacy = OperationRequest::InstallSkills {
+            destination: None,
+            destination_path: None,
+            skill: Some("alpha".to_string()),
+        };
+        let err = resolve(legacy.clone()).unwrap_err();
+        match err {
+            OperationError::FailedPreconditions { message } => {
+                assert!(
+                    message.contains("not currently registered"),
+                    "got: {message}"
+                );
+            }
+            other => panic!("expected FailedPreconditions, got {other:?}"),
+        }
+        let registry = Arc::new(OperationRegistry::new());
+        let resolver_paths = paths.clone();
+        let start_err = start_operation_with(
+            Arc::clone(&registry),
+            noop_emit_fn(),
+            Box::new(move |request| {
+                production_request_resolve_paths_state_with_paths_factory(
+                    || Ok(resolver_paths.clone()),
+                    request,
+                )
+            }),
+            legacy,
+        )
+        .unwrap_err();
+        match start_err {
+            OperationError::FailedPreconditions { message } => {
+                assert!(
+                    message.contains("not currently registered"),
+                    "got: {message}"
+                );
+            }
+            other => panic!("expected FailedPreconditions, got {other:?}"),
+        }
+        assert!(registry.active_job_id().is_none());
+        assert!(!dest_a_dir.exists());
+        assert!(!dest_b_dir.exists());
+        assert!(!paths.skills_dir.join("alpha").exists());
+
+        // Same-name reassignment of the default is not exact registration.
+        skill_destinations_fixture(
+            &paths,
+            vec![SkillDestination::new("OpenCode", raw_b.clone())],
+        );
+        let err = resolve(OperationRequest::InstallSkills {
+            destination: None,
+            destination_path: None,
+            skill: None,
+        })
+        .unwrap_err();
+        match err {
+            OperationError::FailedPreconditions { message } => {
+                assert!(
+                    message.contains("not currently registered"),
+                    "got: {message}"
+                );
+            }
+            other => panic!("expected FailedPreconditions, got {other:?}"),
+        }
+        assert!(!dest_b_dir.exists());
+
+        // Explicit empty list also refuses the legacy request.
+        skill_destinations_fixture(&paths, Vec::new());
+        let err = resolve(OperationRequest::InstallSkills {
+            destination: None,
+            destination_path: None,
+            skill: None,
+        })
+        .unwrap_err();
+        match err {
+            OperationError::FailedPreconditions { message } => {
+                assert!(
+                    message.contains("not currently registered"),
+                    "got: {message}"
+                );
+            }
+            other => panic!("expected FailedPreconditions, got {other:?}"),
+        }
+        assert_eq!(fs::read(&paths.state_file).unwrap(), state_before);
+        assert!(!dest_a_dir.exists());
+        assert!(!dest_b_dir.exists());
+        assert!(!paths.skills_dir.join("alpha").exists());
+    }
+
+    #[test]
+    fn install_skills_job_rejects_midrun_destination_reassignment_without_writes() {
+        let dir = TempDir::new().unwrap();
+        let paths = skills_fixture(&dir);
+        let skills_src = paths.canonical_dir.parent().unwrap().join("skills");
+        write_job_skill(&skills_src, "alpha", "alpha body", &[]);
+        let dest_a_dir = dir.path().join("dest-a/skills");
+        let dest_b_dir = dir.path().join("dest-b/skills");
+        let raw_a = dest_a_dir.to_string_lossy().into_owned();
+        let raw_b = dest_b_dir.to_string_lossy().into_owned();
+        skill_destinations_fixture(&paths, vec![SkillDestination::new("A", raw_a.clone())]);
+        let state_before = fs::read(&paths.state_file).unwrap();
+
+        let resolver_paths = paths.clone();
+        let settings_file = paths.settings_file.clone();
+        let raw_b_redirect = raw_b.clone();
+        let resolver: JobContextResolver = Box::new(move |request| {
+            let ctx = production_request_resolve_paths_state_with_paths_factory(
+                || Ok(resolver_paths.clone()),
+                request,
+            )?;
+            let mut redirected = agenthd::store::load_settings(&settings_file)
+                .unwrap()
+                .unwrap();
+            redirected.skill_destinations =
+                vec![SkillDestination::new("A", raw_b_redirect.clone())];
+            agenthd::store::save_settings(&settings_file, &redirected).unwrap();
+            Ok(ctx)
+        });
+        let registry = Arc::new(OperationRegistry::new());
+        start_operation_with(
+            Arc::clone(&registry),
+            noop_emit_fn(),
+            resolver,
+            OperationRequest::InstallSkills {
+                destination: Some("A".to_string()),
+                destination_path: Some(raw_a.clone()),
+                skill: None,
+            },
+        )
+        .unwrap();
+        for _ in 0..5000 {
+            if registry.active_job_id().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let view = registry.current_view();
+        let job = view.job.expect("terminal snapshot");
+        assert_eq!(job.finish, Some(JobFinish::Failed));
+        assert!(
+            job.error
+                .as_deref()
+                .is_some_and(|error| error.contains("not currently registered")
+                    || error.contains("refresh skill destinations")),
+            "got: {:?}",
+            job.error
+        );
+        assert!(!dest_a_dir.exists());
+        assert!(!dest_b_dir.exists());
+        assert!(!paths.skills_dir.join("alpha").exists());
+        assert_eq!(fs::read(&paths.state_file).unwrap(), state_before);
+    }
+
+    fn run_skills_job_for_test(
+        paths: &agenthd::store::Paths,
+        request: OperationRequest,
+    ) -> (CurrentView, JobReport) {
+        let view = run_to_terminal_loading_state(
+            Arc::new(OperationRegistry::new()),
+            paths,
+            request,
+        );
+        let report = view
+            .job
+            .as_ref()
+            .and_then(|job| job.report.as_ref())
+            .expect("skills terminal report")
+            .clone();
+        (view, report)
+    }
+
+    #[test]
+    fn install_skills_skips_removals_until_explicit_skill_removal_confirmation() {
+        let dir = TempDir::new().unwrap();
+        let paths = skills_fixture(&dir);
+        let skills_src = paths.canonical_dir.parent().unwrap().join("skills");
+        write_job_skill(&skills_src, "alpha", "alpha v1", &[("refs/a.md", b"a\n")]);
+        write_job_skill(&skills_src, "beta", "beta v1", &[]);
+        let destination = agenthd::store::default_skill_destination(&paths);
+        let checkout_path = paths
+            .canonical_dir
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let install_all = OperationRequest::InstallSkills {
+            destination: Some(destination.name.clone()),
+            destination_path: Some(destination.path.clone()),
+            skill: None,
+        };
+        let (view, _) = run_skills_job_for_test(&paths, install_all.clone());
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        assert!(paths.skills_dir.join("alpha/SKILL.md").is_file());
+        assert!(paths.skills_dir.join("beta/SKILL.md").is_file());
+
+        fs::remove_dir_all(skills_src.join("alpha")).unwrap();
+        fs::remove_dir_all(skills_src.join("beta")).unwrap();
+        let (view, report) = run_skills_job_for_test(&paths, install_all);
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        let evidence = match report {
+            JobReport::InstallSkills {
+                outcomes, removals, ..
+            } => {
+                for name in ["alpha", "beta"] {
+                    let outcome = outcomes
+                        .iter()
+                        .find(|outcome| outcome.name == name)
+                        .expect("removal outcome");
+                    assert_eq!(outcome.action, "skipped");
+                    assert!(outcome.ok);
+                    assert!(!outcome.conflict);
+                    assert!(outcome
+                        .detail
+                        .contains("removal requires explicit confirmation"));
+                    assert!(
+                        paths.skills_dir.join(name).join("SKILL.md").is_file(),
+                        "one-click Skills install must not delete Remove rows"
+                    );
+                }
+                removals
+            }
+            other => panic!("expected InstallSkills report, got {other:?}"),
+        };
+        assert_eq!(evidence.len(), 2);
+        for entry in &evidence {
+            assert_eq!(entry.checkout_path, checkout_path);
+            assert_eq!(entry.destination, destination.name);
+            assert_eq!(entry.destination_path, destination.path);
+            assert_eq!(entry.target_hash.len(), 64);
+            assert_eq!(entry.owned_hash, entry.target_hash);
+        }
+        let alpha = evidence
+            .iter()
+            .find(|entry| entry.name == "alpha")
+            .unwrap()
+            .clone();
+        let request = OperationRequest::ConfirmSkillRemovals {
+            checkout_path: checkout_path.clone(),
+            destination: destination.name.clone(),
+            destination_path: destination.path.clone(),
+            removals: vec![SkillRemovalSelection {
+                name: alpha.name.clone(),
+                target_hash: alpha.target_hash.clone(),
+                owned_hash: alpha.owned_hash.clone(),
+            }],
+        };
+        let (view, report) = run_skills_job_for_test(&paths, request);
+        let job = view.job.unwrap();
+        assert_eq!(job.finish, Some(JobFinish::Completed), "{:?}", job.error);
+        match report {
+            JobReport::ConfirmSkillRemovals {
+                outcomes,
+                observed_state,
+            } => {
+                assert_eq!(outcomes.len(), 1);
+                assert_eq!(outcomes[0].destination.as_deref(), Some(destination.name.as_str()));
+                assert_eq!(outcomes[0].destination_path.as_deref(), Some(destination.path.as_str()));
+                assert_eq!(outcomes[0].name, "alpha");
+                assert_eq!(outcomes[0].action, "removed");
+                assert!(outcomes[0].ok);
+                assert!(observed_state.is_some());
+            }
+            other => panic!("expected ConfirmSkillRemovals report, got {other:?}"),
+        }
+        assert!(!paths.skills_dir.join("alpha").exists());
+        assert!(paths.skills_dir.join("beta/SKILL.md").is_file());
+        let state = State::load(&paths.state_file).unwrap();
+        let owned = state.installed_skills_for_destination(&paths, &paths.skills_dir);
+        assert!(!owned.contains_key("alpha"));
+        assert!(owned.contains_key("beta"));
+    }
+
+    #[test]
+    fn confirm_skill_removals_rejects_stale_evidence_reappeared_source_and_other_destination() {
+        let dir = TempDir::new().unwrap();
+        let paths = skills_fixture(&dir);
+        let skills_src = paths.canonical_dir.parent().unwrap().join("skills");
+        write_job_skill(&skills_src, "alpha", "alpha v1", &[]);
+        write_job_skill(&skills_src, "beta", "beta v1", &[]);
+        let destination = agenthd::store::default_skill_destination(&paths);
+        let checkout_path = paths
+            .canonical_dir
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let install_all = OperationRequest::InstallSkills {
+            destination: Some(destination.name.clone()),
+            destination_path: Some(destination.path.clone()),
+            skill: None,
+        };
+        let (view, _) = run_skills_job_for_test(&paths, install_all.clone());
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        fs::remove_dir_all(skills_src.join("alpha")).unwrap();
+        fs::remove_dir_all(skills_src.join("beta")).unwrap();
+        let (_view, report) = run_skills_job_for_test(&paths, install_all);
+        let evidence = match report {
+            JobReport::InstallSkills { removals, .. } => removals,
+            other => panic!("expected InstallSkills report, got {other:?}"),
+        };
+        let alpha = evidence
+            .iter()
+            .find(|entry| entry.name == "alpha")
+            .unwrap()
+            .clone();
+        let beta = evidence
+            .iter()
+            .find(|entry| entry.name == "beta")
+            .unwrap()
+            .clone();
+
+        // A reassigned or unregistered destination path is refused before
+        // the worker can bind the request.
+        let wrong_path = dir.path().join("other/skills");
+        for (destination_name, destination_path) in [
+            (destination.name.clone(), wrong_path.to_string_lossy().into_owned()),
+            ("Other".to_string(), destination.path.clone()),
+        ] {
+            let err = production_request_resolve_paths_state_with_paths_factory(
+                || Ok(paths.clone()),
+                OperationRequest::ConfirmSkillRemovals {
+                    checkout_path: checkout_path.clone(),
+                    destination: destination_name,
+                    destination_path,
+                    removals: vec![SkillRemovalSelection {
+                        name: alpha.name.clone(),
+                        target_hash: alpha.target_hash.clone(),
+                        owned_hash: alpha.owned_hash.clone(),
+                    }],
+                },
+            )
+            .unwrap_err();
+            match err {
+                OperationError::FailedPreconditions { message } => {
+                    assert!(
+                        message.contains("path changed") || message.contains("not registered"),
+                        "got: {message}"
+                    );
+                }
+                other => panic!("expected FailedPreconditions, got {other:?}"),
+            }
+        }
+        assert!(paths.skills_dir.join("alpha/SKILL.md").is_file());
+        assert!(paths.skills_dir.join("beta/SKILL.md").is_file());
+
+        // Stale target/owned hashes are refused with per-row errors and no
+        // deletion; unselected and selected targets both survive.
+        let request = OperationRequest::ConfirmSkillRemovals {
+            checkout_path: checkout_path.clone(),
+            destination: destination.name.clone(),
+            destination_path: destination.path.clone(),
+            removals: vec![
+                SkillRemovalSelection {
+                    name: alpha.name.clone(),
+                    target_hash: "0".repeat(64),
+                    owned_hash: alpha.owned_hash.clone(),
+                },
+                SkillRemovalSelection {
+                    name: beta.name.clone(),
+                    target_hash: beta.target_hash.clone(),
+                    owned_hash: "0".repeat(64),
+                },
+            ],
+        };
+        let (view, report) = run_skills_job_for_test(&paths, request);
+        let job = view.job.unwrap();
+        assert_eq!(job.finish, Some(JobFinish::Completed));
+        let outcomes = match report {
+            JobReport::ConfirmSkillRemovals { outcomes, .. } => outcomes,
+            other => panic!("expected ConfirmSkillRemovals report, got {other:?}"),
+        };
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().all(|outcome| !outcome.ok));
+        assert!(outcomes
+            .iter()
+            .find(|outcome| outcome.name == "alpha")
+            .unwrap()
+            .detail
+            .contains("changed since confirmation"));
+        assert!(outcomes
+            .iter()
+            .find(|outcome| outcome.name == "beta")
+            .unwrap()
+            .detail
+            .contains("ownership changed since confirmation"));
+        assert!(paths.skills_dir.join("alpha/SKILL.md").is_file());
+        assert!(paths.skills_dir.join("beta/SKILL.md").is_file());
+        let state = State::load(&paths.state_file).unwrap();
+        let owned = state.installed_skills_for_destination(&paths, &paths.skills_dir);
+        assert!(owned.contains_key("alpha"));
+        assert!(owned.contains_key("beta"));
+
+        // Source reappears after confirmation evidence was captured.
+        write_job_skill(&skills_src, "alpha", "alpha reappears", &[]);
+        let request = OperationRequest::ConfirmSkillRemovals {
+            checkout_path: checkout_path.clone(),
+            destination: destination.name.clone(),
+            destination_path: destination.path.clone(),
+            removals: vec![SkillRemovalSelection {
+                name: alpha.name.clone(),
+                target_hash: alpha.target_hash.clone(),
+                owned_hash: alpha.owned_hash.clone(),
+            }],
+        };
+        let (view, report) = run_skills_job_for_test(&paths, request);
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        let outcomes = match report {
+            JobReport::ConfirmSkillRemovals { outcomes, .. } => outcomes,
+            other => panic!("expected ConfirmSkillRemovals report, got {other:?}"),
+        };
+        assert_eq!(outcomes.len(), 1);
+        assert!(!outcomes[0].ok);
+        assert!(outcomes[0]
+            .detail
+            .contains("no longer a removal candidate"));
+        assert!(paths.skills_dir.join("alpha/SKILL.md").is_file());
+        assert!(paths.skills_dir.join("beta/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn confirm_skill_removals_job_rejects_midrun_destination_reassignment_without_deleting() {
+        let dir = TempDir::new().unwrap();
+        let paths = skills_fixture(&dir);
+        let skills_src = paths.canonical_dir.parent().unwrap().join("skills");
+        write_job_skill(&skills_src, "alpha", "alpha body", &[]);
+        let dest_a_dir = dir.path().join("dest-a/skills");
+        let dest_b_dir = dir.path().join("dest-b/skills");
+        let raw_a = dest_a_dir.to_string_lossy().into_owned();
+        let raw_b = dest_b_dir.to_string_lossy().into_owned();
+        let dest_a = SkillDestination::new("A", raw_a.clone());
+        skill_destinations_fixture(&paths, vec![dest_a.clone()]);
+        let checkout_path = paths
+            .canonical_dir
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let install = OperationRequest::InstallSkills {
+            destination: Some("A".to_string()),
+            destination_path: Some(raw_a.clone()),
+            skill: None,
+        };
+        let (view, _) = run_skills_job_for_test(&paths, install.clone());
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        fs::remove_dir_all(skills_src.join("alpha")).unwrap();
+        let (_view, report) = run_skills_job_for_test(&paths, install);
+        let evidence = match report {
+            JobReport::InstallSkills { removals, .. } => removals,
+            other => panic!("expected InstallSkills report, got {other:?}"),
+        };
+        assert_eq!(evidence.len(), 1);
+        let alpha = evidence[0].clone();
+        let state_before = fs::read(&paths.state_file).unwrap();
+        let resolver_paths = paths.clone();
+        let settings_file = paths.settings_file.clone();
+        let raw_b_redirect = raw_b.clone();
+        let resolver: JobContextResolver = Box::new(move |request| {
+            let ctx = production_request_resolve_paths_state_with_paths_factory(
+                || Ok(resolver_paths.clone()),
+                request,
+            )?;
+            let mut redirected = agenthd::store::load_settings(&settings_file)
+                .unwrap()
+                .unwrap();
+            redirected.skill_destinations =
+                vec![SkillDestination::new("A", raw_b_redirect.clone())];
+            agenthd::store::save_settings(&settings_file, &redirected).unwrap();
+            Ok(ctx)
+        });
+        let registry = Arc::new(OperationRegistry::new());
+        start_operation_with(
+            Arc::clone(&registry),
+            noop_emit_fn(),
+            resolver,
+            OperationRequest::ConfirmSkillRemovals {
+                checkout_path,
+                destination: "A".to_string(),
+                destination_path: raw_a,
+                removals: vec![SkillRemovalSelection {
+                    name: alpha.name.clone(),
+                    target_hash: alpha.target_hash.clone(),
+                    owned_hash: alpha.owned_hash.clone(),
+                }],
+            },
+        )
+        .unwrap();
+        for _ in 0..5000 {
+            if registry.active_job_id().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let view = registry.current_view();
+        let job = view.job.expect("terminal snapshot");
+        assert_eq!(job.finish, Some(JobFinish::Failed));
+        assert!(
+            job.error
+                .as_deref()
+                .is_some_and(|error| error.contains("not currently registered")
+                    || error.contains("refresh skill destinations")),
+            "got: {:?}",
+            job.error
+        );
+        assert!(dest_a_dir.join("alpha/SKILL.md").is_file());
+        assert!(!dest_b_dir.exists());
+        assert_eq!(fs::read(&paths.state_file).unwrap(), state_before);
+    }
+
+    #[test]
+    fn confirm_skill_removals_wire_contract_and_install_report_removals_compat() {
+        let request = OperationRequest::ConfirmSkillRemovals {
+            checkout_path: "/checkout".to_string(),
+            destination: "A".to_string(),
+            destination_path: "/a/skills".to_string(),
+            removals: vec![SkillRemovalSelection {
+                name: "alpha".to_string(),
+                target_hash: "target".to_string(),
+                owned_hash: "owned".to_string(),
+            }],
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "kind": "confirm_skill_removals",
+                "checkout_path": "/checkout",
+                "destination": "A",
+                "destination_path": "/a/skills",
+                "removals": [{
+                    "name": "alpha",
+                    "target_hash": "target",
+                    "owned_hash": "owned"
+                }]
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<OperationRequest>(value).unwrap(),
+            request
+        );
+        let bad = serde_json::json!({
+            "kind": "confirm_skill_removals",
+            "checkout_path": "/checkout",
+            "destination": "A",
+            "destination_path": "/a/skills",
+            "removals": [],
+            "rogue": true
+        });
+        assert!(serde_json::from_value::<OperationRequest>(bad).is_err());
+        let missing = serde_json::json!({
+            "kind": "confirm_skill_removals",
+            "checkout_path": "/checkout",
+            "destination": "A",
+            "destination_path": "/a/skills"
+        });
+        assert!(serde_json::from_value::<OperationRequest>(missing).is_err());
+        let missing_checkout = serde_json::json!({
+            "kind": "confirm_skill_removals",
+            "destination": "A",
+            "destination_path": "/a/skills",
+            "removals": []
+        });
+        assert!(serde_json::from_value::<OperationRequest>(missing_checkout).is_err());
+
+        let report = JobReport::ConfirmSkillRemovals {
+            outcomes: vec![],
+            observed_state: Some(serde_json::json!({"a": 1})),
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            value.get("kind").and_then(|v| v.as_str()),
+            Some("confirm_skill_removals")
+        );
+        let parsed: JobReport = serde_json::from_value(value).unwrap();
+        assert!(matches!(parsed, JobReport::ConfirmSkillRemovals { .. }));
+
+        let legacy: JobReport = serde_json::from_value(serde_json::json!({
+            "kind": "install_skills",
+            "outcomes": []
+        }))
+        .unwrap();
+        match legacy {
+            JobReport::InstallSkills {
+                removals,
+                observed_state,
+                ..
+            } => {
+                assert!(removals.is_empty());
+                assert!(observed_state.is_none());
+            }
+            other => panic!("expected InstallSkills, got {other:?}"),
+        }
+
+        let populated = JobReport::InstallSkills {
+            destination: Some("A".to_string()),
+            destination_path: Some("/a/skills".to_string()),
+            outcomes: vec![],
+            removals: vec![SkillRemovalEvidence {
+                checkout_path: "/checkout".to_string(),
+                destination: "A".to_string(),
+                destination_path: "/a/skills".to_string(),
+                name: "alpha".to_string(),
+                target_hash: "target".to_string(),
+                owned_hash: "owned".to_string(),
+            }],
+            observed_state: None,
+        };
+        let value = serde_json::to_value(&populated).unwrap();
+        assert_eq!(value["removals"].as_array().unwrap().len(), 1);
+        let parsed: JobReport = serde_json::from_value(value).unwrap();
+        match parsed {
+            JobReport::InstallSkills { removals, .. } => {
+                assert_eq!(removals.len(), 1);
+                assert_eq!(removals[0].name, "alpha");
+            }
+            other => panic!("expected InstallSkills, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn confirm_skill_removals_rejects_revoked_ownership_stale_manifest_without_overwriting() {
+        let dir = TempDir::new().unwrap();
+        let paths = skills_fixture(&dir);
+        let skills_src = paths.canonical_dir.parent().unwrap().join("skills");
+        write_job_skill(&skills_src, "alpha", "alpha v1", &[]);
+        write_job_skill(&skills_src, "beta", "beta v1", &[]);
+        let destination = agenthd::store::default_skill_destination(&paths);
+        let checkout_path = paths
+            .canonical_dir
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let install_all = OperationRequest::InstallSkills {
+            destination: Some(destination.name.clone()),
+            destination_path: Some(destination.path.clone()),
+            skill: None,
+        };
+        let (view, _) = run_skills_job_for_test(&paths, install_all.clone());
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        fs::remove_dir_all(skills_src.join("alpha")).unwrap();
+        fs::remove_dir_all(skills_src.join("beta")).unwrap();
+        let (_view, report) = run_skills_job_for_test(&paths, install_all);
+        let evidence = match report {
+            JobReport::InstallSkills { removals, .. } => removals,
+            other => panic!("expected InstallSkills report, got {other:?}"),
+        };
+        let alpha = evidence
+            .iter()
+            .find(|entry| entry.name == "alpha")
+            .unwrap()
+            .clone();
+        let mut revoked = State::load(&paths.state_file).unwrap();
+        revoked.installed_skills.remove("alpha");
+        let revoked_bytes = serde_json::to_vec_pretty(&revoked).unwrap();
+
+        let resolver_paths = paths.clone();
+        let state_file = paths.state_file.clone();
+        let revoked_for_resolver = revoked_bytes.clone();
+        let resolver: JobContextResolver = Box::new(move |request| {
+            let ctx = production_request_resolve_paths_state_with_paths_factory(
+                || Ok(resolver_paths.clone()),
+                request,
+            )?;
+            fs::write(&state_file, &revoked_for_resolver).unwrap();
+            Ok(ctx)
+        });
+        let registry = Arc::new(OperationRegistry::new());
+        start_operation_with(
+            Arc::clone(&registry),
+            noop_emit_fn(),
+            resolver,
+            OperationRequest::ConfirmSkillRemovals {
+                checkout_path,
+                destination: destination.name.clone(),
+                destination_path: destination.path.clone(),
+                removals: vec![SkillRemovalSelection {
+                    name: alpha.name.clone(),
+                    target_hash: alpha.target_hash.clone(),
+                    owned_hash: alpha.owned_hash.clone(),
+                }],
+            },
+        )
+        .unwrap();
+        for _ in 0..5000 {
+            if registry.active_job_id().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let view = registry.current_view();
+        let job = view.job.expect("terminal snapshot");
+        assert_eq!(job.finish, Some(JobFinish::Failed));
+        assert!(
+            job.error
+                .as_deref()
+                .is_some_and(|error| error.contains("manifest changed on disk")
+                    && error.contains("refresh")),
+            "got: {:?}",
+            job.error
+        );
+        assert!(paths.skills_dir.join("alpha/SKILL.md").is_file());
+        assert!(paths.skills_dir.join("beta/SKILL.md").is_file());
+        assert_eq!(fs::read(&paths.state_file).unwrap(), revoked_bytes);
+        let persisted = State::load(&paths.state_file).unwrap();
+        assert!(!persisted.installed_skills.contains_key("alpha"));
+        assert!(persisted.installed_skills.contains_key("beta"));
+    }
+
+    #[test]
+    fn confirm_skill_removals_rejects_checkout_change_preserving_destination() {
+        let dir = TempDir::new().unwrap();
+        let paths = skills_fixture(&dir);
+        let skills_src = paths.canonical_dir.parent().unwrap().join("skills");
+        write_job_skill(&skills_src, "alpha", "alpha v1", &[]);
+        let destination = agenthd::store::default_skill_destination(&paths);
+        let checkout_path = paths
+            .canonical_dir
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let install_all = OperationRequest::InstallSkills {
+            destination: Some(destination.name.clone()),
+            destination_path: Some(destination.path.clone()),
+            skill: None,
+        };
+        let (view, _) = run_skills_job_for_test(&paths, install_all.clone());
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        fs::remove_dir_all(skills_src.join("alpha")).unwrap();
+        let (_view, report) = run_skills_job_for_test(&paths, install_all);
+        let evidence = match report {
+            JobReport::InstallSkills { removals, .. } => removals,
+            other => panic!("expected InstallSkills report, got {other:?}"),
+        };
+        let alpha = evidence[0].clone();
+        let state_before = fs::read(&paths.state_file).unwrap();
+        let request = OperationRequest::ConfirmSkillRemovals {
+            checkout_path: checkout_path.clone(),
+            destination: destination.name.clone(),
+            destination_path: destination.path.clone(),
+            removals: vec![SkillRemovalSelection {
+                name: alpha.name.clone(),
+                target_hash: alpha.target_hash.clone(),
+                owned_hash: alpha.owned_hash.clone(),
+            }],
+        };
+
+        let other_checkout = dir.path().join("other-checkout");
+        fs::create_dir_all(other_checkout.join("agents")).unwrap();
+        fs::create_dir_all(other_checkout.join("skills")).unwrap();
+        let mut settings_b = agenthd::store::load_settings(&paths.settings_file)
+            .unwrap()
+            .unwrap();
+        settings_b.checkout_path = other_checkout.to_string_lossy().into_owned();
+        agenthd::store::save_settings(&paths.settings_file, &settings_b).unwrap();
+
+        let err = production_request_resolve_paths_state_with_paths_factory(
+            || Ok(paths.clone()),
+            request.clone(),
+        )
+        .unwrap_err();
+        match err {
+            OperationError::FailedPreconditions { message } => {
+                assert!(
+                    message.contains("checkout changed") && message.contains("refresh"),
+                    "got: {message}"
+                );
+            }
+            other => panic!("expected FailedPreconditions, got {other:?}"),
+        }
+        assert!(paths.skills_dir.join("alpha/SKILL.md").is_file());
+        assert_eq!(fs::read(&paths.state_file).unwrap(), state_before);
+
+        // Restore checkout A, then simulate a checkout change after the
+        // resolver bound the request but before the worker mutates.
+        let mut settings_a = agenthd::store::load_settings(&paths.settings_file)
+            .unwrap()
+            .unwrap();
+        settings_a.checkout_path = checkout_path.clone();
+        agenthd::store::save_settings(&paths.settings_file, &settings_a).unwrap();
+        let resolver_paths = paths.clone();
+        let settings_file = paths.settings_file.clone();
+        let other_checkout_raw = other_checkout.to_string_lossy().into_owned();
+        let resolver: JobContextResolver = Box::new(move |request| {
+            let ctx = production_request_resolve_paths_state_with_paths_factory(
+                || Ok(resolver_paths.clone()),
+                request,
+            )?;
+            let mut redirected = agenthd::store::load_settings(&settings_file)
+                .unwrap()
+                .unwrap();
+            redirected.checkout_path = other_checkout_raw.clone();
+            agenthd::store::save_settings(&settings_file, &redirected).unwrap();
+            Ok(ctx)
+        });
+        let registry = Arc::new(OperationRegistry::new());
+        start_operation_with(
+            Arc::clone(&registry),
+            noop_emit_fn(),
+            resolver,
+            request,
+        )
+        .unwrap();
+        for _ in 0..5000 {
+            if registry.active_job_id().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let view = registry.current_view();
+        let job = view.job.expect("terminal snapshot");
+        assert_eq!(job.finish, Some(JobFinish::Failed));
+        assert!(
+            job.error
+                .as_deref()
+                .is_some_and(|error| error.contains("checkout changed")
+                    && error.contains("refresh")),
+            "got: {:?}",
+            job.error
+        );
+        assert!(paths.skills_dir.join("alpha/SKILL.md").is_file());
+        assert_eq!(fs::read(&paths.state_file).unwrap(), state_before);
+    }
+
+    #[test]
+    fn confirm_skill_removals_partial_rows_remove_valid_and_persist_without_rollback() {
+        let dir = TempDir::new().unwrap();
+        let paths = skills_fixture(&dir);
+        let skills_src = paths.canonical_dir.parent().unwrap().join("skills");
+        write_job_skill(&skills_src, "alpha", "alpha v1", &[]);
+        write_job_skill(&skills_src, "beta", "beta v1", &[]);
+        let destination = agenthd::store::default_skill_destination(&paths);
+        let checkout_path = paths
+            .canonical_dir
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let install_all = OperationRequest::InstallSkills {
+            destination: Some(destination.name.clone()),
+            destination_path: Some(destination.path.clone()),
+            skill: None,
+        };
+        let (view, _) = run_skills_job_for_test(&paths, install_all.clone());
+        assert_eq!(view.job.unwrap().finish, Some(JobFinish::Completed));
+        fs::remove_dir_all(skills_src.join("alpha")).unwrap();
+        fs::remove_dir_all(skills_src.join("beta")).unwrap();
+        let (_view, report) = run_skills_job_for_test(&paths, install_all);
+        let evidence = match report {
+            JobReport::InstallSkills { removals, .. } => removals,
+            other => panic!("expected InstallSkills report, got {other:?}"),
+        };
+        let alpha = evidence
+            .iter()
+            .find(|entry| entry.name == "alpha")
+            .unwrap()
+            .clone();
+        let beta = evidence
+            .iter()
+            .find(|entry| entry.name == "beta")
+            .unwrap()
+            .clone();
+        let request = OperationRequest::ConfirmSkillRemovals {
+            checkout_path,
+            destination: destination.name.clone(),
+            destination_path: destination.path.clone(),
+            removals: vec![
+                SkillRemovalSelection {
+                    name: alpha.name.clone(),
+                    target_hash: alpha.target_hash.clone(),
+                    owned_hash: alpha.owned_hash.clone(),
+                },
+                SkillRemovalSelection {
+                    name: beta.name.clone(),
+                    target_hash: "0".repeat(64),
+                    owned_hash: beta.owned_hash.clone(),
+                },
+            ],
+        };
+        let (view, report) = run_skills_job_for_test(&paths, request);
+        let job = view.job.unwrap();
+        assert_eq!(job.finish, Some(JobFinish::Completed), "{:?}", job.error);
+        let outcomes = match report {
+            JobReport::ConfirmSkillRemovals { outcomes, .. } => outcomes,
+            other => panic!("expected ConfirmSkillRemovals report, got {other:?}"),
+        };
+        assert_eq!(outcomes.len(), 2);
+        let alpha_outcome = outcomes
+            .iter()
+            .find(|outcome| outcome.name == "alpha")
+            .unwrap();
+        assert!(alpha_outcome.ok);
+        assert_eq!(alpha_outcome.action, "removed");
+        let beta_outcome = outcomes
+            .iter()
+            .find(|outcome| outcome.name == "beta")
+            .unwrap();
+        assert!(!beta_outcome.ok);
+        assert!(beta_outcome.detail.contains("changed since confirmation"));
+        assert!(!paths.skills_dir.join("alpha").exists());
+        assert!(paths.skills_dir.join("beta/SKILL.md").is_file());
+        let state = State::load(&paths.state_file).unwrap();
+        let owned = state.installed_skills_for_destination(&paths, &paths.skills_dir);
+        assert!(!owned.contains_key("alpha"));
+        assert!(owned.contains_key("beta"));
     }
 }

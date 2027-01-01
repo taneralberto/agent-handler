@@ -1,0 +1,12 @@
+{
+  "name": "Default copy",
+  "description": "Canonical agents without profile model, fallback, or variant overrides.",
+  "agents": {
+    "lukateric": {
+      "model": "openrouter/deepseek/deepseek-v4.1-flash-1214",
+      "fallbackModels": [
+        "openai/gpt-6.3-astra#low"
+      ]
+    }
+  }
+}

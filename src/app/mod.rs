@@ -6,8 +6,8 @@ use crate::models::Discovery;
 // carry an unused-import warning.
 #[allow(unused_imports)]
 use crate::store::{
-    apply_skills, plan_skills, ApplyOutcome, Paths, SkillOutcome, SkillPlanItem, State, SyncItem,
-    SyncTarget,
+    apply_skills, plan_skills, ApplyOutcome, Destination, Paths, SkillOutcome, SkillPlanItem,
+    State, SyncItem,
 };
 use crate::tools::ToolItem;
 use anyhow::Result;
@@ -196,11 +196,14 @@ enum Screen {
         selected: usize,
         last_outcomes: Vec<ApplyOutcome>,
         status: Option<String>,
-        confirm_overwrite: Option<(SyncTarget, String)>,
-        /// Harness the session is bound to. `None` means the
-        /// OpenCode/Pi selector is on screen; `Some(target)` means the
-        /// per-file list for that target is on screen.
-        target: Option<SyncTarget>,
+        confirm_overwrite: Option<(Destination, String)>,
+        /// Destination the session is bound to. `None` means the
+        /// configured-destination selector is on screen; `Some(dest)`
+        /// means the per-file list for that destination is on screen.
+        destination: Option<Destination>,
+        /// Destinations snapshot loaded from settings when the screen
+        /// opened (read-only; management arrives with the Settings UI).
+        destinations: Vec<Destination>,
     },
     Tools {
         entries: Vec<ToolItem>,
@@ -390,7 +393,8 @@ impl App {
                 last_outcomes,
                 status,
                 confirm_overwrite,
-                target,
+                destination,
+                destinations,
             } => self.render_install_update(
                 frame,
                 body,
@@ -399,7 +403,8 @@ impl App {
                 last_outcomes,
                 status.as_deref(),
                 confirm_overwrite.as_ref(),
-                *target,
+                destination.as_ref(),
+                destinations,
             ),
             Screen::Tools {
                 entries,
@@ -696,19 +701,19 @@ impl App {
             }
             Screen::InstallUpdate {
                 confirm_overwrite,
-                target,
+                destination,
                 ..
             } => {
                 if confirm_overwrite.is_some() {
                     return "Y: overwrite · N / Esc: cancel".to_string();
                 }
-                match target {
+                match destination {
                     None => {
-                        "↑/↓ or j/k: pick harness · Enter: open · Esc: back".to_string()
+                        "↑/↓ or j/k: pick destination · Enter: open · Esc: back".to_string()
                     }
-                    Some(t) => format!(
-                        "{} · ↑/↓ or j/k: select · i: install safe · o: overwrite conflict · r: refresh · Esc: harness",
-                        t.label()
+                    Some(dest) => format!(
+                        "{} · ↑/↓ or j/k: select · i: install safe · o: overwrite conflict · r: refresh · Esc: destinations",
+                        dest.label()
                     ),
                 }
             }
@@ -726,10 +731,14 @@ impl App {
                 if state.is_path_editing() {
                     "type: edit path · Backspace: delete · Ctrl+U: clear · Enter: apply · Esc: cancel"
                         .to_string()
+                } else if state.is_destination_editing() {
+                    "type: destination · Backspace: delete · Ctrl+U: clear · Enter: next/save · Esc: cancel"
+                        .to_string()
                 } else if state.gated {
-                    "Enter: edit path".to_string()
+                    "Enter: edit path · a: add destination".to_string()
                 } else {
-                    "Enter: edit path · Esc: back".to_string()
+                    "Enter: edit path · a: add destination · x: remove selected · ↑/↓: select · Esc: back"
+                        .to_string()
                 }
             }
         }
@@ -948,9 +957,21 @@ mod tests {
         // Persist the settings file so the runtime could re-derive
         // canonical_dir from it.
         std::fs::create_dir_all(&paths.agenthd_root).unwrap();
-        let settings = Settings::new(checkout.to_string_lossy().into_owned());
+        let mut settings = Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = vec![
+            Destination::new("OpenCode", paths.target_dir.to_string_lossy().into_owned()),
+            Destination::new("Pi", paths.pi_target_dir.to_string_lossy().into_owned()),
+        ];
         crate::store::save_settings(&paths.settings_file, &settings).unwrap();
         (paths, checkout)
+    }
+
+    fn opencode_destination(paths: &Paths) -> Destination {
+        Destination::new("OpenCode", paths.target_dir.to_string_lossy().into_owned())
+    }
+
+    fn pi_destination(paths: &Paths) -> Destination {
+        Destination::new("Pi", paths.pi_target_dir.to_string_lossy().into_owned())
     }
 
     /// Build a `Paths` whose checkout also carries a `skills/`
@@ -3059,16 +3080,17 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (paths, _checkout) = setup_paths_with_checkout(&dir);
         let state = State::default();
-        // Install scout to the OpenCode target so it is owned.
+        // Install scout to the OpenCode destination so it is owned.
         let mut state = state;
-        let plan = crate::store::plan_for(&paths, &state, SyncTarget::OpenCode).unwrap();
+        let destination = opencode_destination(&paths);
+        let plan = crate::store::plan_for(&paths, &state, &destination).unwrap();
         let (_, _outcomes) = crate::store::apply_safe(&paths, state, plan).unwrap();
-        state = recover_outcomes_helper(SyncTarget::OpenCode, &paths);
+        state = recover_outcomes_helper(&paths);
         // Delete the canonical file.
         crate::store::delete_canonical(&paths, "scout").unwrap();
         // Replan. scout.md must be flagged as Remove (the target
         // still equals our last-installed hash).
-        let plan = crate::store::plan_for(&paths, &state, SyncTarget::OpenCode).unwrap();
+        let plan = crate::store::plan_for(&paths, &state, &destination).unwrap();
         let scout = plan
             .iter()
             .find(|i| i.filename == "scout.md")
@@ -3080,38 +3102,42 @@ mod tests {
         );
     }
 
-    /// `sync` includes both OpenCode and Pi targets in the same
-    /// plan, with per-target ownership. The new design removes the
-    /// Local/Repo toggle and the Compare screen but keeps the Pi
-    /// render + the per-harness safe-apply path.
+    /// `compute_plan` covers every configured destination with
+    /// per-directory ownership, and every destination receives direct
+    /// Markdown (no Pi-specific rendering).
     #[test]
-    fn sync_targets_opencode_and_pi_with_per_target_ownership() {
+    fn sync_configured_destinations_with_per_directory_ownership() {
         let dir = TempDir::new().unwrap();
         let (paths, _checkout) = setup_paths_with_checkout(&dir);
         let state = State::default();
         let plan = crate::store::compute_plan(&paths, &state).unwrap();
+        let oc_destination = opencode_destination(&paths);
+        let pi_destination = pi_destination(&paths);
         let oc: Vec<&str> = plan
             .iter()
-            .filter(|i| i.target == SyncTarget::OpenCode)
+            .filter(|i| i.destination == oc_destination)
             .map(|i| i.filename.as_str())
             .collect();
         let pi: Vec<&str> = plan
             .iter()
-            .filter(|i| i.target == SyncTarget::Pi)
+            .filter(|i| i.destination == pi_destination)
             .map(|i| i.filename.as_str())
             .collect();
         assert!(oc.contains(&"scout.md"));
         assert!(pi.contains(&"scout.md"));
-        // apply_safe with the full plan populates both ownership maps.
         let (state, outcomes) = crate::store::apply_safe(&paths, state, plan).unwrap();
         assert!(outcomes.iter().all(|o| o.ok));
-        assert!(state.installed.contains_key("scout.md"));
-        assert!(state.pi_installed.contains_key("scout.md"));
-        // Pi rendering produced a Pi-format file under pi_target_dir.
+        assert!(state
+            .installed_for_destination(&paths, &paths.target_dir)
+            .contains_key("scout.md"));
+        assert!(state
+            .installed_for_destination(&paths, &paths.pi_target_dir)
+            .contains_key("scout.md"));
+        let canonical = std::fs::read_to_string(paths.canonical_dir.join("scout.md")).unwrap();
         let pi_bytes = std::fs::read_to_string(paths.pi_target_dir.join("scout.md")).unwrap();
-        assert!(pi_bytes.contains("name: scout"));
-        assert!(pi_bytes.contains("tools:"));
-        assert!(!pi_bytes.contains("mode:"));
+        assert_eq!(pi_bytes, canonical);
+        assert!(pi_bytes.contains("mode: subagent"));
+        assert!(!pi_bytes.contains("acceptanceRole:"));
     }
 
     /// The history-aware parts of the design: re-pointing the
@@ -3140,7 +3166,7 @@ mod tests {
     /// post-apply state through the per-target ownership map the
     /// implementation already exposes to the planner. Re-loading
     /// from disk keeps the test independent of any private helper.
-    fn recover_outcomes_helper(_target: SyncTarget, paths: &Paths) -> State {
+    fn recover_outcomes_helper(paths: &Paths) -> State {
         State::load(&paths.state_file).unwrap_or_default()
     }
 
@@ -3378,6 +3404,125 @@ mod tests {
         assert!(checkout.join("agents").is_dir());
     }
 
+    #[test]
+    fn settings_adds_and_removes_destinations_without_deleting_files() {
+        use crate::store::{load_destinations, Destination};
+        let dir = TempDir::new().unwrap();
+        let (paths, checkout) = setup_paths_with_checkout(&dir);
+        let mut settings = Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations.clear();
+        crate::store::save_settings(&paths.settings_file, &settings).unwrap();
+        let custom_dir = dir.path().join("custom-agents");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let kept = custom_dir.join("keep.md");
+        std::fs::write(&kept, b"keep me").unwrap();
+
+        let mut app = App::new(paths.clone(), State::default());
+        app.open_settings(false);
+        let press = |app: &mut App, code: KeyCode| {
+            let _ = app.handle_settings_key(KeyEvent::new(code, KeyModifiers::empty()));
+        };
+        let type_chars = |app: &mut App, text: &str| {
+            for ch in text.chars() {
+                let _ = app
+                    .handle_settings_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()));
+            }
+        };
+        press(&mut app, KeyCode::Char('a'));
+        type_chars(&mut app, "Team");
+        press(&mut app, KeyCode::Enter);
+        type_chars(&mut app, &custom_dir.to_string_lossy());
+        press(&mut app, KeyCode::Enter);
+
+        match &app.screen {
+            Screen::Settings { state } => {
+                assert_eq!(
+                    state.destinations,
+                    vec![Destination::new(
+                        "Team",
+                        custom_dir.to_string_lossy().into_owned()
+                    )]
+                );
+                assert!(state
+                    .status
+                    .as_deref()
+                    .is_some_and(|s| s.contains("added destination")));
+            }
+            screen => panic!("expected Settings screen, got {screen:?}"),
+        }
+        assert_eq!(load_destinations(&paths).unwrap().len(), 1);
+        assert!(kept.is_file());
+
+        press(&mut app, KeyCode::Char('x'));
+        match &app.screen {
+            Screen::Settings { state } => {
+                assert!(state.destinations.is_empty());
+                assert!(state
+                    .status
+                    .as_deref()
+                    .is_some_and(|s| s.contains("files and ownership history were preserved")));
+            }
+            screen => panic!("expected Settings screen, got {screen:?}"),
+        }
+        assert!(load_destinations(&paths).unwrap().is_empty());
+        assert_eq!(std::fs::read(&kept).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn install_update_uses_configured_destinations_and_shows_empty_guidance() {
+        use crate::store::Destination;
+        let dir = TempDir::new().unwrap();
+        let (paths, checkout) = setup_paths_with_checkout(&dir);
+        let custom_dir = dir.path().join("custom-agents");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let mut settings = Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = vec![Destination::new(
+            "Team",
+            custom_dir.to_string_lossy().into_owned(),
+        )];
+        crate::store::save_settings(&paths.settings_file, &settings).unwrap();
+
+        let mut app = App::new(paths.clone(), State::default());
+        app.open_install_update();
+        match &app.screen {
+            Screen::InstallUpdate {
+                destinations,
+                destination,
+                ..
+            } => {
+                assert_eq!(destinations.len(), 1);
+                assert_eq!(destinations[0].name, "Team");
+                assert!(destination.is_none());
+            }
+            screen => panic!("expected InstallUpdate selector, got {screen:?}"),
+        }
+        let _ = app.handle_install_update_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert!(matches!(
+            app.screen,
+            Screen::InstallUpdate {
+                destination: Some(_),
+                ..
+            }
+        ));
+        app.apply_safe_install();
+        assert!(custom_dir.join("scout.md").is_file());
+        assert!(!paths.target_dir.join("scout.md").exists());
+
+        let mut empty_settings = Settings::new(checkout.to_string_lossy().into_owned());
+        empty_settings.destinations.clear();
+        crate::store::save_settings(&paths.settings_file, &empty_settings).unwrap();
+        let mut empty_app = App::new(paths, State::default());
+        empty_app.open_install_update();
+        use ratatui::backend::TestBackend;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| empty_app.render(frame)).unwrap();
+        let rendered = render_to_string(&terminal);
+        assert!(
+            rendered.contains("No destinations configured"),
+            "empty destination selector must guide the user to Settings:\n{rendered}"
+        );
+    }
+
     /// First-run Settings (no persisted `settings.json`) must
     /// prefill the editor buffer with a valid cwd ancestor when
     /// one exists, without persisting or auto-confirming. The hint
@@ -3579,7 +3724,9 @@ mod tests {
         let prior = State {
             installed,
             pi_installed,
+            installed_by_destination: BTreeMap::new(),
             installed_skills,
+            installed_skills_by_destination: BTreeMap::new(),
         };
         std::fs::write(
             &paths.state_file,
@@ -3880,8 +4027,13 @@ mod tests {
         app.open_skills();
         app.handle_skills_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
         match &app.screen {
-            Screen::InstallUpdate { target, items, .. } => {
-                assert!(target.is_none(), "Esc must drop the target binding");
+            Screen::InstallUpdate {
+                destination, items, ..
+            } => {
+                assert!(
+                    destination.is_none(),
+                    "Esc must drop the destination binding"
+                );
                 assert!(items.is_empty());
             }
             screen => panic!("expected InstallUpdate selector, got {screen:?}"),
@@ -3916,7 +4068,9 @@ mod tests {
         // harness picked → `target = None`).
         app.open_install_update();
         match &app.screen {
-            Screen::InstallUpdate { target: None, .. } => {}
+            Screen::InstallUpdate {
+                destination: None, ..
+            } => {}
             screen => panic!("expected InstallUpdate selector, got {screen:?}"),
         }
 
@@ -3948,7 +4102,9 @@ mod tests {
         // The screen must still be the Install/Update selector
         // — the call must not have promoted to a list view.
         match &app.screen {
-            Screen::InstallUpdate { target: None, .. } => {}
+            Screen::InstallUpdate {
+                destination: None, ..
+            } => {}
             screen => panic!("expected selector to stay on screen, got {screen:?}"),
         }
         // No agent file landed under the OpenCode target dir.
@@ -3975,7 +4131,9 @@ mod tests {
         let mut app = App::new(paths, State::default());
         app.open_install_update();
         match &app.screen {
-            Screen::InstallUpdate { target: None, .. } => {}
+            Screen::InstallUpdate {
+                destination: None, ..
+            } => {}
             screen => panic!("expected InstallUpdate selector, got {screen:?}"),
         }
 
@@ -4510,6 +4668,61 @@ mod tests {
         assert!(
             all_text.contains("Exit"),
             "the last entry (Exit) must not be clipped at the tall-layout boundary"
+        );
+    }
+
+    #[test]
+    fn install_update_selector_scrolls_long_destination_list_including_skills() {
+        use crate::store::Destination;
+        use ratatui::backend::TestBackend;
+        let dir = TempDir::new().unwrap();
+        let (paths, checkout) = setup_paths_with_checkout(&dir);
+        let destinations: Vec<Destination> = (0..14)
+            .map(|i| {
+                Destination::new(
+                    format!("dest-{i:02}"),
+                    dir.path().join(format!("dest-{i:02}")).to_string_lossy(),
+                )
+            })
+            .collect();
+        let mut settings = Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = destinations;
+        crate::store::save_settings(&paths.settings_file, &settings).unwrap();
+        let mut app = App::new(paths, State::default());
+        app.open_install_update();
+        for _ in 0..14 {
+            let _ =
+                app.handle_install_update_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        }
+        match &app.screen {
+            Screen::InstallUpdate {
+                selected,
+                destinations,
+                ..
+            } => {
+                assert_eq!(destinations.len(), 14);
+                assert_eq!(*selected, 14, "Skills is the last selectable row");
+            }
+            screen => panic!("expected InstallUpdate selector, got {screen:?}"),
+        }
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(70, 12)).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let rendered = render_to_string(&terminal);
+        assert!(
+            rendered.contains("Skills") && rendered.contains("Sync configured-checkout"),
+            "Skills row must scroll into view:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("dest-00"),
+            "first destination should be scrolled away:\n{rendered}"
+        );
+
+        let _ = app.handle_install_update_key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()));
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let rendered = render_to_string(&terminal);
+        assert!(
+            rendered.contains("dest-13"),
+            "last destination must be visible after moving selection up:\n{rendered}"
         );
     }
 }

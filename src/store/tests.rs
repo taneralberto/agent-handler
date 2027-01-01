@@ -47,7 +47,28 @@ fn setup_paths_with_checkout(dir: &TempDir) -> (Paths, std::path::PathBuf) {
         canonical_dir: agents,
         ..paths
     };
+    fs::create_dir_all(&paths.target_dir).unwrap();
+    fs::create_dir_all(&paths.pi_target_dir).unwrap();
+    let mut settings = Settings::new(checkout.to_string_lossy().into_owned());
+    settings.destinations = vec![opencode_destination(&paths), pi_destination(&paths)];
+    save_settings(&paths.settings_file, &settings).unwrap();
     (paths, checkout)
+}
+
+fn opencode_destination(paths: &Paths) -> Destination {
+    Destination::new("OpenCode", paths.target_dir.to_string_lossy().into_owned())
+}
+
+fn pi_destination(paths: &Paths) -> Destination {
+    Destination::new("Pi", paths.pi_target_dir.to_string_lossy().into_owned())
+}
+
+fn opencode_owned(state: &State, paths: &Paths) -> BTreeMap<String, String> {
+    state.installed_for_destination(paths, &paths.target_dir)
+}
+
+fn pi_owned(state: &State, paths: &Paths) -> BTreeMap<String, String> {
+    state.installed_for_destination(paths, &paths.pi_target_dir)
 }
 
 fn read_target(paths: &Paths, name: &str) -> Option<String> {
@@ -58,6 +79,24 @@ fn read_target(paths: &Paths, name: &str) -> Option<String> {
 fn read_pi_target(paths: &Paths, name: &str) -> Option<String> {
     let path = paths.pi_target_dir.join(format!("{}.md", name));
     fs::read_to_string(&path).ok()
+}
+
+fn configure_destinations(paths: &Paths, destinations: &[Destination]) {
+    fs::create_dir_all(paths.settings_file.parent().unwrap()).unwrap();
+    let mut settings = load_settings(&paths.settings_file)
+        .unwrap()
+        .unwrap_or_else(|| Settings::new(checkout_path_for(paths)));
+    settings.destinations = destinations.to_vec();
+    save_settings(&paths.settings_file, &settings).unwrap();
+}
+
+fn checkout_path_for(paths: &Paths) -> String {
+    paths
+        .canonical_dir
+        .parent()
+        .unwrap_or(&paths.canonical_dir)
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[test]
@@ -199,36 +238,34 @@ fn apply_safe_fresh_install() {
 }
 
 #[test]
-fn pi_sync_renders_pi_subagents() {
+fn every_destination_receives_direct_markdown() {
     let dir = TempDir::new().unwrap();
     let (paths, _checkout) = setup_paths_with_checkout(&dir);
     let state = State::default();
     let plan = compute_plan(&paths, &state).unwrap();
     assert!(plan
         .iter()
-        .filter(|item| item.target == SyncTarget::Pi)
+        .filter(|item| item.destination == pi_destination(&paths))
         .all(|item| matches!(item.status, SyncStatus::NotInstalled)));
 
     let (state, _) = apply_safe(&paths, state, plan).unwrap();
-    let scout = read_pi_target(&paths, "scout").unwrap();
-    assert!(scout.contains("name: scout"));
-    assert!(scout
-        .lines()
-        .any(|line| line == "tools: read, grep, find, ls, contact_supervisor"));
-    assert!(scout
-        .lines()
-        .any(|line| line == "acceptanceRole: read-only"));
-    assert!(!scout.contains("mode:"));
-    assert_eq!(state.pi_installed.len(), STARTERS.len());
+    let canonical = fs::read_to_string(paths.canonical_dir.join("scout.md")).unwrap();
+    let pi_scout = read_pi_target(&paths, "scout").unwrap();
+    let opencode_scout = read_target(&paths, "scout").unwrap();
+    assert_eq!(pi_scout, canonical);
+    assert_eq!(opencode_scout, canonical);
+    assert!(pi_scout.contains("mode: subagent"));
+    assert!(!pi_scout.contains("acceptanceRole:"));
+    assert_eq!(pi_owned(&state, &paths).len(), STARTERS.len());
     assert!(compute_plan(&paths, &state)
         .unwrap()
         .iter()
-        .filter(|item| item.target == SyncTarget::Pi)
+        .filter(|item| item.destination == pi_destination(&paths))
         .all(|item| matches!(item.status, SyncStatus::UpToDate)));
 }
 
 #[test]
-fn sync_keeps_fallback_models_in_opencode_raw_and_out_of_pi() {
+fn sync_keeps_fallback_models_in_direct_markdown_for_all_destinations() {
     let dir = TempDir::new().unwrap();
     let (paths, _checkout) = setup_paths_with_checkout(&dir);
     let mut agent = Agent::new_default("fallback".into()).unwrap();
@@ -246,19 +283,14 @@ fn sync_keeps_fallback_models_in_opencode_raw_and_out_of_pi() {
     .unwrap();
     assert!(outcomes.iter().all(|o| o.ok));
 
-    // OpenCode gets the canonical bytes verbatim, including the
-    // `fallbackModels` sequence.
     let canonical = fs::read(paths.canonical_dir.join("fallback.md")).unwrap();
-    let opencode = fs::read(paths.target_dir.join("fallback.md")).unwrap();
-    assert_eq!(opencode, canonical);
-    assert!(String::from_utf8(opencode)
-        .unwrap()
-        .contains("fallbackModels: [\"minimax/MiniMax-M4\", \"openai/gpt-5.2#high\"]"));
-
-    // Pi's rendered subagent form has no slot for fallbacks, so the
-    // sync must not invent one.
-    let pi = fs::read_to_string(paths.pi_target_dir.join("fallback.md")).unwrap();
-    assert!(!pi.contains("fallbackModels"));
+    for destination in [opencode_destination(&paths), pi_destination(&paths)] {
+        let synced = fs::read(destination.path_buf().join("fallback.md")).unwrap();
+        assert_eq!(synced, canonical);
+        assert!(String::from_utf8(synced)
+            .unwrap()
+            .contains("fallbackModels: [\"minimax/MiniMax-M4\", \"openai/gpt-5.2#high\"]"));
+    }
 }
 
 #[test]
@@ -271,7 +303,7 @@ fn apply_safe_noop_when_up_to_date() {
     let second = compute_plan(&paths, &state).unwrap();
     let (state, outcomes) = apply_safe(&paths, state, second).unwrap();
     assert!(outcomes.iter().all(|o| o.action == "kept"));
-    assert_eq!(state.installed.len(), STARTERS.len());
+    assert_eq!(opencode_owned(&state, &paths).len(), STARTERS.len());
 }
 
 #[test]
@@ -369,7 +401,7 @@ fn safe_removal_only_when_target_unchanged() {
     assert_eq!(reviewer.status, SyncStatus::PreserveModified);
     let (state, _) = apply_safe(&paths, state, plan).unwrap();
     assert!(paths.target_dir.join("reviewer.md").exists());
-    assert!(!state.installed.contains_key("reviewer.md"));
+    assert!(!opencode_owned(&state, &paths).contains_key("reviewer.md"));
 }
 
 #[test]
@@ -389,10 +421,11 @@ fn force_install_overwrites_conflict() {
     let scout = plan.iter().find(|i| i.filename == "scout.md").unwrap();
     assert_eq!(scout.status, SyncStatus::Conflict);
 
-    let (state, outcome) = force_install(&paths, state, SyncTarget::OpenCode, "scout.md").unwrap();
+    let (state, outcome) =
+        force_install(&paths, state, &opencode_destination(&paths), "scout.md").unwrap();
     assert!(outcome.ok);
     assert!(fs::read_to_string(&target).unwrap().contains("read-only"));
-    assert!(state.installed.contains_key("scout.md"));
+    assert!(opencode_owned(&state, &paths).contains_key("scout.md"));
 }
 
 #[test]
@@ -411,7 +444,7 @@ fn stale_manifest_entries_are_cleaned_up() {
     let plan = compute_plan(&paths, &state).unwrap();
     assert!(plan.iter().all(|i| matches!(i.status, SyncStatus::Unowned)));
     let (state, _) = apply_safe(&paths, state, plan).unwrap();
-    assert!(state.installed.is_empty());
+    assert!(opencode_owned(&state, &paths).is_empty());
 }
 
 #[test]
@@ -429,7 +462,7 @@ fn state_recovery_when_source_and_target_match() {
         .iter()
         .all(|i| matches!(i.status, SyncStatus::UpToDate)));
     let (state, outcomes) = apply_safe(&paths, state, plan).unwrap();
-    assert_eq!(state.installed.len(), STARTERS.len());
+    assert_eq!(opencode_owned(&state, &paths).len(), STARTERS.len());
     assert!(outcomes.iter().all(|o| o.action == "kept"));
 }
 
@@ -535,10 +568,10 @@ fn ghost_manifest_entry_has_distinct_reason() {
         canonical_dir: checkout.join("agents"),
         ..paths
     };
+    let destination = opencode_destination(&paths);
+    configure_destinations(&paths, std::slice::from_ref(&destination));
     let mut state = State::default();
-    state
-        .installed
-        .insert("ghost.md".to_string(), "abc".to_string());
+    state.record_owned(&paths, &paths.target_dir, "ghost.md", "abc");
     let plan = compute_plan(&paths, &state).unwrap();
     let item = plan.iter().find(|i| i.filename == "ghost.md").unwrap();
     assert_eq!(item.status, SyncStatus::Unowned);
@@ -558,9 +591,10 @@ fn force_install_adopts_when_target_now_matches_canonical() {
     fs::write(&target, original.replace("read-only", "tampered")).unwrap();
     fs::write(&target, &original).unwrap();
 
-    let (state, outcome) = force_install(&paths, state, SyncTarget::OpenCode, "scout.md").unwrap();
+    let (state, outcome) =
+        force_install(&paths, state, &opencode_destination(&paths), "scout.md").unwrap();
     assert_eq!(outcome.action, "kept");
-    assert!(state.installed.contains_key("scout.md"));
+    assert!(opencode_owned(&state, &paths).contains_key("scout.md"));
 }
 
 #[test]
@@ -600,10 +634,10 @@ fn plan_includes_manifest_only_target_as_unowned() {
         canonical_dir: checkout.join("agents"),
         ..paths
     };
+    let destination = opencode_destination(&paths);
+    configure_destinations(&paths, std::slice::from_ref(&destination));
     let mut state = State::default();
-    state
-        .installed
-        .insert("ghost.md".to_string(), "abc".to_string());
+    state.record_owned(&paths, &paths.target_dir, "ghost.md", "abc");
     let plan = compute_plan(&paths, &state).unwrap();
     assert!(plan.iter().any(|i| i.filename == "ghost.md"));
     assert_eq!(
@@ -628,7 +662,10 @@ fn plan_includes_targets_with_duplicate_unowned_state() {
         canonical_dir: checkout.join("agents"),
         ..paths
     };
+    fs::create_dir_all(&paths.target_dir).unwrap();
     fs::write(paths.target_dir.join("extra.md"), b"hello").unwrap();
+    let destination = opencode_destination(&paths);
+    configure_destinations(&paths, std::slice::from_ref(&destination));
     let state = State::default();
     let plan = compute_plan(&paths, &state).unwrap();
     assert!(plan.iter().any(|i| i.filename == "extra.md"));
@@ -695,10 +732,11 @@ fn ensure_dirs_does_not_create_canonical() {
         !agenthd_agents.exists(),
         "ensure_dirs must not create the local canonical directory"
     );
-    // The output targets are present so the install / sync layers
-    // have somewhere to write.
-    assert!(paths.target_dir.is_dir());
-    assert!(paths.pi_target_dir.is_dir());
+    // Fixed agent target dirs are no longer auto-created: fresh
+    // settings have an empty destination list, so only agenthd-owned
+    // state and the still-fixed OpenCode skills root are created.
+    assert!(!paths.target_dir.exists());
+    assert!(!paths.pi_target_dir.exists());
     assert!(paths.skills_dir.is_dir());
     assert!(paths.agenthd_root.is_dir());
 }
@@ -917,7 +955,7 @@ fn load_canonical_on_valid_empty_dir_does_not_create_agenthd_agents() {
 fn plan_for_rejects_missing_source() {
     let dir = TempDir::new().unwrap();
     let paths = setup_paths(&dir);
-    let err = plan_for(&paths, &State::default(), SyncTarget::OpenCode)
+    let err = plan_for(&paths, &State::default(), &opencode_destination(&paths))
         .unwrap_err()
         .to_string();
     assert!(
@@ -960,7 +998,7 @@ fn apply_safe_with_precomputed_remove_does_not_delete_target_after_source_remova
     fs::remove_dir_all(&checkout).unwrap();
     // A fresh planner call MUST error rather than produce an empty
     // or `Remove`-laden plan.
-    let plan_err = plan_for(&paths, &state, SyncTarget::OpenCode).unwrap_err();
+    let plan_err = plan_for(&paths, &state, &opencode_destination(&paths)).unwrap_err();
     assert!(
         plan_err.to_string().contains("does not exist"),
         "fresh plan after source removal must fail closed, got: {plan_err}"
@@ -969,7 +1007,7 @@ fn apply_safe_with_precomputed_remove_does_not_delete_target_after_source_remova
     // here to model the bug) MUST be refused by `apply_safe`
     // before any file is removed. The installed target stays put.
     let stale_remove = vec![SyncItem {
-        target: SyncTarget::OpenCode,
+        destination: opencode_destination(&paths),
         filename: "scout.md".to_string(),
         status: SyncStatus::Remove,
         canonical_hash: None,
@@ -1006,7 +1044,7 @@ fn apply_safe_rejects_install_or_update_after_source_removal() {
     let target_path = paths.target_dir.join("scout.md");
     fs::remove_dir_all(&checkout).unwrap();
     let item = SyncItem {
-        target: SyncTarget::OpenCode,
+        destination: opencode_destination(&paths),
         filename: "scout.md".to_string(),
         status: SyncStatus::UpdateAvailable,
         canonical_hash: Some(sha256_hex(b"placeholder-canonical")),
@@ -1101,9 +1139,14 @@ fn force_install_rejects_missing_source() {
     let dir = TempDir::new().unwrap();
     let (paths, checkout) = setup_paths_with_checkout(&dir);
     fs::remove_dir_all(&checkout).unwrap();
-    let err = force_install(&paths, State::default(), SyncTarget::OpenCode, "scout.md")
-        .unwrap_err()
-        .to_string();
+    let err = force_install(
+        &paths,
+        State::default(),
+        &opencode_destination(&paths),
+        "scout.md",
+    )
+    .unwrap_err()
+    .to_string();
     assert!(
         err.contains("does not exist") || err.contains("`agents/`"),
         "force_install must fail closed on missing source, got: {err}"
@@ -1150,19 +1193,16 @@ fn save_canonical_into_empty_but_existing_agents_dir_succeeds() {
 
 fn make_sync_item(
     paths: &Paths,
-    target: SyncTarget,
+    destination: Destination,
     filename: &str,
     status: SyncStatus,
     canonical_hash: Option<String>,
     target_hash: Option<String>,
     last_installed_hash: Option<String>,
 ) -> SyncItem {
-    let target_path = match target {
-        SyncTarget::OpenCode => paths.target_dir.join(filename),
-        SyncTarget::Pi => paths.pi_target_dir.join(filename),
-    };
+    let target_path = destination.path_buf().join(filename);
     SyncItem {
-        target,
+        destination,
         filename: filename.to_string(),
         status,
         canonical_hash,
@@ -1201,7 +1241,7 @@ fn apply_safe_skips_update_when_target_changed_externally() {
     let owned_hash = sha256_hex(original.as_bytes());
     let item = make_sync_item(
         &paths,
-        SyncTarget::OpenCode,
+        opencode_destination(&paths),
         "scout.md",
         SyncStatus::UpdateAvailable,
         Some(canonical_hash.clone()),
@@ -1215,7 +1255,10 @@ fn apply_safe_skips_update_when_target_changed_externally() {
     // Target bytes are untouched.
     assert_eq!(fs::read_to_string(&target_path).unwrap(), tampered);
     // Manifest is preserved.
-    assert_eq!(state.installed.get("scout.md"), Some(&owned_hash));
+    assert_eq!(
+        opencode_owned(&state, &paths).get("scout.md"),
+        Some(&owned_hash)
+    );
     let _ = tampered_hash;
 }
 
@@ -1246,7 +1289,10 @@ fn apply_safe_skips_remove_when_canonical_reappears() {
     // Canonical comes back before apply_safe runs.
     let new_canonical = starter_agent(&STARTERS[0]).render();
     fs::write(&canonical_path, &new_canonical).unwrap();
-    let owned_hash = state.installed.get("scout.md").cloned().unwrap();
+    let owned_hash = opencode_owned(&state, &paths)
+        .get("scout.md")
+        .cloned()
+        .unwrap();
     let target_path = paths.target_dir.join("scout.md");
     let target_bytes = fs::read(&target_path).unwrap();
     let _target_hash = sha256_hex(&target_bytes);
@@ -1262,7 +1308,10 @@ fn apply_safe_skips_remove_when_canonical_reappears() {
     assert!(target_path.exists());
     assert_eq!(fs::read(&target_path).unwrap(), target_bytes);
     // Ownership entry is preserved.
-    assert_eq!(state.installed.get("scout.md"), Some(&owned_hash));
+    assert_eq!(
+        opencode_owned(&state, &paths).get("scout.md"),
+        Some(&owned_hash)
+    );
 }
 
 /// Stale NotInstalled snapshot: the target appeared after plan
@@ -1278,7 +1327,7 @@ fn apply_safe_skips_install_when_target_appeared_after_plan() {
     let plan = compute_plan(&paths, &state).unwrap();
     let scout_item = plan
         .iter()
-        .find(|i| i.filename == "scout.md" && i.target == SyncTarget::OpenCode)
+        .find(|i| i.filename == "scout.md" && i.destination == opencode_destination(&paths))
         .cloned()
         .unwrap();
     assert_eq!(scout_item.status, SyncStatus::NotInstalled);
@@ -1298,7 +1347,7 @@ fn apply_safe_skips_install_when_target_appeared_after_plan() {
     // User file is untouched.
     assert_eq!(fs::read(&target_path).unwrap(), user_bytes);
     // Manifest stays empty for this row.
-    assert!(!state.installed.contains_key("scout.md"));
+    assert!(!opencode_owned(&state, &paths).contains_key("scout.md"));
     let _ = user_hash;
 }
 
@@ -1329,7 +1378,7 @@ fn apply_safe_continues_after_source_disappears_no_panic() {
     let reviewer_hash = sha256_hex(&reviewer_bytes);
     let scout_item = make_sync_item(
         &paths,
-        SyncTarget::OpenCode,
+        opencode_destination(&paths),
         "scout.md",
         SyncStatus::NotInstalled,
         Some(scout_hash),
@@ -1338,7 +1387,7 @@ fn apply_safe_continues_after_source_disappears_no_panic() {
     );
     let reviewer_item = make_sync_item(
         &paths,
-        SyncTarget::OpenCode,
+        opencode_destination(&paths),
         "reviewer.md",
         SyncStatus::NotInstalled,
         Some(reviewer_hash),
@@ -1351,7 +1400,7 @@ fn apply_safe_continues_after_source_disappears_no_panic() {
     let worker_hash = sha256_hex(&worker_bytes);
     let worker_item = make_sync_item(
         &paths,
-        SyncTarget::OpenCode,
+        opencode_destination(&paths),
         "worker.md",
         SyncStatus::NotInstalled,
         Some(worker_hash),
@@ -1380,9 +1429,9 @@ fn apply_safe_continues_after_source_disappears_no_panic() {
     assert!(!paths.target_dir.join("scout.md").exists());
     assert!(!paths.target_dir.join("reviewer.md").exists());
     // Only the successful row is recorded in the manifest.
-    assert!(state.installed.contains_key("worker.md"));
-    assert!(!state.installed.contains_key("scout.md"));
-    assert!(!state.installed.contains_key("reviewer.md"));
+    assert!(opencode_owned(&state, &paths).contains_key("worker.md"));
+    assert!(!opencode_owned(&state, &paths).contains_key("scout.md"));
+    assert!(!opencode_owned(&state, &paths).contains_key("reviewer.md"));
 }
 
 /// Source changes after plan: `apply_safe` must surface a
@@ -1410,7 +1459,7 @@ fn apply_safe_skips_install_when_source_changed_after_plan() {
     let target_hash_before = hash_file(&target_path).unwrap();
     let item = make_sync_item(
         &paths,
-        SyncTarget::OpenCode,
+        opencode_destination(&paths),
         "scout.md",
         SyncStatus::UpdateAvailable,
         Some(old_hash.clone()),
@@ -1428,7 +1477,10 @@ fn apply_safe_skips_install_when_source_changed_after_plan() {
     assert!(on_disk.contains("read-only codebase scout"));
     assert!(!on_disk.contains("Updated."));
     // Manifest preserves the original install hash.
-    assert_eq!(state.installed.get("scout.md"), Some(&old_hash));
+    assert_eq!(
+        opencode_owned(&state, &paths).get("scout.md"),
+        Some(&old_hash)
+    );
 }
 
 /// Per-target state isolation: a failed Pi row must not pollute the
@@ -1442,8 +1494,8 @@ fn apply_safe_isolates_failed_rows_per_target() {
     let state = State::default();
     let plan = compute_plan(&paths, &state).unwrap();
     let (state, _) = apply_safe(&paths, state, plan).unwrap();
-    let opencode_owned: BTreeMap<String, String> = state.installed.clone();
-    let pi_owned: BTreeMap<String, String> = state.pi_installed.clone();
+    let opencode_owned_before = opencode_owned(&state, &paths);
+    let pi_owned_before = pi_owned(&state, &paths);
 
     // Force a NotInstalled snapshot for Pi that targets a
     // canonical we then delete. apply_safe must record an error
@@ -1455,7 +1507,7 @@ fn apply_safe_isolates_failed_rows_per_target() {
     fs::remove_file(&pi_canonical).unwrap();
     let pi_item = make_sync_item(
         &paths,
-        SyncTarget::Pi,
+        pi_destination(&paths),
         "scout.md",
         SyncStatus::NotInstalled,
         Some(pi_canonical_hash),
@@ -1466,9 +1518,9 @@ fn apply_safe_isolates_failed_rows_per_target() {
     let pi_outcome = outcomes.iter().find(|o| o.filename == "scout.md").unwrap();
     assert_eq!(pi_outcome.action, "error");
     // OpenCode ownership map is byte-for-byte unchanged.
-    assert_eq!(state.installed, opencode_owned);
+    assert_eq!(opencode_owned(&state, &paths), opencode_owned_before);
     // Pi ownership map is unchanged (entry was never recorded).
-    assert_eq!(state.pi_installed, pi_owned);
+    assert_eq!(pi_owned(&state, &paths), pi_owned_before);
 }
 
 /// Successes continue after a failed row: a single failed
@@ -1490,7 +1542,7 @@ fn apply_safe_continues_successes_after_failed_row() {
     let worker_bytes = starter_agent(&STARTERS[2]).render().into_bytes();
     let scout_item = make_sync_item(
         &paths,
-        SyncTarget::OpenCode,
+        opencode_destination(&paths),
         "scout.md",
         SyncStatus::NotInstalled,
         Some(sha256_hex(&scout_bytes)),
@@ -1499,7 +1551,7 @@ fn apply_safe_continues_successes_after_failed_row() {
     );
     let reviewer_item = make_sync_item(
         &paths,
-        SyncTarget::OpenCode,
+        opencode_destination(&paths),
         "reviewer.md",
         SyncStatus::NotInstalled,
         Some(sha256_hex(&reviewer_bytes)),
@@ -1508,7 +1560,7 @@ fn apply_safe_continues_successes_after_failed_row() {
     );
     let worker_item = make_sync_item(
         &paths,
-        SyncTarget::OpenCode,
+        opencode_destination(&paths),
         "worker.md",
         SyncStatus::NotInstalled,
         Some(sha256_hex(&worker_bytes)),
@@ -1534,9 +1586,9 @@ fn apply_safe_continues_successes_after_failed_row() {
     assert!(paths.target_dir.join("worker.md").exists());
     assert!(!paths.target_dir.join("scout.md").exists());
     // Manifest records only the successful rows.
-    assert!(state.installed.contains_key("reviewer.md"));
-    assert!(state.installed.contains_key("worker.md"));
-    assert!(!state.installed.contains_key("scout.md"));
+    assert!(opencode_owned(&state, &paths).contains_key("reviewer.md"));
+    assert!(opencode_owned(&state, &paths).contains_key("worker.md"));
+    assert!(!opencode_owned(&state, &paths).contains_key("scout.md"));
 }
 
 /// Stale UpdateAvailable regression: the plan claimed an update was
@@ -1557,7 +1609,10 @@ fn apply_safe_rejects_stale_update_available_on_changed_target() {
 
     let target_path = paths.target_dir.join("scout.md");
     let original = fs::read_to_string(&target_path).unwrap();
-    let owned_hash = state.installed.get("scout.md").cloned().unwrap();
+    let owned_hash = opencode_owned(&state, &paths)
+        .get("scout.md")
+        .cloned()
+        .unwrap();
 
     // Hand-craft an UpdateAvailable row that still records the
     // pre-edit hashes — the plan-time classification was correct
@@ -1567,7 +1622,7 @@ fn apply_safe_rejects_stale_update_available_on_changed_target() {
     let canonical_hash = sha256_hex(&canonical_bytes);
     let mut item = make_sync_item(
         &paths,
-        SyncTarget::OpenCode,
+        opencode_destination(&paths),
         "scout.md",
         SyncStatus::UpdateAvailable,
         Some(canonical_hash.clone()),
@@ -1594,7 +1649,10 @@ fn apply_safe_rejects_stale_update_available_on_changed_target() {
     assert_eq!(fs::read_to_string(&target_path).unwrap(), tampered);
     // Manifest preserves the prior install hash — we did not
     // re-insert anything for a row we did not actually update.
-    assert_eq!(state.installed.get("scout.md"), Some(&owned_hash));
+    assert_eq!(
+        opencode_owned(&state, &paths).get("scout.md"),
+        Some(&owned_hash)
+    );
 }
 
 /// Symlinked source between plan and apply: `apply_safe` must fail
@@ -1631,14 +1689,14 @@ fn apply_safe_skips_when_canonical_is_symlink_after_plan() {
     let canonical_hash = sha256_hex(&original_canonical);
     let item = make_sync_item(
         &paths,
-        SyncTarget::OpenCode,
+        opencode_destination(&paths),
         "scout.md",
         SyncStatus::UpToDate,
         Some(canonical_hash.clone()),
         Some(canonical_hash.clone()),
         Some(canonical_hash.clone()),
     );
-    let owned_hash_before = state.installed.get("scout.md").cloned();
+    let owned_hash_before = opencode_owned(&state, &paths).get("scout.md").cloned();
 
     let (state, outcomes) = apply_safe(&paths, state, vec![item]).unwrap();
     let outcome = &outcomes[0];
@@ -1649,7 +1707,10 @@ fn apply_safe_skips_when_canonical_is_symlink_after_plan() {
     assert!(outcome.detail.contains("not a regular file"));
     assert!(!outcome.detail.contains("disappeared"));
     // Manifest is preserved.
-    assert_eq!(state.installed.get("scout.md"), owned_hash_before.as_ref());
+    assert_eq!(
+        opencode_owned(&state, &paths).get("scout.md"),
+        owned_hash_before.as_ref()
+    );
     // Restore the file so cleanup doesn't see a stale symlink.
     fs::remove_file(&canonical_path).unwrap();
     fs::write(&canonical_path, &original_canonical).unwrap();
@@ -1686,7 +1747,7 @@ fn apply_safe_skips_when_target_is_symlink_after_plan() {
     // thinks the file is UpToDate at the manifest).
     let item = make_sync_item(
         &paths,
-        SyncTarget::OpenCode,
+        opencode_destination(&paths),
         "scout.md",
         SyncStatus::UpToDate,
         Some(canonical_hash.clone()),
@@ -1694,7 +1755,7 @@ fn apply_safe_skips_when_target_is_symlink_after_plan() {
         Some(canonical_hash.clone()),
     );
 
-    let owned_hash_before = state.installed.get("scout.md").cloned();
+    let owned_hash_before = opencode_owned(&state, &paths).get("scout.md").cloned();
     let (state, outcomes) = apply_safe(&paths, state, vec![item]).unwrap();
     let outcome = outcomes.iter().find(|o| o.filename == "scout.md").unwrap();
     assert_eq!(outcome.action, "error");
@@ -1707,7 +1768,10 @@ fn apply_safe_skips_when_target_is_symlink_after_plan() {
         .is_symlink());
     assert_eq!(fs::read(&real_target).unwrap(), b"target-backing-content\n");
     // Manifest is preserved.
-    assert_eq!(state.installed.get("scout.md"), owned_hash_before.as_ref());
+    assert_eq!(
+        opencode_owned(&state, &paths).get("scout.md"),
+        owned_hash_before.as_ref()
+    );
 }
 
 // ---------- load_agent_for_edit ----------
@@ -1913,7 +1977,8 @@ fn apply_safe_controlled_pre_cancel_writes_nothing() {
         outcomes.len()
     );
     assert!(
-        state_after.installed.is_empty() && state_after.pi_installed.is_empty(),
+        opencode_owned(&state_after, &paths).is_empty()
+            && pi_owned(&state_after, &paths).is_empty(),
         "pre-cancel must not mutate the manifest"
     );
     // No target file should have been written.
@@ -1936,7 +2001,7 @@ fn apply_safe_controlled_mid_run_cancel_preserves_first_target() {
     let mut plan = compute_plan(&paths, &state).unwrap();
     // Restrict to OpenCode to keep the test scoped; Pi rows
     // would otherwise compete for the same cancel checkpoint.
-    plan.retain(|i| i.target == SyncTarget::OpenCode);
+    plan.retain(|i| i.destination == opencode_destination(&paths));
     assert!(
         plan.len() > 1,
         "need more than one OpenCode row to test mid-run cancel"
@@ -1956,10 +2021,10 @@ fn apply_safe_controlled_mid_run_cancel_preserves_first_target() {
     assert_eq!(outcomes.len(), 1, "exactly one row should have completed");
     assert_eq!(outcomes[0].filename, first_filename);
     // First row's manifest record must be there.
-    assert!(state_after.installed.contains_key(&first_filename));
+    assert!(opencode_owned(&state_after, &paths).contains_key(&first_filename));
     // Other OpenCode rows that the plan listed but the cancel
     // skipped must NOT appear in the manifest.
-    for (filename, _) in state_after.installed.iter() {
+    for (filename, _) in opencode_owned(&state_after, &paths).iter() {
         assert_eq!(filename, &first_filename);
     }
     // And the corresponding target file was written.
@@ -1990,7 +2055,17 @@ fn apply_safe_controlled_full_run_matches_legacy() {
     }
     let (legacy_state, leg_outcomes) = run_legacy();
     let (ctrl_state, ctrl_outcomes) = run_controlled();
-    assert_eq!(ctrl_state, legacy_state, "final state must match legacy");
+    assert_eq!(ctrl_state.installed, legacy_state.installed);
+    assert_eq!(ctrl_state.pi_installed, legacy_state.pi_installed);
+    assert_eq!(ctrl_state.installed_skills, legacy_state.installed_skills);
+    let mut ctrl_maps: Vec<_> = ctrl_state.installed_by_destination.values().collect();
+    let mut leg_maps: Vec<_> = legacy_state.installed_by_destination.values().collect();
+    ctrl_maps.sort();
+    leg_maps.sort();
+    assert_eq!(
+        ctrl_maps, leg_maps,
+        "per-directory ownership must match legacy"
+    );
     assert_eq!(ctrl_outcomes.len(), leg_outcomes.len());
     for (a, b) in ctrl_outcomes.iter().zip(leg_outcomes.iter()) {
         assert_eq!(a.filename, b.filename);
@@ -2012,7 +2087,7 @@ fn apply_safe_controlled_does_not_sweep_unprocessed_targets() {
     let state = State::default();
     let plan = compute_plan(&paths, &state).unwrap();
     let (state, _) = apply_safe(&paths, state, plan).unwrap();
-    let original_installed: Vec<String> = state.installed.keys().cloned().collect();
+    let original_installed: Vec<String> = opencode_owned(&state, &paths).keys().cloned().collect();
     assert!(original_installed.len() > 1);
     // Take just the first row, request cancel before any work.
     let one_row_plan: Vec<SyncItem> = compute_plan(&paths, &state)
@@ -2029,7 +2104,7 @@ fn apply_safe_controlled_does_not_sweep_unprocessed_targets() {
     // Every previously-owned entry must still be in the manifest.
     for name in &original_installed {
         assert!(
-            state_after.installed.contains_key(name),
+            opencode_owned(&state_after, &paths).contains_key(name),
             "previously-owned entry {name} must be untouched on cancel"
         );
     }
@@ -2051,17 +2126,23 @@ fn apply_safe_controlled_completed_drops_stale_ownership_for_processed_target() 
     // pass; the Pi entry must be untouched because the
     // caller only planned OpenCode.
     let mut state = State::default();
-    state
-        .installed
-        .insert("ghost-opencode.md".to_string(), "deadbeef".repeat(8));
-    state
-        .pi_installed
-        .insert("ghost-pi.md".to_string(), "cafebabe".repeat(8));
+    state.record_owned(
+        &paths,
+        &paths.target_dir,
+        "ghost-opencode.md",
+        &"deadbeef".repeat(8),
+    );
+    state.record_owned(
+        &paths,
+        &paths.pi_target_dir,
+        "ghost-pi.md",
+        &"cafebabe".repeat(8),
+    );
     // Run a controlled install of the bundled starters
     // (OpenCode target only). The Completed cleanup pass
     // must drop `ghost-opencode.md` (canonical AND target
     // both absent) and must NOT touch `ghost-pi.md`.
-    let plan = plan_for(&paths, &state, SyncTarget::OpenCode).unwrap();
+    let plan = plan_for(&paths, &state, &opencode_destination(&paths)).unwrap();
     assert!(
         plan.iter()
             .any(|i| i.filename == "ghost-opencode.md" || i.filename == "ghost-pi.md"),
@@ -2073,12 +2154,12 @@ fn apply_safe_controlled_completed_drops_stale_ownership_for_processed_target() 
     assert_eq!(report.finish, Finish::Completed);
     let (state_after, _) = report.partial;
     assert!(
-        !state_after.installed.contains_key("ghost-opencode.md"),
+        !opencode_owned(&state_after, &paths).contains_key("ghost-opencode.md"),
         "ghost-opencode.md must be cleaned up by Completed retain"
     );
     assert!(
-        state_after.pi_installed.contains_key("ghost-pi.md"),
-        "ghost-pi.md must NOT be touched — its harness was never processed"
+        pi_owned(&state_after, &paths).contains_key("ghost-pi.md"),
+        "ghost-pi.md must NOT be touched — its destination was never processed"
     );
 }
 
@@ -2127,7 +2208,8 @@ fn apply_safe_controlled_manifest_persistence_failure_reports_failed() {
     // committed before the failure — the install/keep
     // branch populated the manifest.
     assert!(
-        !state_after.installed.is_empty() || !state_after.pi_installed.is_empty(),
+        !opencode_owned(&state_after, &paths).is_empty()
+            || !pi_owned(&state_after, &paths).is_empty(),
         "in-memory state must show the rows that committed"
     );
     // No row was lost: the per-target-row outcomes use the
@@ -2177,5 +2259,827 @@ fn apply_safe_controlled_late_cancel_after_last_row_is_completed() {
         plan_len,
         "every row's outcome must already be in the report"
     );
-    assert!(!state_after.installed.is_empty() || !state_after.pi_installed.is_empty());
+    assert!(
+        !opencode_owned(&state_after, &paths).is_empty()
+            || !pi_owned(&state_after, &paths).is_empty()
+    );
+}
+
+#[test]
+fn custom_destination_syncs_direct_markdown_with_per_directory_isolation() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _checkout) = setup_paths_with_checkout(&dir);
+    let first_dir = dir.path().join("custom-a/agents");
+    let second_dir = dir.path().join("custom-b/agents");
+    fs::create_dir_all(&first_dir).unwrap();
+    fs::create_dir_all(&second_dir).unwrap();
+    let first = Destination::new("Custom A", first_dir.to_string_lossy());
+    let second = Destination::new("Custom B", second_dir.to_string_lossy());
+    configure_destinations(&paths, &[first.clone(), second.clone()]);
+    fs::write(second_dir.join("external.md"), b"unowned external").unwrap();
+
+    let state = State::default();
+    let plan_a = plan_for(&paths, &state, &first).unwrap();
+    assert!(plan_a.iter().all(|item| item.destination == first));
+    assert!(!plan_a.iter().any(|item| item.filename == "external.md"));
+
+    let (state, outcomes) = apply_safe(&paths, state, plan_a).unwrap();
+    assert!(outcomes.iter().all(|outcome| outcome.ok));
+    let canonical = fs::read(paths.canonical_dir.join("scout.md")).unwrap();
+    assert_eq!(fs::read(first_dir.join("scout.md")).unwrap(), canonical);
+    assert!(state
+        .installed_for_destination(&paths, &first_dir)
+        .contains_key("scout.md"));
+    assert!(state
+        .installed_for_destination(&paths, &second_dir)
+        .is_empty());
+    assert!(opencode_owned(&state, &paths).is_empty());
+    assert_eq!(
+        fs::read(second_dir.join("external.md")).unwrap(),
+        b"unowned external",
+        "other destination files must remain untouched"
+    );
+
+    let second_plan = plan_for(&paths, &state, &second).unwrap();
+    let external = second_plan
+        .iter()
+        .find(|item| item.filename == "external.md")
+        .unwrap();
+    assert_eq!(external.status, SyncStatus::Unowned);
+}
+
+#[test]
+fn legacy_ownership_history_is_inert_preserved_and_never_authorizes_another_directory() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _checkout) = setup_paths_with_checkout(&dir);
+    let canonical = fs::read(paths.canonical_dir.join("scout.md")).unwrap();
+    let canonical_hash = sha256_hex(&canonical);
+    fs::write(paths.target_dir.join("scout.md"), &canonical).unwrap();
+
+    // Unbound legacy history (no directory key) must not authorize
+    // ownership or removal for any directory, including the legacy path.
+    let legacy_state = State {
+        installed: BTreeMap::from([("scout.md".to_string(), canonical_hash.clone())]),
+        pi_installed: BTreeMap::from([("reviewer.md".to_string(), "legacy-pi-hash".to_string())]),
+        ..State::default()
+    };
+    let legacy_plan = plan_for(&paths, &legacy_state, &opencode_destination(&paths)).unwrap();
+    let legacy_scout = legacy_plan
+        .iter()
+        .find(|item| item.filename == "scout.md")
+        .unwrap();
+    assert_eq!(legacy_scout.status, SyncStatus::UpToDate);
+    assert!(
+        legacy_scout.last_installed_hash.is_none(),
+        "unbound legacy installed map must not be read as ownership"
+    );
+
+    fs::remove_file(paths.canonical_dir.join("scout.md")).unwrap();
+    let legacy_remove_plan =
+        plan_for(&paths, &legacy_state, &opencode_destination(&paths)).unwrap();
+    assert_eq!(
+        legacy_remove_plan
+            .iter()
+            .find(|item| item.filename == "scout.md")
+            .unwrap()
+            .status,
+        SyncStatus::Unowned,
+        "unbound legacy history must not authorize a Remove"
+    );
+
+    // Applying to a directory records only the bound per-directory map
+    // and never mirrors or mutates the legacy fields.
+    let legacy_before = legacy_state.clone();
+    let custom_dir = dir.path().join("custom/agents");
+    fs::create_dir_all(&custom_dir).unwrap();
+    let custom = Destination::new("Custom", custom_dir.to_string_lossy());
+    configure_destinations(&paths, std::slice::from_ref(&custom));
+    let plan = plan_for(&paths, &legacy_state, &custom).unwrap();
+    let (after, outcomes) = apply_safe(&paths, legacy_state, plan).unwrap();
+    assert!(outcomes.iter().all(|outcome| outcome.ok));
+    assert_eq!(after.installed, legacy_before.installed);
+    assert_eq!(after.pi_installed, legacy_before.pi_installed);
+    assert!(opencode_owned(&after, &paths).get("scout.md").is_none());
+
+    // Applying to the historical legacy path must also record only
+    // bound per-directory ownership and never mirror new hashes into
+    // the legacy maps.
+    let legacy_destination = opencode_destination(&paths);
+    configure_destinations(&paths, std::slice::from_ref(&legacy_destination));
+    let legacy_plan = plan_for(&paths, &after, &legacy_destination).unwrap();
+    let (after, outcomes) = apply_safe(&paths, after, legacy_plan).unwrap();
+    assert!(outcomes.iter().all(|outcome| outcome.ok));
+    assert_eq!(after.installed, legacy_before.installed);
+    assert_eq!(after.pi_installed, legacy_before.pi_installed);
+    assert!(
+        opencode_owned(&after, &paths).get("worker.md").is_some(),
+        "new installs belong to the bound per-directory map"
+    );
+
+    // A state bound to one directory path must never authorize a
+    // different directory after an XDG-style path change.
+    let mut bound = State::default();
+    let stray_bytes = b"unrelated";
+    bound.record_owned(
+        &paths,
+        &paths.target_dir,
+        "worker.md",
+        &sha256_hex(stray_bytes),
+    );
+    let new_xdg_target = dir.path().join("new-xdg/opencode/agents");
+    fs::create_dir_all(&new_xdg_target).unwrap();
+    let mut changed_paths = paths.clone();
+    changed_paths.target_dir = new_xdg_target.clone();
+    let new_destination = opencode_destination(&changed_paths);
+    configure_destinations(&changed_paths, std::slice::from_ref(&new_destination));
+    fs::write(new_xdg_target.join("worker.md"), stray_bytes).unwrap();
+    fs::remove_file(paths.canonical_dir.join("worker.md")).unwrap();
+    let changed_plan = plan_for(&changed_paths, &bound, &new_destination).unwrap();
+    let worker = changed_plan
+        .iter()
+        .find(|item| item.filename == "worker.md")
+        .unwrap();
+    assert!(
+        worker.last_installed_hash.is_none(),
+        "old directory ownership must not authorize a new XDG target"
+    );
+    assert_eq!(worker.status, SyncStatus::Unowned);
+
+    // JSON written by older builds loads and preserves legacy fields.
+    let legacy_json = serde_json::json!({
+        "installed": {"scout.md": canonical_hash},
+        "pi_installed": {"reviewer.md": "legacy-pi-hash"}
+    });
+    let loaded: State = serde_json::from_value(legacy_json).unwrap();
+    assert!(loaded.installed.contains_key("scout.md"));
+    assert!(loaded.pi_installed.contains_key("reviewer.md"));
+}
+
+#[test]
+fn removed_or_redirected_cached_destination_cannot_plan_apply_or_force() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _checkout) = setup_paths_with_checkout(&dir);
+    let first_dir = dir.path().join("custom-a/agents");
+    let second_dir = dir.path().join("custom-b/agents");
+    fs::create_dir_all(&first_dir).unwrap();
+    fs::create_dir_all(&second_dir).unwrap();
+    let cached = Destination::new("Custom", first_dir.to_string_lossy());
+    configure_destinations(&paths, std::slice::from_ref(&cached));
+
+    let plan = plan_for(&paths, &State::default(), &cached).unwrap();
+    assert!(!plan.is_empty());
+
+    // Unregister the cached destination.
+    configure_destinations(&paths, &[]);
+    let err = plan_for(&paths, &State::default(), &cached)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not currently registered"), "got: {err}");
+    let err = apply_safe(&paths, State::default(), plan.clone())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not currently registered"), "got: {err}");
+    let err = force_install(&paths, State::default(), &cached, "scout.md")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not currently registered"), "got: {err}");
+    assert_eq!(fs::read_dir(&first_dir).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&second_dir).unwrap().count(), 0);
+    assert!(!paths.state_file.exists());
+
+    // Redirect the same name to a different directory: the old cached
+    // destination must stay rejected and the new directory untouched.
+    configure_destinations(&paths, std::slice::from_ref(&cached));
+    let plan = plan_for(&paths, &State::default(), &cached).unwrap();
+    let redirected = Destination::new("Custom", second_dir.to_string_lossy());
+    configure_destinations(&paths, std::slice::from_ref(&redirected));
+    let err = plan_for(&paths, &State::default(), &cached)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not currently registered"), "got: {err}");
+    let err = apply_safe(&paths, State::default(), plan)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not currently registered"), "got: {err}");
+    let err = force_install(&paths, State::default(), &cached, "scout.md")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not currently registered"), "got: {err}");
+    assert_eq!(fs::read_dir(&first_dir).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&second_dir).unwrap().count(), 0);
+    assert!(!paths.state_file.exists());
+}
+
+#[test]
+fn controlled_apply_rechecks_destination_registration_before_each_row() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _checkout) = setup_paths_with_checkout(&dir);
+    let custom_dir = dir.path().join("custom/agents");
+    fs::create_dir_all(&custom_dir).unwrap();
+    let destination = Destination::new("Custom", custom_dir.to_string_lossy());
+
+    // Removed before the call: fail closed with no writes.
+    configure_destinations(&paths, std::slice::from_ref(&destination));
+    let plan = plan_for(&paths, &State::default(), &destination).unwrap();
+    configure_destinations(&paths, &[]);
+    let token = CancelToken::default();
+    let (_captured, mut sink) = record_progress();
+    let report = apply_safe_controlled(&paths, State::default(), plan, &token, &mut sink);
+    assert_eq!(report.finish, Finish::Failed);
+    let (state_after, outcomes) = report.partial;
+    assert!(outcomes.is_empty());
+    assert_eq!(state_after, State::default());
+    assert!(report
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("not currently registered")));
+    assert_eq!(fs::read_dir(&custom_dir).unwrap().count(), 0);
+    assert!(!paths.state_file.exists());
+
+    // Removed mid-run: the first row commits, the second is refused
+    // before any mutation because the cached destination is no longer
+    // registered.
+    configure_destinations(&paths, std::slice::from_ref(&destination));
+    let plan = plan_for(&paths, &State::default(), &destination).unwrap();
+    assert!(plan.len() > 1);
+    let first_filename = plan[0].filename.clone();
+    let second_filename = plan[1].filename.clone();
+    let mut seen_rows = 0usize;
+    let mut removing_sink = |_p: Progress| {
+        if _p.item.is_some() {
+            seen_rows += 1;
+            if seen_rows == 2 {
+                configure_destinations(&paths, &[]);
+            }
+        }
+    };
+    let report = apply_safe_controlled(&paths, State::default(), plan, &token, &mut removing_sink);
+    assert_eq!(report.finish, Finish::Failed);
+    let (_state_after, outcomes) = report.partial;
+    assert_eq!(outcomes.len(), 1);
+    assert!(report
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("not currently registered")));
+    assert!(custom_dir.join(&first_filename).is_file());
+    assert!(!custom_dir.join(&second_filename).exists());
+}
+
+#[test]
+fn ordinary_apply_rechecks_registration_mid_run_preserves_partial_outcomes_and_manifest() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _checkout) = setup_paths_with_checkout(&dir);
+    let custom_dir = dir.path().join("custom/agents");
+    fs::create_dir_all(&custom_dir).unwrap();
+    let destination = Destination::new("Custom", custom_dir.to_string_lossy());
+    configure_destinations(&paths, std::slice::from_ref(&destination));
+
+    let mut initial_state = State::default();
+    initial_state.record_owned(&paths, &custom_dir, "aaa-ghost.md", &"ghost".repeat(8));
+    let plan = plan_for(&paths, &initial_state, &destination).unwrap();
+    assert!(plan.len() >= 4);
+    let ghost = plan[0].filename.clone();
+    let installed = plan[1].filename.clone();
+    let refused = plan[2].filename.clone();
+
+    let mut calls = 0usize;
+    let report = super::sync::apply_safe_report_observed(
+        &paths,
+        initial_state,
+        plan,
+        &mut |_item| {
+            calls += 1;
+            if calls == 3 {
+                configure_destinations(&paths, &[]);
+            }
+        },
+    )
+    .unwrap();
+
+    assert!(report.manifest_error.is_none());
+    assert_eq!(report.outcomes.len(), 3);
+    assert_eq!(report.outcomes[0].filename, ghost);
+    assert_eq!(report.outcomes[0].action, "skipped");
+    assert_eq!(report.outcomes[1].filename, installed);
+    assert_eq!(report.outcomes[1].action, "installed");
+    assert!(report.outcomes[1].ok);
+    assert_eq!(report.outcomes[2].filename, refused);
+    assert_eq!(report.outcomes[2].action, "error");
+    assert!(!report.outcomes[2].ok);
+    assert!(report.outcomes[2]
+        .detail
+        .contains("not currently registered"));
+
+    let owned = report.state.installed_for_destination(&paths, &custom_dir);
+    assert!(
+        owned.contains_key(&ghost),
+        "aborted apply must skip stale ownership cleanup"
+    );
+    assert!(owned.contains_key(&installed));
+    assert!(!owned.contains_key(&refused));
+    assert!(custom_dir.join(&installed).is_file());
+    assert!(!custom_dir.join(&refused).exists());
+
+    let persisted = State::load(&paths.state_file).unwrap();
+    let persisted_owned = persisted.installed_for_destination(&paths, &custom_dir);
+    assert!(persisted_owned.contains_key(&ghost));
+    assert!(persisted_owned.contains_key(&installed));
+    assert!(!persisted_owned.contains_key(&refused));
+}
+
+#[test]
+fn owned_manifest_keys_cannot_escape_destination_and_valid_names_survive() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _checkout) = setup_paths_with_checkout(&dir);
+    let custom_dir = dir.path().join("custom/agents");
+    fs::create_dir_all(&custom_dir).unwrap();
+    let destination = Destination::new("Custom", custom_dir.to_string_lossy());
+    configure_destinations(&paths, std::slice::from_ref(&destination));
+
+    let outside = dir.path().join("custom/escaped.md");
+    let outside_bytes = b"must not be deleted\n";
+    fs::write(&outside, outside_bytes).unwrap();
+    let absolute_outside = dir.path().join("absolute-escaped.md");
+    fs::write(&absolute_outside, b"absolute must not be touched\n").unwrap();
+
+    let valid_name = "valid.agent-v1.md";
+    let valid_bytes = b"valid target inside destination\n";
+    fs::write(custom_dir.join(valid_name), valid_bytes).unwrap();
+
+    let mut state = State::default();
+    state.record_owned(&paths, &custom_dir, valid_name, &sha256_hex(valid_bytes));
+    state.record_owned(
+        &paths,
+        &custom_dir,
+        "../escaped.md",
+        &sha256_hex(outside_bytes),
+    );
+    state.record_owned(
+        &paths,
+        &custom_dir,
+        absolute_outside.to_string_lossy().as_ref(),
+        &sha256_hex(b"absolute must not be touched\n"),
+    );
+
+    let plan = plan_for(&paths, &state, &destination).unwrap();
+    assert!(
+        !plan.iter().any(|item| item.filename == "../escaped.md"),
+        "parent escape key must never enter the plan"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|item| item.filename == absolute_outside.to_string_lossy()),
+        "absolute key must never enter the plan"
+    );
+    assert!(
+        plan.iter().any(|item| item.filename == valid_name),
+        "valid dotted/hyphenated owned filename must survive validation"
+    );
+    let valid_item = plan
+        .iter()
+        .find(|item| item.filename == valid_name)
+        .unwrap();
+    assert_eq!(valid_item.status, SyncStatus::Remove);
+
+    let (state_after, _outcomes) = apply_safe(&paths, state, plan).unwrap();
+    assert_eq!(
+        fs::read(&outside).unwrap(),
+        outside_bytes,
+        "traversal owned key must not delete outside the bound destination"
+    );
+    assert!(outside.exists());
+    assert!(absolute_outside.exists());
+    assert!(
+        !custom_dir.join(valid_name).exists(),
+        "valid owned target inside destination must still be removed"
+    );
+    let owned = state_after.installed_for_destination(&paths, &custom_dir);
+    assert!(!owned.contains_key("../escaped.md"));
+    assert!(!owned.contains_key(absolute_outside.to_string_lossy().as_ref()));
+    assert!(!owned.contains_key(valid_name));
+}
+
+#[test]
+fn plan_for_agent_limits_plan_and_rejects_non_plain_names() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _checkout) = setup_paths_with_checkout(&dir);
+    let state = State::default();
+    let destination = opencode_destination(&paths);
+    let scout = plan_for_agent(&paths, &state, &destination, "scout.md")
+        .unwrap()
+        .expect("scout is in the plan");
+    assert_eq!(scout.filename, "scout.md");
+    assert_eq!(scout.status, SyncStatus::NotInstalled);
+    assert!(plan_for_agent(&paths, &state, &destination, "missing.md")
+        .unwrap()
+        .is_none());
+    for bad in [
+        "../scout.md",
+        "sub/scout.md",
+        "scout",
+        "scout.txt",
+        "",
+        "..",
+    ] {
+        let err = plan_for_agent(&paths, &state, &destination, bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("plain .md file name"), "{bad}: {err}");
+    }
+}
+
+#[test]
+fn apply_safe_controlled_scoped_does_not_prune_foreign_ownership() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _checkout) = setup_paths_with_checkout(&dir);
+    let destination = opencode_destination(&paths);
+    let plan = plan_for(&paths, &State::default(), &destination).unwrap();
+    let (mut state, _) = apply_safe(&paths, State::default(), plan).unwrap();
+    state.record_owned(&paths, &paths.target_dir, "ghost.md", &"deadbeef".repeat(8));
+    let scout = plan_for_agent(&paths, &state, &destination, "scout.md")
+        .unwrap()
+        .unwrap();
+    let token = CancelToken::default();
+    let (_captured, mut sink) = record_progress();
+    let scope: std::collections::HashSet<String> =
+        std::iter::once("scout.md".to_string()).collect();
+    let report =
+        apply_safe_controlled_scoped(&paths, state, vec![scout], &token, &mut sink, &scope);
+    assert_eq!(report.finish, Finish::Completed);
+    let (state_after, outcomes) = report.partial;
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].action, "kept");
+    assert!(
+        state_after
+            .installed_for_destination(&paths, &paths.target_dir)
+            .contains_key("ghost.md"),
+        "scoped apply must not prune foreign ownership"
+    );
+}
+
+#[test]
+fn apply_removals_controlled_deletes_only_confirmed_unchanged_rows() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _checkout) = setup_paths_with_checkout(&dir);
+    let destination = opencode_destination(&paths);
+    let plan = plan_for(&paths, &State::default(), &destination).unwrap();
+    let (state, _) = apply_safe(&paths, State::default(), plan).unwrap();
+    delete_canonical(&paths, "scout").unwrap();
+    delete_canonical(&paths, "worker").unwrap();
+    let plan = plan_for(&paths, &state, &destination).unwrap();
+    let mk = |filename: &str| {
+        let item = plan.iter().find(|item| item.filename == filename).unwrap();
+        assert_eq!(item.status, SyncStatus::Remove);
+        RemovalSelection {
+            filename: item.filename.clone(),
+            target_hash: item.target_hash.clone().unwrap(),
+            owned_hash: item.last_installed_hash.clone().unwrap(),
+        }
+    };
+    let scout = mk("scout.md");
+    let worker = mk("worker.md");
+    fs::write(
+        paths.target_dir.join("worker.md"),
+        b"changed after confirmation",
+    )
+    .unwrap();
+    let token = CancelToken::default();
+    let (_captured, mut sink) = record_progress();
+    let report = apply_removals_controlled(
+        &paths,
+        state.clone(),
+        &destination,
+        vec![scout, worker],
+        &token,
+        &mut sink,
+    );
+    assert_eq!(report.finish, Finish::Completed);
+    let (state_after, outcomes) = report.partial;
+    let scout_outcome = outcomes
+        .iter()
+        .find(|outcome| outcome.filename == "scout.md")
+        .unwrap();
+    assert!(scout_outcome.ok);
+    assert_eq!(scout_outcome.action, "removed");
+    assert!(!paths.target_dir.join("scout.md").exists());
+    let worker_outcome = outcomes
+        .iter()
+        .find(|outcome| outcome.filename == "worker.md")
+        .unwrap();
+    assert!(!worker_outcome.ok);
+    assert_eq!(worker_outcome.action, "error");
+    assert!(worker_outcome
+        .detail
+        .contains("no longer a removal candidate"));
+    assert_eq!(
+        fs::read(paths.target_dir.join("worker.md")).unwrap(),
+        b"changed after confirmation"
+    );
+    let owned = state_after.installed_for_destination(&paths, &paths.target_dir);
+    assert!(!owned.contains_key("scout.md"));
+    assert!(owned.contains_key("worker.md"));
+}
+
+#[test]
+fn apply_removals_controlled_rejects_empty_duplicate_manipulated_and_stale_selections() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _checkout) = setup_paths_with_checkout(&dir);
+    let destination = opencode_destination(&paths);
+    let plan = plan_for(&paths, &State::default(), &destination).unwrap();
+    let (state, _) = apply_safe(&paths, State::default(), plan).unwrap();
+    delete_canonical(&paths, "scout").unwrap();
+    let plan = plan_for(&paths, &state, &destination).unwrap();
+    let item = plan
+        .iter()
+        .find(|item| item.filename == "scout.md")
+        .unwrap();
+    let valid = RemovalSelection {
+        filename: item.filename.clone(),
+        target_hash: item.target_hash.clone().unwrap(),
+        owned_hash: item.last_installed_hash.clone().unwrap(),
+    };
+    let token = CancelToken::default();
+    let (_captured, mut sink) = record_progress();
+
+    let cases: Vec<(Vec<RemovalSelection>, &str)> = vec![
+        (Vec::new(), "no removals selected"),
+        (
+            vec![RemovalSelection {
+                filename: "../scout.md".to_string(),
+                ..valid.clone()
+            }],
+            "plain .md file name",
+        ),
+        (vec![valid.clone(), valid.clone()], "duplicate removal"),
+        (
+            vec![RemovalSelection {
+                owned_hash: String::new(),
+                ..valid.clone()
+            }],
+            "incomplete",
+        ),
+    ];
+    for (selections, expected) in cases {
+        let report = apply_removals_controlled(
+            &paths,
+            state.clone(),
+            &destination,
+            selections,
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Failed, "{expected}");
+        assert!(
+            report.error.as_deref().unwrap().contains(expected),
+            "expected `{expected}`, got {:?}",
+            report.error
+        );
+        assert!(paths.target_dir.join("scout.md").is_file());
+    }
+
+    let stale = RemovalSelection {
+        target_hash: "0".repeat(64),
+        ..valid.clone()
+    };
+    let report = apply_removals_controlled(
+        &paths,
+        state.clone(),
+        &destination,
+        vec![stale],
+        &token,
+        &mut sink,
+    );
+    assert_eq!(report.finish, Finish::Completed);
+    let (_, outcomes) = report.partial;
+    assert_eq!(outcomes.len(), 1);
+    assert!(!outcomes[0].ok);
+    assert!(outcomes[0].detail.contains("changed since confirmation"));
+    assert!(paths.target_dir.join("scout.md").is_file());
+    assert!(state
+        .installed_for_destination(&paths, &paths.target_dir)
+        .contains_key("scout.md"));
+
+    let unregistered =
+        Destination::new("Elsewhere", paths.target_dir.to_string_lossy().into_owned());
+    let report =
+        apply_removals_controlled(&paths, state, &unregistered, vec![valid], &token, &mut sink);
+    assert_eq!(report.finish, Finish::Failed);
+    assert!(report
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("not currently registered"));
+    assert!(paths.target_dir.join("scout.md").is_file());
+}
+
+#[test]
+fn compare_for_destination_returns_readable_rendered_diff_without_other_files() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _checkout) = setup_paths_with_checkout(&dir);
+    let destination = opencode_destination(&paths);
+    let plan = plan_for(&paths, &State::default(), &destination).unwrap();
+    let (state, _) = apply_safe(&paths, State::default(), plan).unwrap();
+    let target = paths.target_dir.join("scout.md");
+    let mut mutated = fs::read_to_string(&target).unwrap();
+    mutated.push_str("\nexternal line\n");
+    fs::write(&target, &mutated).unwrap();
+    fs::write(paths.target_dir.join("secret.md"), b"TOP SECRET OTHER FILE").unwrap();
+
+    let comparison = compare_for_destination(&paths, &state, &destination, "scout.md").unwrap();
+    assert_eq!(comparison.filename, "scout.md");
+    assert_eq!(comparison.status, SyncStatus::Conflict);
+    let canonical = fs::read_to_string(paths.canonical_dir.join("scout.md")).unwrap();
+    assert_eq!(comparison.source_text.as_deref(), Some(canonical.as_str()));
+    assert_eq!(comparison.target_text.as_deref(), Some(mutated.as_str()));
+    assert_eq!(
+        comparison.source_hash.as_deref(),
+        Some(sha256_hex(canonical.as_bytes()).as_str())
+    );
+    assert!(comparison.diff.contains("--- source (rendered)"));
+    assert!(comparison.diff.contains("+ external line"));
+    assert!(!comparison.diff.contains("TOP SECRET OTHER FILE"));
+    assert_eq!(
+        comparison
+            .source_text
+            .as_deref()
+            .unwrap()
+            .contains("TOP SECRET"),
+        false
+    );
+
+    for bad in ["../scout.md", "sub/scout.md", "scout", "scout.txt"] {
+        let err = compare_for_destination(&paths, &state, &destination, bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("plain .md file name"), "{bad}: {err}");
+    }
+    let err = compare_for_destination(&paths, &state, &destination, "missing.md")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not in the current sync plan"), "{err}");
+    let unregistered =
+        Destination::new("Elsewhere", paths.target_dir.to_string_lossy().into_owned());
+    let err = compare_for_destination(&paths, &state, &unregistered, "scout.md")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not currently registered"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ensure_destination_registered_rejects_symlink_alias_after_reassignment() {
+    let dir = TempDir::new().unwrap();
+    let paths = setup_paths(&dir);
+    let checkout = dir.path().join("checkout");
+    fs::create_dir_all(checkout.join("agents")).unwrap();
+    let real_parent = dir.path().join("real-parent");
+    fs::create_dir_all(real_parent.join("team")).unwrap();
+    let link_parent = dir.path().join("link-parent");
+    std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+    let bound_path = real_parent.join("team");
+    let alias_path = link_parent.join("team");
+    let mut settings = Settings::new(checkout.to_string_lossy().into_owned());
+    settings.destinations = vec![Destination::new(
+        "Team",
+        bound_path.to_string_lossy().into_owned(),
+    )];
+    save_settings(&paths.settings_file, &settings).unwrap();
+    let paths = paths.with_settings(&settings).unwrap();
+
+    ensure_destination_registered(
+        &paths,
+        &Destination::new("Team", bound_path.to_string_lossy().to_string()),
+    )
+    .unwrap();
+    let err = ensure_destination_registered(
+        &paths,
+        &Destination::new("Team", alias_path.to_string_lossy().to_string()),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("not currently registered"), "got: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ensure_destination_registered_requires_exact_persisted_trailing_slash() {
+    let dir = TempDir::new().unwrap();
+    let paths = setup_paths(&dir);
+    let checkout = dir.path().join("checkout");
+    fs::create_dir_all(checkout.join("agents")).unwrap();
+    let target = dir.path().join("team");
+    fs::create_dir_all(&target).unwrap();
+    let raw_with_slash = format!("{}/", target.to_string_lossy());
+    let mut settings = Settings::new(checkout.to_string_lossy().into_owned());
+    settings.destinations = vec![Destination::new("Team", raw_with_slash.clone())];
+    save_settings(&paths.settings_file, &settings).unwrap();
+    let paths = paths.with_settings(&settings).unwrap();
+
+    ensure_destination_registered(&paths, &Destination::new("Team", raw_with_slash)).unwrap();
+    let err = ensure_destination_registered(
+        &paths,
+        &Destination::new("Team", target.to_string_lossy().into_owned()),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("not currently registered"), "got: {err}");
+}
+
+#[test]
+fn legacy_active_profile_with_distinct_or_invalid_profile_syncs_canonical_base_and_preserves_profiles() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_checkout(&dir);
+    let first_dir = dir.path().join("dest-distinct/agents");
+    let second_dir = dir.path().join("dest-invalid/agents");
+    fs::create_dir_all(&first_dir).unwrap();
+    fs::create_dir_all(&second_dir).unwrap();
+    let first = Destination::new("Distinct", first_dir.to_string_lossy());
+    let second = Destination::new("Invalid", second_dir.to_string_lossy());
+    configure_destinations(&paths, &[first.clone(), second.clone()]);
+
+    let profiles_dir = checkout.join("profiles");
+    fs::create_dir_all(&profiles_dir).unwrap();
+    let distinct_profile = profiles_dir.join("fast.json");
+    fs::write(
+        &distinct_profile,
+        br#"{"name":"Fast","description":"backup","agents":{"worker":{"model":"openai/override#low"}}}"#,
+    )
+    .unwrap();
+    let invalid_profile = profiles_dir.join("broken.json");
+    fs::write(&invalid_profile, b"{not-json").unwrap();
+    let distinct_before = fs::read(&distinct_profile).unwrap();
+    let invalid_before = fs::read(&invalid_profile).unwrap();
+
+    let mut settings = load_settings(&paths.settings_file).unwrap().unwrap();
+    settings.legacy_active_profile = Some(serde_json::json!("fast"));
+    save_settings(&paths.settings_file, &settings).unwrap();
+    let canonical = fs::read(paths.canonical_dir.join("worker.md")).unwrap();
+
+    let plan = plan_for(&paths, &State::default(), &first).unwrap();
+    let (state, outcomes) = apply_safe(&paths, State::default(), plan).unwrap();
+    assert!(outcomes.iter().all(|outcome| outcome.ok), "{outcomes:?}");
+    assert_eq!(fs::read(first_dir.join("worker.md")).unwrap(), canonical);
+    assert!(!fs::read_to_string(first_dir.join("worker.md"))
+        .unwrap()
+        .contains("openai/override"));
+    assert_eq!(fs::read(&distinct_profile).unwrap(), distinct_before);
+
+    let mut settings = load_settings(&paths.settings_file).unwrap().unwrap();
+    settings.legacy_active_profile = Some(serde_json::json!("broken"));
+    save_settings(&paths.settings_file, &settings).unwrap();
+    let plan = plan_for(&paths, &state, &second).unwrap();
+    let (state, outcomes) = apply_safe(&paths, state, plan).unwrap();
+    assert!(outcomes.iter().all(|outcome| outcome.ok), "{outcomes:?}");
+    assert_eq!(fs::read(second_dir.join("worker.md")).unwrap(), canonical);
+    assert_eq!(fs::read(&invalid_profile).unwrap(), invalid_before);
+    assert_eq!(
+        load_settings(&paths.settings_file)
+            .unwrap()
+            .unwrap()
+            .legacy_active_profile
+            .as_ref(),
+        Some(&serde_json::json!("broken"))
+    );
+    assert_eq!(fs::read(&distinct_profile).unwrap(), distinct_before);
+    let _ = state;
+}
+
+#[test]
+fn compare_for_destination_reports_line_ending_or_final_newline_differences() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _checkout) = setup_paths_with_checkout(&dir);
+    let destination = opencode_destination(&paths);
+    let canonical = fs::read_to_string(paths.canonical_dir.join("scout.md")).unwrap();
+    assert!(canonical.ends_with('\n'));
+
+    for mutated in [
+        canonical.replace('\n', "\r\n"),
+        canonical.trim_end_matches('\n').to_string(),
+    ] {
+        fs::write(paths.target_dir.join("scout.md"), &mutated).unwrap();
+        let comparison =
+            compare_for_destination(&paths, &State::default(), &destination, "scout.md").unwrap();
+        assert_eq!(comparison.source_text.as_deref(), Some(canonical.as_str()));
+        assert_eq!(comparison.target_text.as_deref(), Some(mutated.as_str()));
+        assert_ne!(comparison.source_hash, comparison.target_hash);
+        assert_ne!(comparison.status, SyncStatus::UpToDate);
+        assert!(
+            !comparison.diff.contains("no changes"),
+            "line-ending-only difference must not report no changes: {}",
+            comparison.diff
+        );
+        assert!(
+            comparison
+                .diff
+                .contains("line endings or final newline differ"),
+            "{}",
+            comparison.diff
+        );
+    }
+
+    fs::write(paths.target_dir.join("scout.md"), &canonical).unwrap();
+    let comparison =
+        compare_for_destination(&paths, &State::default(), &destination, "scout.md").unwrap();
+    assert!(comparison.diff.contains("(no changes)"));
 }

@@ -266,33 +266,6 @@ impl Agent {
         out
     }
 
-    /// Render the Pi subagent definition derived from this canonical agent.
-    pub fn render_pi(&self) -> String {
-        let mut tools = vec!["read", "grep", "find", "ls", "contact_supervisor"];
-        if self.permissions.get("bash") != Some(&PermissionAction::Deny) {
-            tools.push("bash");
-        }
-        if self.permissions.get("edit") != Some(&PermissionAction::Deny) {
-            tools.extend(["edit", "write"]);
-        }
-        if self.permissions.get("task") == Some(&PermissionAction::Allow) {
-            tools.push("subagent");
-        }
-
-        format!(
-            "---\nname: {}\ndescription: {}\ntools: {}\nsystemPromptMode: replace\ninheritProjectContext: true\ninheritSkills: false\nacceptanceRole: {}\n---\n\n{}\n",
-            self.name,
-            yaml_scalar(&self.description),
-            tools.join(", "),
-            if self.permissions.get("edit") == Some(&PermissionAction::Allow) {
-                "writer"
-            } else {
-                "read-only"
-            },
-            self.prompt.replace("OpenCode", "Pi").trim_end(),
-        )
-    }
-
     /// Parse an agent definition from canonical Markdown bytes.
     pub fn parse(name: &str, source: &str) -> Result<Self> {
         Self::validate_name(name)?;
@@ -520,43 +493,6 @@ mod tests {
         agent.description = "Has: colon, \"quote\", and\nnewline".to_string();
         let text = agent.render();
         assert!(text.contains("description: \"Has: colon, \\\"quote\\\", and\\nnewline\""));
-    }
-
-    #[test]
-    fn render_pi_uses_pi_frontmatter_and_tools() {
-        // Renderer-contract test: build an inline read-only subagent
-        // so the assertion is independent of which permissions the
-        // currently-tracked scout starter carries.
-        let mut scout = Agent::new_default("scout".into()).unwrap();
-        scout.description = "scout test".into();
-        scout.prompt = "You are a test scout.".into();
-        scout
-            .permissions
-            .insert("bash".to_string(), PermissionAction::Ask);
-        scout
-            .permissions
-            .insert("edit".to_string(), PermissionAction::Deny);
-        let text = scout.render_pi();
-        assert!(text.contains("name: scout"));
-        assert!(text.contains("tools: read, grep, find, ls, contact_supervisor, bash"));
-        assert!(text.contains("acceptanceRole: read-only"));
-        assert!(text.contains("You are"));
-        assert!(!text.contains("OpenCode"));
-        assert!(!text.contains("mode:"));
-
-        // Pick any primary starter that has task: allow, so the Pi
-        // tool list must include the `subagent` allowlist. The
-        // fixture used to pin this to `orchestrator`; after that role
-        // was retired, the tracked primary is `lukateric`.
-        let primary_with_task = STARTERS
-            .iter()
-            .map(starter_agent)
-            .find(|a| {
-                a.mode == Mode::primary
-                    && a.permissions.get("task") == Some(&PermissionAction::Allow)
-            })
-            .expect("at least one primary starter must allow task delegation");
-        assert!(primary_with_task.render_pi().contains("subagent"));
     }
 
     #[test]

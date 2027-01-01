@@ -8,7 +8,7 @@
        ====================================================== -->
   <aside
     class="sidebar flex min-w-0 flex-col overflow-y-auto border-r border-border bg-card max-md:flex-row max-md:items-stretch max-md:overflow-visible max-md:border-b max-md:border-r-0"
-    aria-label="Main navigation"
+    aria-label="Navegación principal"
   >
     <div class="sidebar-brand border-b border-border px-4 pb-3 pt-3.5 max-md:flex max-md:flex-none max-md:items-center max-md:border-b-0 max-md:border-r max-md:border-border max-md:px-3 max-md:py-2">
       <h1 class="m-0 text-base font-semibold tracking-[-0.01em] text-foreground max-md:whitespace-nowrap max-md:text-sm">agenthd GUI</h1>
@@ -46,7 +46,7 @@
               <span class="nav-count shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[0.7rem] tabular-nums text-muted-foreground max-md:px-1 max-md:text-[0.65rem]">{{ viewBadgeCount(view.id) }}</span>
             }
             @if (viewBadgeWarning(view.id)) {
-              <span class="nav-count nav-warning shrink-0 rounded-full bg-destructive/15 px-1.5 py-0.5 text-[0.7rem] text-destructive max-md:px-1 max-md:text-[0.65rem]" aria-label="warning">!</span>
+              <span class="nav-count nav-warning shrink-0 rounded-full bg-destructive/15 px-1.5 py-0.5 text-[0.7rem] text-destructive max-md:px-1 max-md:text-[0.65rem]" aria-label="Advertencia">!</span>
             }
           </button>
         </li>
@@ -66,8 +66,8 @@
       </div>
       <div class="workspace-meta flex flex-none flex-wrap items-center justify-end gap-x-3 gap-y-1.5 text-xs tabular-nums text-muted-foreground max-md:justify-start">
         @if (!mutationsEnabled()) {
-          <span hlmBadge variant="destructive" class="whitespace-nowrap" title="Listener failed — retry to recover">
-            read-only mode
+          <span hlmBadge variant="destructive" class="whitespace-nowrap" title="Sin conexión con el servicio; reintenta para recuperar.">
+            solo lectura
           </span>
         }
       </div>
@@ -78,7 +78,7 @@
          reload needs attention; at rest it leaves no strip
          and no gap above the scroll container. -->
     @if (activeJob() || jobError() || jobFailureError() || connectionError() || reloadRequired()) {
-      <div class="context-strip" role="region" aria-label="Operation status">
+      <div class="context-strip" role="region" aria-label="Estado de la operación">
         @if (activeJob()) {
           <div class="context-strip-actions">
             <button
@@ -89,8 +89,10 @@
               class="danger"
               (click)="cancelActiveJob()"
               [disabled]="cancelInflight() || !isJobRunning() || !streamHealthy() || reloadRequired() !== null"
-              [title]="'Cancelar operación en curso: ' + jobLabel()"
+              [attr.aria-describedby]="disabledReason('cancel-job') ? 'cancel-job-reason' : null"
+              [attr.title]="disabledReason('cancel-job') || ('Cancelar operación en curso: ' + jobLabel())"
             >Cancelar</button>
+            <span id="cancel-job-reason" class="sr-only">{{ disabledReason('cancel-job') }}</span>
           </div>
         }
         @if (jobError(); as err) {
@@ -117,7 +119,10 @@
               class="secondary"
               (click)="retryConnection()"
               [disabled]="busy() || reloadRequired() !== null || (subscribed() && !connectionError())"
+              [attr.aria-describedby]="disabledReason('retry-connection') ? 'retry-reason' : null"
+              [attr.title]="disabledReason('retry-connection') || null"
             >Reintentar</button>
+            <span id="retry-reason" class="sr-only">{{ disabledReason('retry-connection') }}</span>
           </div>
         }
       </div>
@@ -129,19 +134,50 @@
            ================================================ -->
       <div class="view" [hidden]="activeView() !== 'agents'">
         <div class="flex flex-col gap-4">
+          @if (postSaveSyncNotice(); as notice) {
+            <div class="agent-sync-notice" role="status" aria-live="polite">
+              <p class="m-0 text-sm text-foreground">
+                «{{ notice.agent }}» guardado; hay cambios pendientes de sincronizar.
+              </p>
+              <div class="agent-sync-notice-actions">
+                @for (entry of notice.destinations; track entry.destination.name + '|' + entry.destination.path) {
+                  <button
+                    type="button"
+                    hlmBtn
+                    variant="outline"
+                    size="sm"
+                    class="secondary"
+                    (click)="startSyncAgent(notice.agent, entry.destination)"
+                    [disabled]="agentSyncActionBlocked() || destinationSyncBlocked(entry.destination)"
+                    [attr.aria-describedby]="disabledReason('agent-sync', entry.destination) ? 'notice-sync-reason-' + $index : null"
+                    [attr.title]="disabledReason('agent-sync', entry.destination) || null"
+                  >
+                    Sincronizar en {{ entry.destination.name }} · {{ entry.conflict ? 'Conflicto' : entry.label }}
+                  </button>
+                  <span class="sr-only" [attr.id]="'notice-sync-reason-' + $index">{{ disabledReason('agent-sync', entry.destination) }}</span>
+                }
+                <button type="button" hlmBtn variant="ghost" size="sm" class="secondary" (click)="openSyncForAgent(notice.agent)">
+                  Ver en Sincronización
+                </button>
+                <button type="button" hlmBtn variant="ghost" size="sm" class="secondary" (click)="dismissPostSaveSyncNotice()" aria-label="Cerrar aviso">
+                  Cerrar
+                </button>
+              </div>
+            </div>
+          }
           <section
             class="view-card gap-0 overflow-visible py-0"
             hlmCard
             size="sm"
             role="region"
-            aria-label="Agents"
+            aria-label="Agentes"
           >
             <header
               hlmCardHeader
               class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
             >
               <div class="min-w-0">
-                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Agent roster</h3>
+                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Agentes</h3>
               </div>
               <div class="card-actions" hlmCardAction>
                 <button
@@ -151,11 +187,13 @@
                   class="primary gap-1.5"
                   (click)="captureOpener($event); beginNewAgent()"
                   [disabled]="busy() || !mutationsEnabled() || activeJob() || startPending() || editing() !== null"
+                  [attr.aria-describedby]="disabledReason('new-agent') ? 'new-agent-reason' : null"
+                  [attr.title]="disabledReason('new-agent') || null"
                 >
                   <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M12 5v14M5 12h14" />
                   </svg>
-                  New agent
+                  Nuevo agente
                 </button>
                 <button
                   type="button"
@@ -165,25 +203,29 @@
                   class="icon-action"
                   (click)="refreshAgents()"
                   [disabled]="busy() || !mutationsEnabled()"
-                  aria-label="Refresh agents"
-                  data-tooltip="Refresh agents"
+                  [attr.aria-describedby]="disabledReason('refresh') ? 'agents-refresh-reason' : null"
+                  [attr.title]="disabledReason('refresh') || null"
+                  aria-label="Actualizar agentes"
+                  data-tooltip="Actualizar agentes"
                 >
                   <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5" />
                   </svg>
                 </button>
+                <span id="new-agent-reason" class="sr-only">{{ disabledReason('new-agent') }}</span>
+                <span id="agents-refresh-reason" class="sr-only">{{ disabledReason('refresh') }}</span>
               </div>
             </header>
             <div hlmCardContent class="px-4 py-4">
               @if (agentsError(); as err) {
                 <p class="error" role="alert">{{ err }}</p>
-                <p class="empty">Could not load agents. Use Refresh to retry.</p>
+                <p class="empty">No se pudieron cargar los agentes; actualiza para reintentar.</p>
               } @else if (agentsLoading()) {
-                <p class="empty">Loading agents…</p>
+                <p class="empty">Cargando agentes…</p>
               } @else if (agents().length > 0) {
                 <div class="agents-toolbar view-toolbar">
                   <div class="agent-search app-search-field">
-                    <label for="agent-search">Search agents</label>
+                    <label for="agent-search">Buscar</label>
                     <div class="agent-search-control app-search-control">
                       <svg class="app-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <circle cx="11" cy="11" r="7" />
@@ -196,8 +238,8 @@
                         class="pl-8 pr-10"
                         [value]="agentSearchTerm()"
                         (input)="onAgentSearchInput($any($event.target).value)"
-                        placeholder="name, model, mode"
-                        aria-label="Search agents by name, description, model or mode"
+                        placeholder="nombre, descripción, modelo o modo"
+                        aria-label="Buscar agentes por nombre, descripción, modelo, respaldos o modo"
                         aria-controls="agents-list"
                         aria-describedby="agent-search-count"
                         autocomplete="off"
@@ -211,8 +253,8 @@
                           size="icon-sm"
                           class="secondary agent-search-clear"
                           (click)="clearAgentSearch()"
-                          aria-label="Clear agent search"
-                          data-tooltip="Clear search"
+                          aria-label="Limpiar búsqueda"
+                          data-tooltip="Limpiar búsqueda"
                         >
                           <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <path d="M6 6l12 12M18 6 6 18" />
@@ -220,6 +262,52 @@
                         </button>
                       }
                     </div>
+                  </div>
+                  <div class="agent-filters" aria-label="Filtros de agentes">
+                    <label class="agent-filter">
+                      <span>Modelo</span>
+                      <select
+                        class="agent-filter-select"
+                        [value]="agentModelFilter()"
+                        (change)="onAgentModelFilterChange($any($event.target).value)"
+                        aria-label="Filtrar por modelo"
+                      >
+                        <option value="">Todos</option>
+                        <option value="__none__">Sin modelo</option>
+                        @for (model of agentModelOptions(); track model) {
+                          <option [value]="model" [selected]="agentModelFilter() === model">{{ model }}</option>
+                        }
+                      </select>
+                    </label>
+                    <label class="agent-filter">
+                      <span>Modo</span>
+                      <select
+                        class="agent-filter-select"
+                        [value]="agentModeFilter()"
+                        (change)="onAgentModeFilterChange($any($event.target).value)"
+                        aria-label="Filtrar por modo"
+                      >
+                        <option value="">Todos</option>
+                        <option value="subagent">Subagente</option>
+                        <option value="primary">Principal</option>
+                        <option value="all">Todos</option>
+                      </select>
+                    </label>
+                    <label class="agent-filter">
+                      <span>Sincronización</span>
+                      <select
+                        class="agent-filter-select"
+                        [value]="agentSyncFilter()"
+                        (change)="onAgentSyncFilterChange($any($event.target).value)"
+                        aria-label="Filtrar por estado de sincronización"
+                      >
+                        <option value="">Todos</option>
+                        <option value="pending">Pendientes</option>
+                        <option value="conflict">Conflictos</option>
+                        <option value="synced">Synced</option>
+                        <option value="unplanned">Sin plan</option>
+                      </select>
+                    </label>
                   </div>
                   <p
                     id="agent-search-count"
@@ -229,8 +317,10 @@
                   >{{ agentSearchCountLabel() }}</p>
                 </div>
                 @if (filteredAgents().length > 0) {
-                  <ul class="agents" id="agents-list" aria-label="Agents">
+                  <ul class="agents" id="agents-list" aria-label="Agentes">
                     @for (a of filteredAgents(); track a.name) {
+                      @let sync = agentSyncState(a);
+                      @let agentIndex = $index;
                       <li
                         class="agent-row"
                         [class.editing]="isEditing(a.name)"
@@ -245,33 +335,132 @@
                               class="agent-badge"
                               hlmBadge
                               variant="secondary"
-                              [title]="a.mode + ' agent'"
-                              aria-label="mode: {{ a.mode }}"
-                            >{{ a.mode }}</span>
+                              [title]="'Modo: ' + agentModeLabel(a.mode)"
+                              aria-label="modo: {{ agentModeLabel(a.mode) }}"
+                            >{{ agentModeLabel(a.mode) }}</span>
+                            <span
+                              class="agent-sync-badge"
+                              hlmBadge
+                              variant="secondary"
+                              [attr.data-state]="sync.tone"
+                              [title]="agentSyncTitle(a)"
+                            >{{ sync.label }}</span>
                           </div>
                           <span
                             class="agent-meta"
-                            [title]="a.model ?? 'inherits the configured default'"
-                          >{{ a.model ?? "inherits the configured default" }}</span>
-                          <div class="agent-actions">
+                            [title]="a.model ?? 'modelo por defecto'"
+                          >{{ a.model ?? "modelo por defecto" }}</span>
+                          @if (a.fallback_models.length > 0) {
+                            <span class="agent-fallbacks" [title]="'Respaldos: ' + agentFallbacksLabel(a)">
+                              Respaldos: {{ agentFallbacksLabel(a) }}
+                            </span>
+                          }
+                          @if (sync.conflictCount > 0) {
                             <button
                               type="button"
                               hlmBtn
-                              variant="outline"
-                              size="icon-sm"
-                              class="icon-action"
-                              (click)="captureOpener($event); openEditor(a.name)"
-                              [attr.aria-label]="'Edit agent ' + a.name"
-                              [title]="'Edit ' + a.name"
-                              [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || (editing() !== null && editing() !== a.name)"
-                              [attr.data-tooltip]="'Edit agent ' + a.name"
-                              data-tooltip-placement="top"
-                            >
-                              <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                <path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3Z" />
-                                <path d="M13.5 6.5l3 3" />
-                              </svg>
-                            </button>
+                              variant="ghost"
+                              size="sm"
+                              class="secondary agent-sync-link"
+                              (click)="openSyncForAgent(a.name)"
+                            >Ver en Sincronización</button>
+                          }
+                          <div class="agent-actions">
+                            @if (destinations().length === 1) {
+                              <button
+                                type="button"
+                                hlmBtn
+                                variant="outline"
+                                size="sm"
+                                class="secondary agent-sync-button"
+                                (click)="startSyncAgent(a.name)"
+                                [disabled]="agentSyncActionBlocked() || destinationSyncBlocked(destinations()[0])"
+                                [attr.aria-label]="'Sincronizar ' + a.name"
+                                [attr.aria-describedby]="disabledReason('agent-sync', destinations()[0]) ? 'agent-sync-reason-' + agentIndex : null"
+                                [attr.title]="disabledReason('agent-sync', destinations()[0]) || null"
+                              >Sincronizar</button>
+                              <span class="sr-only" [attr.id]="'agent-sync-reason-' + agentIndex">{{ disabledReason('agent-sync', destinations()[0]) }}</span>
+                            } @else if (destinations().length > 1) {
+                              <details class="agent-menu agent-sync-menu">
+                                <summary
+                                  class="agent-menu-trigger"
+                                  [attr.aria-label]="'Elegir destino para sincronizar ' + a.name"
+                                  data-tooltip="Sincronizar"
+                                >
+                                  <span>Sincronizar</span>
+                                </summary>
+                                <div class="agent-menu-items" role="menu">
+                                  @for (destination of destinations(); track destination.name + '|' + destination.path) {
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      (click)="closeAgentMenu($event); startSyncAgent(a.name, destination)"
+                                      [disabled]="agentSyncActionBlocked() || destinationSyncBlocked(destination)"
+                                      [attr.aria-describedby]="disabledReason('agent-sync', destination) ? 'agent-sync-reason-' + agentIndex + '-' + $index : null"
+                                      [attr.title]="disabledReason('agent-sync', destination) || null"
+                                    >Sincronizar en {{ destination.name }}</button>
+                                    <span class="sr-only" [attr.id]="'agent-sync-reason-' + agentIndex + '-' + $index">{{ disabledReason('agent-sync', destination) }}</span>
+                                  }
+                                </div>
+                              </details>
+                            }
+                            <details class="agent-menu">
+                              <summary
+                                class="agent-menu-trigger"
+                                [attr.aria-label]="'Más acciones para ' + a.name"
+                                data-tooltip="Más acciones"
+                                data-tooltip-placement="left"
+                              >
+                                <svg class="size-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                                  <circle cx="5" cy="12" r="1.6" />
+                                  <circle cx="12" cy="12" r="1.6" />
+                                  <circle cx="19" cy="12" r="1.6" />
+                                </svg>
+                              </summary>
+                              <div class="agent-menu-items" role="menu">
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  (click)="closeAgentMenu($event); captureOpener($event); openEditor(a.name)"
+                                  [disabled]="agentRowEditDisabled(a.name)"
+                                  [attr.aria-describedby]="disabledReason('agent-edit', a.name) ? 'agent-edit-reason-' + agentIndex : null"
+                                  [attr.aria-label]="'Editar agente ' + a.name"
+                                  [title]="disabledReason('agent-edit', a.name) || ('Editar ' + a.name)"
+                                >Editar</button>
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  (click)="closeAgentMenu($event); duplicateAgent(a.name)"
+                                  [disabled]="agentRowMutationDisabled()"
+                                  [attr.aria-describedby]="disabledReason('agent-mutation') ? 'agent-mutation-reason-' + agentIndex : null"
+                                  [attr.title]="disabledReason('agent-mutation') || null"
+                                >Duplicar</button>
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  (click)="closeAgentMenu($event); captureOpener($event); renameAgent(a.name)"
+                                  [disabled]="agentRowMutationDisabled()"
+                                  [attr.aria-describedby]="disabledReason('agent-mutation') ? 'agent-mutation-reason-' + agentIndex : null"
+                                  [attr.title]="disabledReason('agent-mutation') || null"
+                                >Renombrar</button>
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  class="danger"
+                                  (click)="closeAgentMenu($event); captureOpener($event); deleteAgent(a.name)"
+                                  [disabled]="agentRowMutationDisabled()"
+                                  [attr.aria-describedby]="disabledReason('agent-mutation') ? 'agent-mutation-reason-' + agentIndex : null"
+                                  [attr.title]="disabledReason('agent-mutation') || null"
+                                >Eliminar</button>
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  (click)="closeAgentMenu($event); openSyncForAgent(a.name)"
+                                >Ver en Sincronización</button>
+                              </div>
+                            </details>
+                            <span class="sr-only" [attr.id]="'agent-edit-reason-' + agentIndex">{{ disabledReason('agent-edit', a.name) }}</span>
+                            <span class="sr-only" [attr.id]="'agent-mutation-reason-' + agentIndex">{{ disabledReason('agent-mutation') }}</span>
                           </div>
                         </div>
                         @if (a.description) {
@@ -283,7 +472,7 @@
                 } @else {
                   <div class="agents-empty" role="status">
                     <p class="empty">
-                      No agents match your search. Clear the search to see all {{ agents().length }} agent(s).
+                      Ningún agente coincide con la búsqueda o los filtros. Hay {{ agents().length }} agente(s).
                     </p>
                     <button
                       type="button"
@@ -291,30 +480,22 @@
                       variant="outline"
                       size="sm"
                       class="secondary gap-1.5"
-                      (click)="clearAgentSearch()"
+                      (click)="clearAgentFilters()"
                     >
                       <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <path d="M6 6l12 12M18 6 6 18" />
                       </svg>
-                      Clear search
+                      Limpiar filtros
                     </button>
                   </div>
                 }
               } @else {
-                <p class="empty">No agents loaded yet. Refresh or configure a checkout.</p>
+                <p class="empty">No hay agentes cargados. Actualiza o configura el repositorio en Ajustes.</p>
               }
             </div>
           </section>
         </div>
 
-        <!-- Editor error surface (no editor mounted) so a
-             failed `load_*_for_edit` call still surfaces
-             the backend's literal text. The actual editor
-             is rendered as a top-level <dialog> below
-             the .workspace-content; this is the same
-             no-implicit-discard contract the inline
-             editor had, just without the lost-on-nav
-             failure mode. -->
         @if (editError(); as err) {
           @if (editing() === null) {
             <p class="error" role="alert">{{ err }}</p>
@@ -323,7 +504,8 @@
       </div>
 
       <!-- ================================================
-           SYNC view (Sync + Skills + Plans grouped)
+           SYNC view: shared tabs Agentes / Skills, one card per
+           destination (plan + results + explicit confirmations).
            ================================================ -->
       <div class="view" [hidden]="activeView() !== 'sync'">
         <div class="flex flex-col gap-4">
@@ -333,80 +515,26 @@
               class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
             >
               <div class="min-w-0">
-                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Sync agents</h3>
+                <div class="sync-tabs" role="tablist" aria-label="Sincronización por tipo">
+                  <button
+                    type="button"
+                    role="tab"
+                    class="sync-tab"
+                    (click)="setSyncTab('agents')"
+                    [attr.aria-selected]="syncTab() === 'agents'"
+                  >Agentes</button>
+                  <button
+                    type="button"
+                    role="tab"
+                    class="sync-tab"
+                    (click)="setSyncTab('skills')"
+                    [attr.aria-selected]="syncTab() === 'skills'"
+                  >Skills</button>
+                </div>
+                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Sincronización</h3>
                 <p class="m-0 mt-0.5 text-xs leading-snug text-muted-foreground">
-                  Safe sync can remove unchanged owned targets whose source was removed. Refuses while the editor is open; cancel is cooperative.
+                  Plan automático de solo lectura por destino. Sincronizar es seguro: no borra archivos y no sobrescribe conflictos.
                 </p>
-              </div>
-              <div class="card-actions" hlmCardAction>
-                <button
-                  type="button"
-                  hlmBtn
-                  size="sm"
-                  class="gap-1.5"
-                  (click)="startSyncAgents('opencode')"
-                  [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null || (syncConfirmArmed() !== null && syncConfirmArmed() !== 'opencode')"
-                >
-                  <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M5 12h14M13 6l6 6-6 6" />
-                  </svg>
-                  @if (syncConfirmArmed() === 'opencode') { Confirm: Sync to OpenCode } @else { Sync to OpenCode }
-                </button>
-                <button
-                  type="button"
-                  hlmBtn
-                  variant="outline"
-                  size="sm"
-                  class="gap-1.5"
-                  (click)="startSyncAgents('pi')"
-                  [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null || (syncConfirmArmed() !== null && syncConfirmArmed() !== 'pi')"
-                >
-                  <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M5 12h14M13 6l6 6-6 6" />
-                  </svg>
-                  @if (syncConfirmArmed() === 'pi') { Confirm: Sync to Pi } @else { Sync to Pi }
-                </button>
-              </div>
-            </header>
-          </section>
-
-          <section class="view-card gap-0 overflow-visible py-0" hlmCard size="sm">
-            <header
-              hlmCardHeader
-              class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
-            >
-              <div class="min-w-0">
-                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Install skills</h3>
-                <p class="m-0 mt-0.5 text-xs leading-snug text-muted-foreground">
-                  OpenCode-only; installation can remove unchanged owned skills whose source was removed. Refuses while the editor is open; cancel is cooperative.
-                </p>
-              </div>
-              <div class="card-actions" hlmCardAction>
-                <button
-                  type="button"
-                  hlmBtn
-                  size="sm"
-                  class="gap-1.5"
-                  (click)="startInstallSkills()"
-                  [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null"
-                >
-                  <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z" />
-                    <path d="M12 12v9M4 7.5l8 4.5 8-4.5" />
-                  </svg>
-                  @if (skillsConfirmArmed()) { Confirm: Install skills } @else { Install skills }
-                </button>
-              </div>
-            </header>
-          </section>
-
-          <section class="view-card gap-0 overflow-visible py-0" hlmCard size="sm">
-            <header
-              hlmCardHeader
-              class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
-            >
-              <div class="min-w-0">
-                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Read-only plans / inventory</h3>
               </div>
               <div class="card-actions" hlmCardAction>
                 <button
@@ -416,80 +544,719 @@
                   size="icon-sm"
                   class="icon-action"
                   (click)="refreshPlans()"
-                  [disabled]="!mutationsEnabled() || busy()"
-                  aria-label="Refresh plans"
-                  data-tooltip="Refresh plans"
+                  [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || syncAllActive() || activePlansLoading()"
+                  [attr.aria-describedby]="disabledReason('refresh-plans') ? 'sync-refresh-reason' : null"
+                  [attr.title]="disabledReason('refresh-plans') || null"
+                  aria-label="Actualizar planes"
+                  data-tooltip="Actualizar planes"
                 >
                   <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5" />
                   </svg>
                 </button>
+                <button
+                  type="button"
+                  hlmBtn
+                  size="sm"
+                  class="gap-1.5"
+                  (click)="startSyncAll()"
+                  [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null || syncAllActive() || activeSyncDestinations().length === 0"
+                  [attr.aria-describedby]="disabledReason('sync-all') ? 'sync-all-reason' : null"
+                  [attr.title]="disabledReason('sync-all') || null"
+                >
+                  <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M5 12h14M13 6l6 6-6 6" />
+                  </svg>
+                  @if (syncAllActive()) { Sincronizando… } @else { Sincronizar todo }
+                </button>
+                <span id="sync-refresh-reason" class="sr-only">{{ disabledReason('refresh-plans') }}</span>
+                <span id="sync-all-reason" class="sr-only">{{ disabledReason('sync-all') }}</span>
               </div>
             </header>
-            <div hlmCardContent class="flex flex-col gap-4 px-4 py-4">
-              <div class="flex flex-wrap items-end gap-3">
-                <div class="flex min-w-0 flex-1 flex-col gap-1 max-md:basis-full">
-                  <label for="plan-target" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Agent destination</label>
-                  <select
-                    id="plan-target"
-                    class="h-9 w-full min-w-0 rounded-md border border-input bg-input/30 px-2.5 font-sans text-sm text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
-                    [value]="selectedPlanTarget()"
-                    (change)="selectedPlanTarget.set($any($event.target).value)"
+            <div hlmCardContent class="flex flex-col gap-3 px-4 py-4">
+              @if (activeSyncQueue(); as queue) {
+                <div class="flex flex-wrap items-center gap-2" aria-label="Cola de sincronización">
+                  <span hlmBadge variant="secondary">{{ queue.resource === 'agents' ? 'Agentes' : 'Skills' }}</span>
+                  <span hlmBadge variant="secondary">{{ queue.completed }} de {{ queue.total }} destinos</span>
+                  @if (queue.current) {
+                    <span hlmBadge variant="secondary">En curso: {{ queue.current }}</span>
+                  }
+                  @if (queue.finish === 'completed') {
+                    <span class="meta-text">Sincronización completada.</span>
+                  }
+                  @if (queue.finish === 'cancelled') {
+                    <span class="warning">Sincronización cancelada; los destinos restantes no se iniciaron.</span>
+                  }
+                  @if (queue.finish === 'failed' && queue.error) {
+                    <p class="error m-0" role="alert">{{ queue.error }}</p>
+                  }
+                </div>
+              }
+              @if (activeSyncDestinations().length === 0) {
+                @if (syncTab() === 'agents') {
+                  <p class="empty">No hay destinos configurados. Agrega un nombre y un directorio absoluto en Ajustes para sincronizar agentes.</p>
+                } @else {
+                  <p class="empty">No hay destinos de skills configurados. Agrega un destino en Ajustes para sincronizar skills.</p>
+                }
+              }
+            </div>
+          </section>
+
+          @for (destination of activeSyncDestinations(); track destination.name + '|' + destination.path) {
+            @let destinationIndex = $index;
+            @let planView = activePlanView(destination);
+            @let plan = planSummary(destination);
+            @let primaryOutcomes = activeResultOutcomes(destination);
+            <section
+              class="view-card gap-0 overflow-visible py-0"
+              hlmCard
+              size="sm"
+              [attr.aria-label]="'Destino ' + destination.name"
+            >
+              <header
+                hlmCardHeader
+                class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div class="min-w-0">
+                  <h3 hlmCardTitle class="text-sm font-semibold text-foreground">{{ destination.name }}</h3>
+                  <p class="m-0 mt-0.5 text-xs leading-snug text-muted-foreground">{{ lastSyncLabelFor(syncTab(), destination) }}</p>
+                </div>
+                <div class="card-actions" hlmCardAction>
+                  <button
+                    type="button"
+                    hlmBtn
+                    size="sm"
+                    class="gap-1.5"
+                    (click)="startSyncDestination(destination)"
+                    [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null || syncAllActive()"
+                    [attr.aria-describedby]="disabledReason('sync-destination') ? 'sync-destination-reason-' + destinationIndex : null"
+                    [attr.title]="disabledReason('sync-destination') || null"
                   >
-                    @for (entry of planRequests; track entry.id) {
-                      @if (entry.request.kind === 'sync_agents') {
-                        <option [value]="entry.id">{{ entry.label }}</option>
+                    <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M5 12h14M13 6l6 6-6 6" />
+                    </svg>
+                    Sincronizar
+                  </button>
+                  <span class="sr-only" [attr.id]="'sync-destination-reason-' + destinationIndex">{{ disabledReason('sync-destination') }}</span>
+                </div>
+              </header>
+              <div hlmCardContent class="flex flex-col gap-4 px-4 py-4">
+                <section aria-label="Plan actual">
+                  <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+                    <h4 class="m-0 text-sm font-medium text-foreground">Estado actual</h4>
+                    @if (planView?.loading) {
+                      <span class="meta-text">Actualizando plan…</span>
+                    }
+                  </div>
+                  @if (planView?.error; as err) {
+                    <p class="error" role="alert">{{ err }}</p>
+                  }
+                  @if (planView?.plan; as currentPlan) {
+                    @if (planView?.error || planView?.loading) {
+                      <p class="warning">Mostrando el plan anterior; puede estar desactualizado.</p>
+                    }
+                    @if (plan.total === 0) {
+                      <p class="meta-text">No hay filas en el plan.</p>
+                    } @else {
+                      <div class="flex flex-wrap gap-2" aria-label="Resumen del plan">
+                        @if (plan.notInstalled > 0) { <span hlmBadge variant="secondary">Nuevos: {{ plan.notInstalled }}</span> }
+                        @if (plan.updateAvailable > 0) { <span hlmBadge variant="secondary">Actualizables: {{ plan.updateAvailable }}</span> }
+                        @if (plan.upToDate > 0) { <span hlmBadge variant="secondary">Synced: {{ plan.upToDate }}</span> }
+                        @if (plan.conflicts > 0) { <span hlmBadge variant="secondary">Conflictos: {{ plan.conflicts }}</span> }
+                        @if (plan.removals > 0) { <span hlmBadge variant="secondary">Para eliminar: {{ plan.removals }}</span> }
+                        @if (plan.preserved > 0) { <span hlmBadge variant="secondary">Se conservan: {{ plan.preserved }}</span> }
+                        @if (plan.unowned > 0) { <span hlmBadge variant="secondary">Sin gestionar: {{ plan.unowned }}</span> }
+                      </div>
+                      <ul class="m-0 mt-2 flex list-none flex-col gap-2 p-0">
+                        @for (row of currentPlan.rows; track row.name) {
+                          @let diff = syncTab() === 'agents' ? diffStateFor(destination, row.name) : null;
+                          <li class="item-row">
+                            <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+                              <div class="flex flex-wrap items-center gap-2">
+                                <span class="agent-name">{{ row.name }}</span>
+                                <span hlmBadge variant="secondary">{{ planStatusLabel(row.status) }}</span>
+                              </div>
+                              @if (syncTab() === 'agents' && row.name.endsWith('.md')) {
+                                <button
+                                  type="button"
+                                  hlmBtn
+                                  variant="outline"
+                                  size="sm"
+                                  class="secondary"
+                                  (click)="toggleSyncDiff(destination, row.name)"
+                                  [disabled]="!mutationsEnabled() || busy() || syncAllActive()"
+                                  [attr.aria-expanded]="diff?.open === true"
+                                  [attr.aria-describedby]="disabledReason('sync-diff') ? 'sync-diff-reason-' + destinationIndex + '-' + $index : null"
+                                  [attr.title]="disabledReason('sync-diff') || null"
+                                >@if (diff?.open && diff?.data) { Ocultar diferencias } @else { Ver diferencias }</button>
+                                <span class="sr-only" [attr.id]="'sync-diff-reason-' + destinationIndex + '-' + $index">{{ disabledReason('sync-diff') }}</span>
+                              }
+                            </div>
+                            @if (diff; as d) {
+                              @if (d.loading) {
+                                <p class="meta-text">Leyendo diferencias…</p>
+                              }
+                              @if (d.error; as err) {
+                                <p class="error" role="alert">{{ err }}</p>
+                              }
+                              @if (d.open && d.data; as data) {
+                                <pre class="sync-diff m-0 overflow-x-auto whitespace-pre-wrap rounded-md border border-border bg-muted/30 p-2 text-xs">{{ data.diff }}</pre>
+                              }
+                            }
+                          </li>
+                        }
+                      </ul>
+                    }
+                    <details class="tech-details">
+                      <summary>Detalles técnicos</summary>
+                      <p class="meta-text">Destino: <code>{{ destination.path }}</code> · Repositorio: <code>{{ currentPlan.checkout_path }}</code></p>
+                      <ul class="m-0 flex list-none flex-col gap-2 p-0">
+                        @for (row of currentPlan.rows; track row.name) {
+                          <li class="item-row">
+                            <h4 class="m-0 mb-1 text-sm font-medium text-foreground">{{ row.name }} — {{ row.status }}</h4>
+                            @if (row.reason) {
+                              <p class="m-0 mb-1.5 text-xs text-muted-foreground">{{ row.reason }}</p>
+                            }
+                            <dl class="kv">
+                              <dt>Origen</dt><dd><code>{{ row.source_path }}</code></dd>
+                              <dt>Destino</dt><dd><code>{{ row.target_path }}</code></dd>
+                              <dt>Hash de origen</dt><dd><code>{{ row.source_hash ?? '—' }}</code></dd>
+                              <dt>Hash de destino</dt><dd><code>{{ row.target_hash ?? '—' }}</code></dd>
+                              <dt>Hash propio</dt><dd><code>{{ row.owned_hash ?? '—' }}</code></dd>
+                            </dl>
+                          </li>
+                        } @empty {
+                          <li class="text-xs text-muted-foreground">Sin filas en esta instantánea.</li>
+                        }
+                      </ul>
+                    </details>
+                  } @else if (!planView?.loading && !planView?.error) {
+                    <p class="meta-text">Plan no cargado.</p>
+                  }
+                </section>
+
+                <section class="border-t border-border pt-3" aria-label="Resultado de la sincronización">
+                  <h4 class="m-0 mb-1 text-sm font-medium text-foreground">Último resultado</h4>
+                  @if (primaryOutcomes !== null) {
+                    @let summary = outcomeSummary(primaryOutcomes);
+                    <p class="meta-text">
+                      Sincronización: {{ activityFinishLabel(activeResultFinish(destination) ?? '') }}
+                      @if (activeResultError(destination); as resultError) { · {{ resultError }} }
+                    </p>
+                    <div class="flex flex-wrap gap-2" aria-label="Resumen de resultados">
+                      <span hlmBadge variant="secondary">Instalados: {{ summary.installed }}</span>
+                      <span hlmBadge variant="secondary">Actualizados: {{ summary.updated }}</span>
+                      <span hlmBadge variant="secondary">Omitidos: {{ summary.skipped }}</span>
+                      <span hlmBadge variant="secondary">Conflictos: {{ summary.conflicts }}</span>
+                      <span hlmBadge variant="secondary">Errores: {{ summary.errors }}</span>
+                      <span hlmBadge variant="secondary">Sin cambios: {{ summary.unchanged }}</span>
+                      @if (summary.resolved > 0) { <span hlmBadge variant="secondary">Resueltos: {{ summary.resolved }}</span> }
+                      @if (summary.removed > 0) { <span hlmBadge variant="secondary">Eliminados: {{ summary.removed }}</span> }
+                      @if (summary.released > 0) { <span hlmBadge variant="secondary">Liberados: {{ summary.released }}</span> }
+                      @if (summary.other > 0) { <span hlmBadge variant="secondary">Otros: {{ summary.other }}</span> }
+                    </div>
+                    @if (activeResultError(destination); as resultError) {
+                      <p class="error" role="alert">{{ resultError }}</p>
+                    }
+                    @if (primaryOutcomes.length > 0) {
+                      <ul class="m-0 mt-2 flex list-none flex-col gap-2 p-0">
+                        @for (outcomeRow of primaryOutcomes; track $index) {
+                          <li class="item-row">
+                            <div class="mb-1 flex flex-wrap items-center gap-2">
+                              <span class="agent-name">{{ outcomeRow.name }}</span>
+                              <span hlmBadge variant="secondary">{{ outcomeActionLabel(outcomeRow.action) }} · {{ outcomeRow.ok ? 'correcto' : 'error' }}</span>
+                            </div>
+                            <p class="meta-text">{{ outcomeRow.detail }}</p>
+                          </li>
+                        }
+                      </ul>
+                    }
+                    @if (activeResultPartial(destination)) {
+                      <p class="warning">Resultado parcial conservado; los cambios anteriores no se revierten.</p>
+                    }
+                    @if (syncTab() === 'skills' && summary.conflicts > 0) {
+                      <p class="meta-text">Los conflictos de Skills se conservan; no se sobrescriben automáticamente.</p>
+                    }
+                  } @else {
+                    <p class="meta-text">Aún no hay resultados de sincronización para este destino.</p>
+                  }
+
+                  @if (syncTab() === 'agents') {
+                    @let agentResult = syncResultFor(destination);
+                    @if (agentResult) {
+                      @let conflicts = confirmableConflictsFor(agentResult);
+                      @let removals = confirmableRemovalsFor(agentResult);
+                      @let confirmation = overwriteConfirmationFor(agentResult);
+                      @let removalConfirmation = removalConfirmationFor(agentResult);
+                      <section class="mt-3" aria-label="Conflictos">
+                        <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+                          <h5 class="m-0 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Conflictos por confirmar ({{ conflicts.length }})</h5>
+                          @if (conflicts.length > 0) {
+                            <button
+                              type="button"
+                              hlmBtn
+                              variant="destructive"
+                              size="sm"
+                              class="danger"
+                              (click)="armOverwriteAll(agentResult)"
+                              [disabled]="conflictActionsBlocked() || overwriteConfirm() !== null"
+                              [attr.aria-describedby]="disabledReason('overwrite-arm') ? 'sync-overwrite-reason-' + destinationIndex : null"
+                              [attr.title]="disabledReason('overwrite-arm') || null"
+                            >Sobrescribir todos ({{ conflicts.length }})</button>
+                          }
+                        </div>
+                        <span class="sr-only" [attr.id]="'sync-overwrite-reason-' + destinationIndex">{{ disabledReason('overwrite-arm') }}</span>
+                        @if (conflicts.length === 0) {
+                          <p class="meta-text">No hay conflictos por confirmar para este destino.</p>
+                        } @else {
+                          <ul class="m-0 flex list-none flex-col gap-2 p-0">
+                            @for (conflict of conflicts; track conflict.filename) {
+                              <li class="item-row">
+                                <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+                                  <span class="agent-name">{{ conflict.filename }}</span>
+                                  <button
+                                    type="button"
+                                    hlmBtn
+                                    variant="destructive"
+                                    size="sm"
+                                    class="danger"
+                                    (click)="armOverwriteConflict(agentResult, conflict)"
+                                    [disabled]="conflictActionsBlocked() || overwriteConfirm() !== null"
+                                    [attr.aria-describedby]="disabledReason('overwrite-arm') ? 'sync-overwrite-reason-' + destinationIndex : null"
+                                    [attr.title]="disabledReason('overwrite-arm') || null"
+                                  >Sobrescribir</button>
+                                </div>
+                              </li>
+                            }
+                          </ul>
+                        }
+                      </section>
+                      @if (confirmation; as c) {
+                        <div class="mt-3 rounded-md border border-destructive/40 p-3" role="alert" aria-label="Confirmación de sobrescritura">
+                          <p class="m-0 mb-1 text-sm font-semibold text-foreground">
+                            Confirmar sobrescritura {{ c.scope === 'all' ? 'de todos los conflictos' : 'individual' }}
+                          </p>
+                          <p class="m-0 mb-1 text-xs text-muted-foreground">
+                            Destino: <code>{{ c.destination }}</code> — <code>{{ c.destination_path }}</code>
+                          </p>
+                          <ul class="m-0 flex list-none flex-col gap-1 p-0 text-xs">
+                            @for (file of c.conflicts; track file.filename) {
+                              <li><code>{{ file.filename }}</code></li>
+                            }
+                          </ul>
+                          <p class="warning m-0 mt-2" role="alert">
+                            Se perderán los cambios locales de los archivos seleccionados en el destino.
+                          </p>
+                          <div class="mt-2 flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              hlmBtn
+                              variant="destructive"
+                              size="sm"
+                              class="danger"
+                              (click)="confirmOverwriteArmed()"
+                              [disabled]="conflictActionsBlocked()"
+                              [attr.aria-describedby]="disabledReason('overwrite-confirm') ? 'sync-overwrite-confirm-reason-' + destinationIndex : null"
+                              [attr.title]="disabledReason('overwrite-confirm') || null"
+                            >Confirmar sobrescritura</button>
+                            <span class="sr-only" [attr.id]="'sync-overwrite-confirm-reason-' + destinationIndex">{{ disabledReason('overwrite-confirm') }}</span>
+                            <button type="button" hlmBtn variant="outline" size="sm" class="secondary" (click)="cancelOverwriteConfirm()">Cancelar</button>
+                          </div>
+                        </div>
+                      }
+                      <section class="mt-3" aria-label="Eliminaciones">
+                        <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+                          <h5 class="m-0 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Archivos para eliminar ({{ removals.length }})</h5>
+                          @if (removals.length > 0) {
+                            <button
+                              type="button"
+                              hlmBtn
+                              variant="destructive"
+                              size="sm"
+                              class="danger"
+                              (click)="armAllRemovals(agentResult)"
+                              [disabled]="removalActionsBlocked() || removalConfirm() !== null || skillRemovalConfirm() !== null"
+                              [attr.aria-describedby]="disabledReason('removal-arm') ? 'sync-removal-reason-' + destinationIndex : null"
+                              [attr.title]="disabledReason('removal-arm') || null"
+                            >Eliminar todos ({{ removals.length }})</button>
+                          }
+                        </div>
+                        <span class="sr-only" [attr.id]="'sync-removal-reason-' + destinationIndex">{{ disabledReason('removal-arm') }}</span>
+                        @if (removals.length === 0) {
+                          <p class="meta-text">No hay archivos pendientes de eliminar.</p>
+                        } @else {
+                          <ul class="m-0 flex list-none flex-col gap-2 p-0">
+                            @for (removal of removals; track removal.filename) {
+                              <li class="item-row">
+                                <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+                                  <span class="agent-name">{{ removal.filename }}</span>
+                                  <button
+                                    type="button"
+                                    hlmBtn
+                                    variant="destructive"
+                                    size="sm"
+                                    class="danger"
+                                    (click)="armRemoval(agentResult, removal)"
+                                    [disabled]="removalActionsBlocked() || removalConfirm() !== null || skillRemovalConfirm() !== null"
+                                    [attr.aria-describedby]="disabledReason('removal-arm') ? 'sync-removal-reason-' + destinationIndex : null"
+                                    [attr.title]="disabledReason('removal-arm') || null"
+                                  >Eliminar</button>
+                                </div>
+                              </li>
+                            }
+                          </ul>
+                        }
+                      </section>
+                      @if (removalConfirmation; as rc) {
+                        <div class="mt-3 rounded-md border border-destructive/40 p-3" role="alert" aria-label="Confirmación de eliminación">
+                          <p class="m-0 mb-1 text-sm font-semibold text-foreground">
+                            Confirmar eliminación {{ rc.scope === 'all' ? 'de todos los archivos' : 'del archivo' }}
+                          </p>
+                          <p class="m-0 mb-1 text-xs text-muted-foreground">
+                            Destino: <code>{{ rc.destination }}</code> — <code>{{ rc.destination_path }}</code>
+                          </p>
+                          <ul class="m-0 flex list-none flex-col gap-1 p-0 text-xs">
+                            @for (file of rc.removals; track file.filename) {
+                              <li><code>{{ file.filename }}</code></li>
+                            }
+                          </ul>
+                          <p class="warning m-0 mt-2" role="alert">
+                            Se eliminarán los archivos seleccionados del destino.
+                          </p>
+                          <div class="mt-2 flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              hlmBtn
+                              variant="destructive"
+                              size="sm"
+                              class="danger"
+                              (click)="confirmRemovalArmed()"
+                              [disabled]="removalActionsBlocked()"
+                              [attr.aria-describedby]="disabledReason('removal-confirm') ? 'sync-removal-confirm-reason-' + destinationIndex : null"
+                              [attr.title]="disabledReason('removal-confirm') || null"
+                            >Confirmar eliminación</button>
+                            <span class="sr-only" [attr.id]="'sync-removal-confirm-reason-' + destinationIndex">{{ disabledReason('removal-confirm') }}</span>
+                            <button type="button" hlmBtn variant="outline" size="sm" class="secondary" (click)="cancelRemovalConfirm()">Cancelar</button>
+                          </div>
+                        </div>
+                      }
+                      @if (agentResult.resolveOutcomes; as resolveOutcomes) {
+                        @let resolveSummary = outcomeSummary(resolveOutcomes);
+                        <section class="mt-3 border-t border-border pt-3" aria-label="Resultados de resolución">
+                          <h5 class="m-0 mb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                            Resolución de conflictos
+                            @if (agentResult.resolveFinish) { · {{ activityFinishLabel(agentResult.resolveFinish) }} }
+                          </h5>
+                          @if (agentResult.resolveError) {
+                            <p class="error" role="alert">{{ agentResult.resolveError }}</p>
+                          }
+                          <div class="mb-2 flex flex-wrap gap-2" aria-label="Resumen de resolución">
+                            <span hlmBadge variant="secondary">Resueltos: {{ resolveSummary.resolved }}</span>
+                            <span hlmBadge variant="secondary">Errores: {{ resolveSummary.errors }}</span>
+                          </div>
+                          @if (resolveSummary.errors > 0) {
+                            <p class="warning">
+                              Los resultados con error ya no son válidos; repite la sincronización antes de volver a sobrescribir.
+                            </p>
+                          }
+                          @if (resolveOutcomes.length > 0) {
+                            <ul class="m-0 flex list-none flex-col gap-2 p-0">
+                              @for (outcomeRow of resolveOutcomes; track $index) {
+                                <li class="item-row">
+                                  <div class="mb-1 flex flex-wrap items-center gap-2">
+                                    <span class="agent-name">{{ outcomeRow.name }}</span>
+                                    <span hlmBadge variant="secondary">{{ outcomeActionLabel(outcomeRow.action) }} · {{ outcomeRow.ok ? 'correcto' : 'error' }}</span>
+                                  </div>
+                                  <p class="meta-text">{{ outcomeRow.detail }}</p>
+                                </li>
+                              }
+                            </ul>
+                          } @else {
+                            <p class="meta-text">Sin resultados de resolución.</p>
+                          }
+                          @if (agentResult.resolveFinish === 'cancelled' || agentResult.resolveFinish === 'failed') {
+                            <p class="warning">Resultado parcial conservado; los conflictos restantes siguen disponibles para confirmar.</p>
+                          }
+                        </section>
+                      }
+                      @if (agentResult.removeOutcomes; as removeOutcomes) {
+                        @let removeSummary = outcomeSummary(removeOutcomes);
+                        <section class="mt-3 border-t border-border pt-3" aria-label="Resultados de eliminación">
+                          <h5 class="m-0 mb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                            Eliminación de archivos
+                            @if (agentResult.removeFinish) { · {{ activityFinishLabel(agentResult.removeFinish) }} }
+                          </h5>
+                          @if (agentResult.removeError) {
+                            <p class="error" role="alert">{{ agentResult.removeError }}</p>
+                          }
+                          <div class="mb-2 flex flex-wrap gap-2" aria-label="Resumen de eliminación">
+                            <span hlmBadge variant="secondary">Eliminados: {{ removeSummary.removed }}</span>
+                            <span hlmBadge variant="secondary">Errores: {{ removeSummary.errors }}</span>
+                          </div>
+                          @if (removeSummary.errors > 0) {
+                            <p class="warning">Los resultados con error ya no son válidos; repite la sincronización antes de volver a eliminar.</p>
+                          }
+                          @if (removeOutcomes.length > 0) {
+                            <ul class="m-0 flex list-none flex-col gap-2 p-0">
+                              @for (outcomeRow of removeOutcomes; track $index) {
+                                <li class="item-row">
+                                  <div class="mb-1 flex flex-wrap items-center gap-2">
+                                    <span class="agent-name">{{ outcomeRow.name }}</span>
+                                    <span hlmBadge variant="secondary">{{ outcomeActionLabel(outcomeRow.action) }} · {{ outcomeRow.ok ? 'correcto' : 'error' }}</span>
+                                  </div>
+                                  <p class="meta-text">{{ outcomeRow.detail }}</p>
+                                </li>
+                              }
+                            </ul>
+                          } @else {
+                            <p class="meta-text">Sin resultados de eliminación.</p>
+                          }
+                        </section>
                       }
                     }
-                  </select>
-                </div>
-              </div>
-              @for (entry of planRequests; track entry.id) {
-                @if (entry.id === 'skills' || entry.id === selectedPlanTarget()) {
-                  @let view = plans()[entry.id];
-                  <section class="border-t border-border pt-4">
-                    <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
-                      <h4 class="m-0 text-sm font-medium text-foreground">{{ entry.label }}</h4>
-                    </div>
-                    <div class="flex flex-col gap-3">
-                      @if (view.loading) {
-                        <p class="empty">Reading current plan…</p>
-                      }
-                      @if (view.error) {
-                        <p class="error" role="alert">{{ view.error }}</p>
-                      }
-                      @if (view.plan; as plan) {
-                        @if (view.error || view.loading) {
-                          <p class="warning">STALE — retained previous snapshot</p>
-                        }
-                        <p class="meta-text">
-                          Source checkout: <code>{{ plan.checkout_path }}</code>
-                        </p>
-                        <ul class="m-0 flex list-none flex-col gap-2 p-0">
-                          @for (row of plan.rows; track row.name) {
-                            <li class="item-row">
-                              <h4 class="m-0 mb-1 text-sm font-medium text-foreground">{{ row.name }} — {{ row.status }}</h4>
-                              @if (row.reason) {
-                                <p class="m-0 mb-1.5 text-xs text-muted-foreground">{{ row.reason }}</p>
-                              }
-                              <dl class="kv">
-                                <dt>Source</dt><dd><code>{{ row.source_path }}</code></dd>
-                                <dt>Destination</dt><dd><code>{{ row.target_path }}</code></dd>
-                                <dt>Source hash</dt><dd><code>{{ row.source_hash ?? '—' }}</code></dd>
-                                <dt>Destination hash</dt><dd><code>{{ row.target_hash ?? '—' }}</code></dd>
-                                <dt>Owned hash</dt><dd><code>{{ row.owned_hash ?? '—' }}</code></dd>
-                              </dl>
-                            </li>
-                          } @empty {
-                            <li class="text-xs text-muted-foreground">No plan rows in this snapshot.</li>
+                  } @else {
+                    @let skillResult = skillResultFor(destination);
+                    @if (skillResult) {
+                      @let skillRemovals = confirmableSkillRemovalsFor(skillResult);
+                      @let skillRemovalConfirmation = skillRemovalConfirmationFor(skillResult);
+                      <section class="mt-3" aria-label="Eliminaciones">
+                        <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+                          <h5 class="m-0 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Skills para eliminar ({{ skillRemovals.length }})</h5>
+                          @if (skillRemovals.length > 0) {
+                            <button
+                              type="button"
+                              hlmBtn
+                              variant="destructive"
+                              size="sm"
+                              class="danger"
+                              (click)="armAllSkillRemovals(skillResult)"
+                              [disabled]="removalActionsBlocked() || skillRemovalConfirm() !== null || removalConfirm() !== null"
+                              [attr.aria-describedby]="disabledReason('removal-arm') ? 'skill-removal-reason-' + destinationIndex : null"
+                              [attr.title]="disabledReason('removal-arm') || null"
+                            >Eliminar todos ({{ skillRemovals.length }})</button>
                           }
-                        </ul>
-                      } @else if (!view.loading && !view.error) {
-                        <p class="meta-text">Not loaded.</p>
+                        </div>
+                        <span class="sr-only" [attr.id]="'skill-removal-reason-' + destinationIndex">{{ disabledReason('removal-arm') }}</span>
+                        @if (skillRemovals.length === 0) {
+                          <p class="meta-text">No hay skills pendientes de eliminar.</p>
+                        } @else {
+                          <ul class="m-0 flex list-none flex-col gap-2 p-0">
+                            @for (removal of skillRemovals; track removal.name) {
+                              <li class="item-row">
+                                <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+                                  <span class="agent-name">{{ removal.name }}</span>
+                                  <button
+                                    type="button"
+                                    hlmBtn
+                                    variant="destructive"
+                                    size="sm"
+                                    class="danger"
+                                    (click)="armSkillRemoval(skillResult, removal)"
+                                    [disabled]="removalActionsBlocked() || skillRemovalConfirm() !== null || removalConfirm() !== null"
+                                    [attr.aria-describedby]="disabledReason('removal-arm') ? 'skill-removal-reason-' + destinationIndex : null"
+                                    [attr.title]="disabledReason('removal-arm') || null"
+                                  >Eliminar</button>
+                                </div>
+                              </li>
+                            }
+                          </ul>
+                        }
+                      </section>
+                      @if (skillRemovalConfirmation; as rc) {
+                        <div class="mt-3 rounded-md border border-destructive/40 p-3" role="alert" aria-label="Confirmación de eliminación de skills">
+                          <p class="m-0 mb-1 text-sm font-semibold text-foreground">
+                            Confirmar eliminación {{ rc.scope === 'all' ? 'de todas las skills' : 'de la skill' }}
+                          </p>
+                          <p class="m-0 mb-1 text-xs text-muted-foreground">
+                            Destino: <code>{{ rc.destination }}</code> — <code>{{ rc.destination_path }}</code> · Repositorio: <code>{{ rc.checkout_path }}</code>
+                          </p>
+                          <ul class="m-0 flex list-none flex-col gap-1 p-0 text-xs">
+                            @for (removal of rc.removals; track removal.name) {
+                              <li><code>{{ removal.name }}</code></li>
+                            }
+                          </ul>
+                          <p class="warning m-0 mt-2" role="alert">
+                            Se eliminarán las skills seleccionadas del destino.
+                          </p>
+                          <div class="mt-2 flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              hlmBtn
+                              variant="destructive"
+                              size="sm"
+                              class="danger"
+                              (click)="confirmSkillRemovalArmed()"
+                              [disabled]="removalActionsBlocked()"
+                              [attr.aria-describedby]="disabledReason('removal-confirm') ? 'skill-removal-confirm-reason-' + destinationIndex : null"
+                              [attr.title]="disabledReason('removal-confirm') || null"
+                            >Confirmar eliminación</button>
+                            <span class="sr-only" [attr.id]="'skill-removal-confirm-reason-' + destinationIndex">{{ disabledReason('removal-confirm') }}</span>
+                            <button type="button" hlmBtn variant="outline" size="sm" class="secondary" (click)="cancelSkillRemovalConfirm()">Cancelar</button>
+                          </div>
+                        </div>
                       }
-                    </div>
-                  </section>
+                      @if (skillResult.removeOutcomes; as removeOutcomes) {
+                        @let removeSummary = outcomeSummary(removeOutcomes);
+                        <section class="mt-3 border-t border-border pt-3" aria-label="Resultados de eliminación de skills">
+                          <h5 class="m-0 mb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                            Eliminación de skills
+                            @if (skillResult.removeFinish) { · {{ activityFinishLabel(skillResult.removeFinish) }} }
+                          </h5>
+                          @if (skillResult.removeError) {
+                            <p class="error" role="alert">{{ skillResult.removeError }}</p>
+                          }
+                          <div class="mb-2 flex flex-wrap gap-2" aria-label="Resumen de eliminación">
+                            <span hlmBadge variant="secondary">Eliminados: {{ removeSummary.removed }}</span>
+                            <span hlmBadge variant="secondary">Errores: {{ removeSummary.errors }}</span>
+                          </div>
+                          @if (removeSummary.errors > 0) {
+                            <p class="warning">Los resultados con error ya no son válidos; repite la sincronización antes de volver a eliminar.</p>
+                          }
+                          @if (removeOutcomes.length > 0) {
+                            <ul class="m-0 flex list-none flex-col gap-2 p-0">
+                              @for (outcomeRow of removeOutcomes; track $index) {
+                                <li class="item-row">
+                                  <div class="mb-1 flex flex-wrap items-center gap-2">
+                                    <span class="agent-name">{{ outcomeRow.name }}</span>
+                                    <span hlmBadge variant="secondary">{{ outcomeActionLabel(outcomeRow.action) }} · {{ outcomeRow.ok ? 'correcto' : 'error' }}</span>
+                                  </div>
+                                  <p class="meta-text">{{ outcomeRow.detail }}</p>
+                                </li>
+                              }
+                            </ul>
+                          } @else {
+                            <p class="meta-text">Sin resultados de eliminación.</p>
+                          }
+                        </section>
+                      }
+                    }
+                  }
+                </section>
+              </div>
+            </section>
+          }
+        </div>
+      </div>
+
+      <!-- ================================================
+           SKILLS view: unified catalog by name and state, with
+           individual one-click Sincronizar shortcuts.
+           ================================================ -->
+      <div class="view" [hidden]="activeView() !== 'skills'">
+        <div class="flex flex-col gap-4">
+          <section class="view-card gap-0 overflow-visible py-0" hlmCard size="sm">
+            <header
+              hlmCardHeader
+              class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div class="min-w-0">
+                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Skills</h3>
+              </div>
+              <div class="card-actions" hlmCardAction>
+                <button
+                  type="button"
+                  hlmBtn
+                  variant="outline"
+                  size="icon-sm"
+                  class="icon-action"
+                  (click)="refreshPlans()"
+                  [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || syncAllActive() || activePlansLoading()"
+                  [attr.aria-describedby]="disabledReason('refresh-plans') ? 'skills-refresh-reason' : null"
+                  [attr.title]="disabledReason('refresh-plans') || null"
+                  aria-label="Actualizar planes"
+                  data-tooltip="Actualizar planes"
+                >
+                  <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5" />
+                  </svg>
+                </button>
+                <span id="skills-refresh-reason" class="sr-only">{{ disabledReason('refresh-plans') }}</span>
+              </div>
+            </header>
+            <div hlmCardContent class="flex flex-col gap-3 px-4 py-4">
+              @if (skillDestinations().length === 0) {
+                <p class="empty">No hay destinos de skills configurados.</p>
+                <div class="card-actions">
+                  <button
+                    type="button"
+                    hlmBtn
+                    variant="outline"
+                    size="sm"
+                    (click)="setView('settings')"
+                  >Configurar destinos en Ajustes</button>
+                </div>
+              } @else if (skillCatalogNames().length === 0) {
+                @if (plansLoadingFor('skills')) {
+                  <p class="empty">Cargando skills…</p>
+                } @else if (skillPlanErrorMessage(); as err) {
+                  <p class="error" role="alert">{{ err }}</p>
+                } @else {
+                  <p class="meta-text">No hay skills para sincronizar.</p>
                 }
+              } @else {
+                <div class="agents-toolbar view-toolbar">
+                  <p class="agents-count m-0" role="status">{{ skillCatalogNames().length }} skill(s)</p>
+                </div>
+                <ul class="agents" id="skills-list" aria-label="Skills">
+                  @for (skill of skillCatalogNames(); track skill) {
+                    @let state = skillSyncStateForName(skill);
+                    @let skillIndex = $index;
+                    <li class="agent-row">
+                      <div class="agent-head">
+                        <div class="agent-head-text">
+                          <span class="agent-name" [title]="skill">{{ skill }}</span>
+                          <span
+                            class="agent-sync-badge"
+                            hlmBadge
+                            variant="secondary"
+                            [attr.data-state]="state.tone"
+                            [title]="skillSyncTitle(skill)"
+                          >{{ state.label }}</span>
+                        </div>
+                        <div class="agent-actions">
+                          @if (skillDestinations().length === 1) {
+                            <button
+                              type="button"
+                              hlmBtn
+                              variant="outline"
+                              size="sm"
+                              class="secondary agent-sync-button"
+                              (click)="startSyncSkill(skill)"
+                              [disabled]="skillsSyncBlocked() || skillRowSyncBlocked(skillDestinations()[0], skill)"
+                              [attr.aria-label]="'Sincronizar ' + skill"
+                              [attr.aria-describedby]="disabledReason('skill-sync', skillDestinations()[0], skill) ? 'skill-sync-reason-' + skillIndex : null"
+                              [attr.title]="disabledReason('skill-sync', skillDestinations()[0], skill) || null"
+                            >Sincronizar</button>
+                            <span class="sr-only" [attr.id]="'skill-sync-reason-' + skillIndex">{{ disabledReason('skill-sync', skillDestinations()[0], skill) }}</span>
+                          } @else if (skillDestinations().length > 1) {
+                            <details class="agent-menu agent-sync-menu">
+                              <summary
+                                class="agent-menu-trigger"
+                                [attr.aria-label]="'Elegir destino para sincronizar ' + skill"
+                                data-tooltip="Sincronizar"
+                              >
+                                <span>Sincronizar</span>
+                              </summary>
+                              <div class="agent-menu-items" role="menu">
+                                @for (destination of skillDestinations(); track destination.name + '|' + destination.path) {
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    (click)="closeAgentMenu($event); startSyncSkill(skill, destination)"
+                                    [disabled]="skillsSyncBlocked() || skillRowSyncBlocked(destination, skill)"
+                                    [attr.aria-label]="'Sincronizar ' + skill + ' en ' + destination.name"
+                                    [attr.title]="disabledReason('skill-sync', destination, skill) || null"
+                                  >Sincronizar en {{ destination.name }}</button>
+                                }
+                              </div>
+                            </details>
+                          }
+                        </div>
+                      </div>
+                      <div class="agent-description">{{ skillSyncTitle(skill) }}</div>
+                    </li>
+                  }
+                </ul>
               }
             </div>
           </section>
@@ -507,53 +1274,10 @@
               class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
             >
               <div class="min-w-0">
-                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Install tool</h3>
+                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Tool catalog inventory</h3>
                 <p class="m-0 mt-0.5 text-xs leading-snug text-muted-foreground">
                   Only the selected catalog entry is installed; cancel is cooperative.
                 </p>
-              </div>
-              <div class="card-actions" hlmCardAction>
-                <button
-                  type="button"
-                  hlmBtn
-                  size="sm"
-                  class="gap-1.5"
-                  (click)="startInstallTool()"
-                  [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null || !selectedToolId()"
-                >
-                  <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z" />
-                    <path d="M12 12v9M4 7.5l8 4.5 8-4.5" />
-                  </svg>
-                  @if (toolConfirmArmed() === selectedToolId() && selectedToolId()) { Confirm: Install } @else { Install }
-                </button>
-              </div>
-            </header>
-            <div hlmCardContent class="flex flex-col gap-3 px-4 py-4">
-              <div class="flex min-w-0 flex-col gap-1">
-                <label for="tool-picker" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Tool</label>
-                <select
-                  id="tool-picker"
-                  class="h-9 w-full min-w-0 rounded-md border border-input bg-input/30 px-2.5 font-sans text-sm text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
-                  [value]="selectedToolId()"
-                  (change)="onToolSelected($any($event.target).value)"
-                  [disabled]="!mutationsEnabled() || startPending()"
-                >
-                  @for (t of toolCatalog(); track t.tool_id) {
-                    <option [value]="t.tool_id">{{ t.display }} — {{ t.status }}</option>
-                  }
-                </select>
-              </div>
-            </div>
-          </section>
-
-          <section class="view-card gap-0 overflow-visible py-0" hlmCard size="sm">
-            <header
-              hlmCardHeader
-              class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
-            >
-              <div class="min-w-0">
-                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Tool catalog inventory</h3>
               </div>
             </header>
             <div hlmCardContent class="flex flex-col gap-3 px-4 py-4">
@@ -567,16 +1291,34 @@
                         <th class="border-b border-border bg-muted/50 px-3 py-2 text-left text-[0.7rem] font-semibold uppercase tracking-wide text-muted-foreground md:min-w-[6rem]">status</th>
                         <th class="border-b border-border bg-muted/50 px-3 py-2 text-left text-[0.7rem] font-semibold uppercase tracking-wide text-muted-foreground md:min-w-[6rem]">detail</th>
                         <th class="border-b border-border bg-muted/50 px-3 py-2 text-left text-[0.7rem] font-semibold uppercase tracking-wide text-muted-foreground md:min-w-[9rem]">destination</th>
+                        <th class="border-b border-border bg-muted/50 px-3 py-2 text-left text-[0.7rem] font-semibold uppercase tracking-wide text-muted-foreground md:min-w-[8rem]">action</th>
                       </tr>
                     </thead>
                     <tbody class="max-md:flex max-md:flex-col max-md:gap-2">
                       @for (t of toolCatalog(); track t.tool_id) {
-                        <tr class="tool-row border-b border-border last:border-b-0 hover:bg-muted/30 max-md:block max-md:rounded-lg max-md:border max-md:border-border max-md:bg-background max-md:p-3 max-md:last:border" [class.bg-muted]="t.tool_id === selectedToolId()">
+                        <tr class="tool-row border-b border-border last:border-b-0 hover:bg-muted/30 max-md:block max-md:rounded-lg max-md:border max-md:border-border max-md:bg-background max-md:p-3 max-md:last:border">
                           <td data-label="id" class="tool-cell px-3 py-2 align-top [overflow-wrap:anywhere] md:min-w-[7rem] md:whitespace-nowrap max-md:grid max-md:grid-cols-[5.5rem_minmax(0,1fr)] max-md:items-baseline max-md:gap-x-3 max-md:border-0 max-md:px-0 max-md:py-1"><code class="font-mono text-[0.78rem] text-accent">{{ t.tool_id }}</code></td>
                           <td data-label="name" class="tool-cell px-3 py-2 align-top [overflow-wrap:anywhere] md:min-w-[9rem] max-md:grid max-md:grid-cols-[5.5rem_minmax(0,1fr)] max-md:items-baseline max-md:gap-x-3 max-md:border-0 max-md:px-0 max-md:py-1">{{ t.display }}</td>
                           <td data-label="status" class="tool-cell px-3 py-2 align-top [overflow-wrap:anywhere] md:min-w-[6rem] max-md:grid max-md:grid-cols-[5.5rem_minmax(0,1fr)] max-md:items-baseline max-md:gap-x-3 max-md:border-0 max-md:px-0 max-md:py-1">{{ t.status }}</td>
                           <td data-label="detail" class="tool-cell px-3 py-2 align-top [overflow-wrap:anywhere] md:min-w-[6rem] max-md:grid max-md:grid-cols-[5.5rem_minmax(0,1fr)] max-md:items-baseline max-md:gap-x-3 max-md:border-0 max-md:px-0 max-md:py-1">{{ t.detail }}</td>
                           <td data-label="destination" class="tool-cell px-3 py-2 align-top [overflow-wrap:anywhere] md:min-w-[9rem] max-md:grid max-md:grid-cols-[5.5rem_minmax(0,1fr)] max-md:items-baseline max-md:gap-x-3 max-md:border-0 max-md:px-0 max-md:py-1"><code class="font-mono text-[0.78rem] text-accent">{{ t.destination }}</code></td>
+                          <td data-label="action" class="tool-cell px-3 py-2 align-top md:min-w-[8rem] max-md:grid max-md:grid-cols-[5.5rem_minmax(0,1fr)] max-md:items-center max-md:gap-x-3 max-md:border-0 max-md:px-0 max-md:py-1">
+                            <button
+                              type="button"
+                              hlmBtn
+                              size="sm"
+                              class="gap-1.5 max-md:w-full"
+                              (click)="startInstallTool(t.tool_id)"
+                              [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editing() !== null || !t.tool_id"
+                              [attr.aria-label]="toolConfirmArmed() === t.tool_id ? 'Confirmar instalación de ' + t.display : 'Instalar ' + t.display"
+                            >
+                              <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z" />
+                                <path d="M12 12v9M4 7.5l8 4.5 8-4.5" />
+                              </svg>
+                              @if (toolConfirmArmed() === t.tool_id) { Confirmar instalación } @else { Instalar }
+                            </button>
+                          </td>
                         </tr>
                       }
                     </tbody>
@@ -716,13 +1458,26 @@
            ================================================ -->
       <div class="view" [hidden]="activeView() !== 'settings'">
         <div class="flex flex-col gap-4">
+          @if (settingsError()) {
+            <p class="error" role="alert">No se pudo cargar la configuración. Reintenta.</p>
+          } @else if (settings(); as s) {
+            @if (s.status.kind === 'error') {
+              <p class="error" role="alert">No se pudo leer la configuración local. Revisa el acceso al archivo de ajustes o vuelve a intentar.</p>
+            } @else if (s.status.kind === 'stale') {
+              <p class="warning" role="alert">La ruta del repositorio guardada necesita revisión. Corrígela y guarda.</p>
+            }
+          }
+
           <section class="view-card gap-0 overflow-visible py-0" hlmCard size="sm">
             <header
               hlmCardHeader
               class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
             >
               <div class="min-w-0">
-                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Library status</h3>
+                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Repositorio de agentes</h3>
+                <p class="m-0 mt-0.5 text-xs leading-snug text-muted-foreground">
+                  Ruta absoluta a la carpeta que contiene <code>agents/</code>.
+                </p>
               </div>
               <div class="card-actions" hlmCardAction>
                 <button
@@ -732,29 +1487,74 @@
                   size="icon-sm"
                   class="icon-action"
                   (click)="refreshSettings()"
-                  [disabled]="busy() || !mutationsEnabled()"
-                  aria-label="Refresh library status"
-                  data-tooltip="Refresh library status"
+                  [disabled]="busy() || destinationSaving() || skillDestinationSaving() || !mutationsEnabled()"
+                  [attr.aria-describedby]="disabledReason('refresh') ? 'settings-refresh-reason' : null"
+                  [attr.title]="disabledReason('refresh') || null"
+                  aria-label="Actualizar estado"
+                  data-tooltip="Actualizar estado"
                 >
                   <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5" />
                   </svg>
                 </button>
+                <button
+                  type="button"
+                  hlmBtn
+                  size="sm"
+                  (click)="saveCheckout()"
+                  [disabled]="!mutationsEnabled() || busy() || saving() || destinationSaving() || skillDestinationSaving() || checkoutDirectoryPickerLoading() || startPending() || editing() !== null"
+                  [attr.aria-describedby]="disabledReason('save-checkout') ? 'save-checkout-reason' : null"
+                  [attr.title]="disabledReason('save-checkout') || null"
+                >
+                  @if (saving()) { Guardando… } @else { Guardar }
+                </button>
+                <span id="settings-refresh-reason" class="sr-only">{{ disabledReason('refresh') }}</span>
+                <span id="save-checkout-reason" class="sr-only">{{ disabledReason('save-checkout') }}</span>
               </div>
             </header>
             <div hlmCardContent class="flex flex-col gap-3 px-4 py-4">
-              @if (settingsError(); as err) {
-                <p class="error" role="alert">{{ err }}</p>
-              } @else if (settings(); as s) {
-                <p class="m-0 text-sm font-medium text-foreground">{{ settingsLabel() }}</p>
-                <dl class="kv">
-                  @for (row of settingsDetails(); track row[0]) {
-                    <dt>{{ row[0] }}</dt>
-                    <dd>{{ row[1] }}</dd>
-                  }
-                </dl>
-              } @else {
-                <p class="empty">No settings loaded yet.</p>
+              <div class="flex flex-col gap-1">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <label for="checkout-path" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Ruta absoluta</label>
+                  <span
+                    class="state-badge"
+                    [attr.data-state]="checkoutDirectoryKind()"
+                    [title]="checkoutDirectoryTitle()"
+                  >{{ checkoutDirectoryLabel() }}</span>
+                </div>
+                <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <input
+                    id="checkout-path"
+                    hlmInput
+                    type="text"
+                    class="w-full min-w-0 flex-1"
+                    [value]="checkoutPath()"
+                    (input)="onCheckoutPathInput($any($event.target).value)"
+                    [disabled]="saving() || checkoutDirectoryPickerLoading() || !mutationsEnabled()"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label="Ruta del repositorio de agentes (absoluta)"
+                  />
+                  <button
+                    type="button"
+                    hlmBtn
+                    variant="outline"
+                    size="sm"
+                    (click)="openCheckoutDirectoryPicker()"
+                    [disabled]="saving() || busy() || checkoutDirectoryPickerLoading() || !mutationsEnabled()"
+                    [attr.aria-busy]="checkoutDirectoryPickerLoading()"
+                    [attr.aria-describedby]="disabledReason('checkout-browse') ? 'checkout-browse-reason' : null"
+                    [attr.title]="disabledReason('checkout-browse') || null"
+                    aria-label="Explorar ruta del repositorio"
+                  >Explorar</button>
+                  <span id="checkout-browse-reason" class="sr-only">{{ disabledReason('checkout-browse') }}</span>
+                </div>
+                @if (checkoutDirectoryPickerError(); as err) {
+                  <p class="error" role="alert">{{ err }}</p>
+                }
+              </div>
+              @if (saveError(); as err) {
+                <p class="m-0 whitespace-pre-wrap font-mono text-xs text-danger" role="alert">{{ err }}</p>
               }
             </div>
           </section>
@@ -765,38 +1565,345 @@
               class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
             >
               <div class="min-w-0">
-                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Checkout path</h3>
-              </div>
-              <div class="card-actions" hlmCardAction>
-                <button
-                  type="button"
-                  hlmBtn
-                  size="sm"
-                  (click)="saveCheckout()"
-                  [disabled]="!mutationsEnabled() || busy() || startPending() || editing() !== null"
-                >
-                  @if (saving()) { Saving… } @else { Save }
-                </button>
+                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Destinos de Agentes</h3>
+                <p class="m-0 mt-0.5 text-xs leading-snug text-muted-foreground">
+                  Carpetas de agentes con nombre. Agregar, editar o quitar solo cambia la configuración: no mueve ni borra archivos ni el historial de propiedad.
+                </p>
               </div>
             </header>
             <div hlmCardContent class="flex flex-col gap-3 px-4 py-4">
-              <div class="flex flex-col gap-1">
-                <label for="checkout-path" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Checkout path (absolute)</label>
+              @if (destinations().length === 0) {
+                <p class="empty">No hay destinos de agentes configurados. Agrega un nombre y un directorio absoluto para habilitar la sincronización de agentes.</p>
+              } @else {
+                <ul class="m-0 flex list-none flex-col gap-2 p-0" aria-label="Lista de destinos de agentes">
+                  @for (destination of destinations(); track $index) {
+                    <li class="item-row">
+                      <div class="mb-1 flex flex-wrap items-center gap-2">
+                        <span class="agent-name">{{ destination.name }}</span>
+                        <span
+                          class="state-badge"
+                          [attr.data-state]="destinationDirectoryKind(destination)"
+                          [title]="destinationDirectoryTitle(destination)"
+                        >{{ destinationDirectoryLabel(destination) }}</span>
+                        <button
+                          type="button"
+                          hlmBtn
+                          variant="outline"
+                          size="sm"
+                          (click)="startEditDestination(destination)"
+                          [disabled]="!mutationsEnabled() || busy() || destinationSaving() || skillDestinationSaving() || directoryPickerLoading() || startPending() || activeJob() || isDestinationEditing()"
+                          [attr.aria-describedby]="disabledReason('destination-edit') ? 'destination-edit-reason-' + $index : null"
+                          [attr.title]="disabledReason('destination-edit') || null"
+                        >Editar</button>
+                        <button
+                          type="button"
+                          hlmBtn
+                          variant="outline"
+                          size="sm"
+                          (click)="removeDestination(destination.name, destination.path)"
+                          [disabled]="!mutationsEnabled() || busy() || destinationSaving() || skillDestinationSaving() || startPending() || activeJob() || isDestinationEditing()"
+                          [attr.aria-describedby]="disabledReason('destination-row') ? 'destination-remove-reason-' + $index : null"
+                          [attr.title]="disabledReason('destination-row') || null"
+                        >Quitar</button>
+                        <span class="sr-only" [attr.id]="'destination-edit-reason-' + $index">{{ disabledReason('destination-edit') }}</span>
+                        <span class="sr-only" [attr.id]="'destination-remove-reason-' + $index">{{ disabledReason('destination-row') }}</span>
+                      </div>
+                      <code class="text-xs">{{ destination.path }}</code>
+                      @if (destination.validation_error; as err) {
+                        <p class="error" role="alert">{{ err }}</p>
+                      }
+                    </li>
+                  }
+                </ul>
+              }
+
+              @if (visibleDestinationSuggestions().length > 0) {
+                <div class="flex flex-col gap-1">
+                  <p class="meta-text m-0">
+                    Sugerencias detectadas (opcionales; solo se registran al usarlas y guardar):
+                  </p>
+                  <ul class="m-0 flex list-none flex-col gap-2 p-0" aria-label="Sugerencias de destinos">
+                    @for (suggestion of visibleDestinationSuggestions(); track suggestion.tool) {
+                      <li class="item-row suggestion-row">
+                        <div class="flex flex-wrap items-center gap-2">
+                          <span class="tool-icon" aria-hidden="true">
+                            @if (suggestion.tool === 'opencode') {
+                              <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                                <rect x="3" y="5" width="18" height="14" rx="2" />
+                                <path d="M7 10l2.5 2L7 14M12.5 14H17" />
+                              </svg>
+                            } @else {
+                              <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M12 3l7 4v10l-7 4-7-4V7l7-4Z" />
+                                <path d="M9.5 11.5l2.5 1.5-2.5 1.5" />
+                              </svg>
+                            }
+                          </span>
+                          <span class="agent-name">{{ suggestion.label }}</span>
+                          <span
+                            class="state-badge"
+                            [attr.data-state]="directoryStateKind(suggestion.directory_state)"
+                            [title]="directoryStateReason(suggestion.directory_state)"
+                          >{{ directoryStateLabel(suggestion.directory_state) }}</span>
+                          <code class="text-xs">{{ suggestion.path }}</code>
+                          <button
+                            type="button"
+                            hlmBtn
+                            variant="outline"
+                            size="sm"
+                            (click)="useDestinationSuggestion(suggestion)"
+                            [disabled]="!mutationsEnabled() || busy() || destinationSaving() || skillDestinationSaving() || directoryPickerLoading() || startPending() || activeJob()"
+                            [attr.aria-describedby]="disabledReason('destination-use') ? 'destination-use-reason-' + $index : null"
+                            [attr.title]="disabledReason('destination-use') || null"
+                          >Usar esta ruta</button>
+                          <span class="sr-only" [attr.id]="'destination-use-reason-' + $index">{{ disabledReason('destination-use') }}</span>
+                        </div>
+                      </li>
+                    }
+                  </ul>
+                </div>
+              }
+
+              <div class="flex flex-col gap-2">
+                <h4 class="m-0 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                  @if (isDestinationEditing()) { Editar destino de agentes } @else { Agregar destino de agentes }
+                </h4>
+                <label for="destination-name" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Nombre del destino</label>
                 <input
-                  id="checkout-path"
+                  id="destination-name"
                   hlmInput
                   type="text"
                   class="w-full"
-                  [value]="checkoutPath()"
-                  (input)="onCheckoutPathInput($any($event.target).value)"
-                  [disabled]="saving() || !mutationsEnabled()"
+                  [value]="destinationNameInput()"
+                  (input)="onDestinationNameInput($any($event.target).value)"
+                  [disabled]="destinationSaving() || !mutationsEnabled()"
                   autocomplete="off"
                   spellcheck="false"
-                  aria-label="Configured checkout path (absolute)"
+                  aria-label="Nombre del destino de agentes"
                 />
+                <label for="destination-path" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Directorio absoluto</label>
+                <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <input
+                    id="destination-path"
+                    hlmInput
+                    type="text"
+                    class="w-full min-w-0 flex-1"
+                    [value]="destinationPathInput()"
+                    (input)="onDestinationPathInput($any($event.target).value)"
+                    [disabled]="destinationSaving() || directoryPickerLoading() || !mutationsEnabled()"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label="Directorio absoluto del destino de agentes"
+                  />
+                  <button
+                    type="button"
+                    hlmBtn
+                    variant="outline"
+                    size="sm"
+                    (click)="openDestinationDirectoryPicker()"
+                    [disabled]="destinationSaving() || directoryPickerLoading() || !mutationsEnabled()"
+                    [attr.aria-busy]="directoryPickerLoading()"
+                    [attr.aria-describedby]="disabledReason('destination-browse') ? 'destination-browse-reason' : null"
+                    [attr.title]="disabledReason('destination-browse') || null"
+                    aria-label="Explorar directorio del destino de agentes"
+                  >Explorar</button>
+                  <span id="destination-browse-reason" class="sr-only">{{ disabledReason('destination-browse') }}</span>
+                </div>
+                @if (directoryPickerError(); as err) {
+                  <p class="error" role="alert">{{ err }}</p>
+                }
+                <div class="card-actions">
+                  @if (isDestinationEditing()) {
+                    <button
+                      type="button"
+                      hlmBtn
+                      size="sm"
+                      (click)="updateDestination()"
+                      [disabled]="!mutationsEnabled() || busy() || destinationSaving() || skillDestinationSaving() || directoryPickerLoading() || startPending() || activeJob() || destinationNameInput().trim().length === 0 || destinationPathInput().trim().length === 0"
+                      [attr.aria-describedby]="disabledReason('destination-save') ? 'destination-save-reason' : null"
+                      [attr.title]="disabledReason('destination-save') || null"
+                    >@if (destinationSaving()) { Guardando… } @else { Guardar cambios }</button>
+                    <button
+                      type="button"
+                      hlmBtn
+                      variant="outline"
+                      size="sm"
+                      (click)="cancelEditDestination()"
+                      [disabled]="destinationSaving()"
+                      [attr.aria-describedby]="disabledReason('destination-cancel') ? 'destination-cancel-reason' : null"
+                      [attr.title]="disabledReason('destination-cancel') || null"
+                    >Cancelar</button>
+                    <span id="destination-cancel-reason" class="sr-only">{{ disabledReason('destination-cancel') }}</span>
+                  } @else {
+                    <button
+                      type="button"
+                      hlmBtn
+                      size="sm"
+                      (click)="addDestination()"
+                      [disabled]="!mutationsEnabled() || busy() || destinationSaving() || skillDestinationSaving() || directoryPickerLoading() || startPending() || activeJob() || destinationNameInput().trim().length === 0 || destinationPathInput().trim().length === 0"
+                      [attr.aria-describedby]="disabledReason('destination-save') ? 'destination-save-reason' : null"
+                      [attr.title]="disabledReason('destination-save') || null"
+                    >@if (destinationSaving()) { Guardando… } @else { Agregar destino de agentes }</button>
+                  }
+                  <span id="destination-save-reason" class="sr-only">{{ disabledReason('destination-save') }}</span>
+                </div>
               </div>
-              @if (saveError(); as err) {
-                <p class="m-0 whitespace-pre-wrap font-mono text-xs text-danger" role="alert">{{ err }}</p>
+              @if (destinationError(); as err) {
+                <p class="error" role="alert">{{ err }}</p>
+              }
+              @if (destinationMessage(); as message) {
+                <p class="meta-text" role="status" aria-live="polite">{{ message }}</p>
+              }
+            </div>
+          </section>
+
+          <section class="view-card gap-0 overflow-visible py-0" hlmCard size="sm">
+            <header
+              hlmCardHeader
+              class="flex flex-col gap-3 border-b border-border px-4 pb-4 pt-3 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div class="min-w-0">
+                <h3 hlmCardTitle class="text-sm font-semibold text-foreground">Destinos de Skills</h3>
+                <p class="m-0 mt-0.5 text-xs leading-snug text-muted-foreground">
+                  Carpetas de skills con nombre. Agregar, editar o quitar solo cambia la configuración: no mueve ni borra archivos ni el historial de propiedad.
+                </p>
+              </div>
+            </header>
+            <div hlmCardContent class="flex flex-col gap-3 px-4 py-4">
+              @if (skillDestinations().length === 0) {
+                <p class="empty">No hay destinos de skills configurados. Agrega un nombre y un directorio absoluto para habilitar la instalación de skills.</p>
+              } @else {
+                <ul class="m-0 flex list-none flex-col gap-2 p-0" aria-label="Lista de destinos de skills">
+                  @for (destination of skillDestinations(); track $index) {
+                    <li class="item-row">
+                      <div class="mb-1 flex flex-wrap items-center gap-2">
+                        <span class="agent-name">{{ destination.name }}</span>
+                        <span
+                          class="state-badge"
+                          [attr.data-state]="destinationDirectoryKind(destination)"
+                          [title]="destinationDirectoryTitle(destination)"
+                        >{{ destinationDirectoryLabel(destination) }}</span>
+                        <button
+                          type="button"
+                          hlmBtn
+                          variant="outline"
+                          size="sm"
+                          (click)="startEditSkillDestination(destination)"
+                          [disabled]="!mutationsEnabled() || busy() || skillDestinationSaving() || destinationSaving() || skillDirectoryPickerLoading() || startPending() || activeJob() || isSkillDestinationEditing()"
+                          [attr.aria-describedby]="disabledReason('skill-destination-edit') ? 'skill-destination-edit-reason-' + $index : null"
+                          [attr.title]="disabledReason('skill-destination-edit') || null"
+                        >Editar</button>
+                        <button
+                          type="button"
+                          hlmBtn
+                          variant="outline"
+                          size="sm"
+                          (click)="removeSkillDestination(destination.name, destination.path)"
+                          [disabled]="!mutationsEnabled() || busy() || skillDestinationSaving() || destinationSaving() || startPending() || activeJob() || isSkillDestinationEditing()"
+                          [attr.aria-describedby]="disabledReason('skill-destination-row') ? 'skill-destination-remove-reason-' + $index : null"
+                          [attr.title]="disabledReason('skill-destination-row') || null"
+                        >Quitar</button>
+                        <span class="sr-only" [attr.id]="'skill-destination-edit-reason-' + $index">{{ disabledReason('skill-destination-edit') }}</span>
+                        <span class="sr-only" [attr.id]="'skill-destination-remove-reason-' + $index">{{ disabledReason('skill-destination-row') }}</span>
+                      </div>
+                      <code class="text-xs">{{ destination.path }}</code>
+                      @if (destination.validation_error; as err) {
+                        <p class="error" role="alert">{{ err }}</p>
+                      }
+                    </li>
+                  }
+                </ul>
+              }
+
+              <div class="flex flex-col gap-2">
+                <h4 class="m-0 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                  @if (isSkillDestinationEditing()) { Editar destino de skills } @else { Agregar destino de skills }
+                </h4>
+                <label for="skill-destination-name" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Nombre del destino</label>
+                <input
+                  id="skill-destination-name"
+                  hlmInput
+                  type="text"
+                  class="w-full"
+                  [value]="skillDestinationNameInput()"
+                  (input)="onSkillDestinationNameInput($any($event.target).value)"
+                  [disabled]="skillDestinationSaving() || !mutationsEnabled()"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="Nombre del destino de skills"
+                />
+                <label for="skill-destination-path" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Directorio absoluto</label>
+                <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <input
+                    id="skill-destination-path"
+                    hlmInput
+                    type="text"
+                    class="w-full min-w-0 flex-1"
+                    [value]="skillDestinationPathInput()"
+                    (input)="onSkillDestinationPathInput($any($event.target).value)"
+                    [disabled]="skillDestinationSaving() || skillDirectoryPickerLoading() || !mutationsEnabled()"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label="Directorio absoluto del destino de skills"
+                  />
+                  <button
+                    type="button"
+                    hlmBtn
+                    variant="outline"
+                    size="sm"
+                    (click)="openSkillDestinationDirectoryPicker()"
+                    [disabled]="skillDestinationSaving() || skillDirectoryPickerLoading() || !mutationsEnabled()"
+                    [attr.aria-busy]="skillDirectoryPickerLoading()"
+                    [attr.aria-describedby]="disabledReason('skill-destination-browse') ? 'skill-destination-browse-reason' : null"
+                    [attr.title]="disabledReason('skill-destination-browse') || null"
+                    aria-label="Explorar directorio del destino de skills"
+                  >Explorar</button>
+                  <span id="skill-destination-browse-reason" class="sr-only">{{ disabledReason('skill-destination-browse') }}</span>
+                </div>
+                @if (skillDirectoryPickerError(); as err) {
+                  <p class="error" role="alert">{{ err }}</p>
+                }
+                <div class="card-actions">
+                  @if (isSkillDestinationEditing()) {
+                    <button
+                      type="button"
+                      hlmBtn
+                      size="sm"
+                      (click)="updateSkillDestination()"
+                      [disabled]="!mutationsEnabled() || busy() || skillDestinationSaving() || destinationSaving() || skillDirectoryPickerLoading() || startPending() || activeJob() || skillDestinationNameInput().trim().length === 0 || skillDestinationPathInput().trim().length === 0"
+                      [attr.aria-describedby]="disabledReason('skill-destination-save') ? 'skill-destination-save-reason' : null"
+                      [attr.title]="disabledReason('skill-destination-save') || null"
+                    >@if (skillDestinationSaving()) { Guardando… } @else { Guardar cambios }</button>
+                    <button
+                      type="button"
+                      hlmBtn
+                      variant="outline"
+                      size="sm"
+                      (click)="cancelEditSkillDestination()"
+                      [disabled]="skillDestinationSaving()"
+                      [attr.aria-describedby]="disabledReason('skill-destination-cancel') ? 'skill-destination-cancel-reason' : null"
+                      [attr.title]="disabledReason('skill-destination-cancel') || null"
+                    >Cancelar</button>
+                    <span id="skill-destination-cancel-reason" class="sr-only">{{ disabledReason('skill-destination-cancel') }}</span>
+                  } @else {
+                    <button
+                      type="button"
+                      hlmBtn
+                      size="sm"
+                      (click)="addSkillDestination()"
+                      [disabled]="!mutationsEnabled() || busy() || skillDestinationSaving() || destinationSaving() || skillDirectoryPickerLoading() || startPending() || activeJob() || skillDestinationNameInput().trim().length === 0 || skillDestinationPathInput().trim().length === 0"
+                      [attr.aria-describedby]="disabledReason('skill-destination-save') ? 'skill-destination-save-reason' : null"
+                      [attr.title]="disabledReason('skill-destination-save') || null"
+                    >@if (skillDestinationSaving()) { Guardando… } @else { Agregar destino de skills }</button>
+                  }
+                  <span id="skill-destination-save-reason" class="sr-only">{{ disabledReason('skill-destination-save') }}</span>
+                </div>
+              </div>
+              @if (skillDestinationError(); as err) {
+                <p class="error" role="alert">{{ err }}</p>
+              }
+              @if (skillDestinationMessage(); as message) {
+                <p class="meta-text" role="status" aria-live="polite">{{ message }}</p>
               }
             </div>
           </section>
@@ -865,7 +1972,7 @@
               {{ editorTitle() }}
               <span class="meta">{{ d.name }}</span>
               @if (isEditDirty()) {
-                <span class="meta editor-dirty">● unsaved</span>
+                <span class="meta editor-dirty">{{ editorDirtyLabel() }}</span>
               }
             </h3>
             <div class="card-actions">
@@ -878,8 +1985,10 @@
                   class="danger"
                   (click)="cancelActiveJob()"
                   [disabled]="cancelInflight() || !isJobRunning() || !streamHealthy() || reloadRequired() !== null"
-                  [title]="'Cancelar operación en curso: ' + jobLabel()"
+                  [attr.aria-describedby]="disabledReason('cancel-job') ? 'editor-cancel-job-reason' : null"
+                  [attr.title]="disabledReason('cancel-job') || ('Cancelar operación en curso: ' + jobLabel())"
                 >Cancelar</button>
+                <span id="editor-cancel-job-reason" class="sr-only">{{ disabledReason('cancel-job') }}</span>
               }
               <button
                 type="button"
@@ -889,9 +1998,10 @@
                 class="editor-close"
                 (click)="discardEditor()"
                 [disabled]="!mutationsEnabled() || busy() || editSaving() || startPending() || activeJob()"
-                aria-label="Close editor"
-                title="Close editor"
-                data-tooltip="Close editor"
+                [attr.aria-describedby]="disabledReason('editor-action') ? 'editor-action-reason' : null"
+                title="Cerrar editor"
+                aria-label="Cerrar editor"
+                data-tooltip="Cerrar editor"
                 data-tooltip-placement="left"
               >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -904,7 +2014,7 @@
             <div class="editor-layout">
               <div class="editor-main">
                 <div class="row flex flex-col gap-1.5">
-                  <label for="edit-agent-name" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">name</label>
+                  <label for="edit-agent-name" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Nombre</label>
                   <input
                     id="edit-agent-name"
                     hlmInput
@@ -918,7 +2028,7 @@
                 </div>
 
                 <div class="row flex flex-col gap-1.5">
-                  <label for="edit-agent-description" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">description</label>
+                  <label for="edit-agent-description" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Descripción</label>
                   <textarea
                     id="edit-agent-description"
                     rows="3"
@@ -931,7 +2041,7 @@
                 </div>
 
                 <div class="row flex flex-col gap-1.5">
-                  <label for="edit-agent-mode" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">mode</label>
+                  <label for="edit-agent-mode" class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Modo</label>
                   <select
                     id="edit-agent-mode"
                     class="h-9 w-full rounded-md border border-input bg-input/30 px-2.5 font-sans text-sm text-foreground shadow-xs outline-none transition-[color,box-shadow] focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
@@ -939,14 +2049,14 @@
                     (change)="onEditMode($any($event.target).value)"
                     [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
                   >
-                    <option value="subagent">subagent</option>
-                    <option value="primary">primary</option>
-                    <option value="all">all</option>
+                    <option value="subagent">Subagente</option>
+                    <option value="primary">Principal</option>
+                    <option value="all">Todos</option>
                   </select>
                 </div>
 
                 <div class="row prompt-row">
-                  <label for="edit-agent-prompt" class="text-xs font-semibold uppercase tracking-wide text-foreground">prompt</label>
+                  <label for="edit-agent-prompt" class="text-xs font-semibold uppercase tracking-wide text-foreground">Instrucciones</label>
                   <textarea
                     id="edit-agent-prompt"
                     rows="10"
@@ -959,9 +2069,9 @@
                 </div>
               </div>
 
-              <aside class="editor-sidebar" aria-label="Configuration">
+              <aside class="editor-sidebar" aria-label="Configuración">
                 <div class="row model-row">
-                  <label id="edit-agent-model-chain-label">models</label>
+                  <label id="edit-agent-model-chain-label">Modelos</label>
                   <div class="model-controls">
                     <ul
                       id="edit-agent-model-chain"
@@ -981,8 +2091,8 @@
                             class="model-chain-handle"
                             cdkDragHandle
                             tabindex="0"
-                            aria-label="Drag to reorder"
-                            data-tooltip="Drag to reorder"
+                            aria-label="Arrastrar para reordenar"
+                            data-tooltip="Arrastrar para reordenar"
                             data-tooltip-placement="right"
                           >
                             <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -995,9 +2105,9 @@
                             </svg>
                           </span>
                           <div class="model-chain-main">
-                            <span class="model-chain-role">{{ i === 0 ? 'Primary' : 'Fallback ' + i }}</span>
+                            <span class="model-chain-role">{{ i === 0 ? 'Principal' : 'Respaldo ' + i }}</span>
                             @if (entry === null) {
-                              <code class="model-chain-value">Inherit default model</code>
+                              <code class="model-chain-value">Heredar modelo por defecto</code>
                             } @else {
                               <code class="model-chain-value">{{ entry }}</code>
                             }
@@ -1011,8 +2121,10 @@
                               class="icon-action"
                               (click)="moveModel(i, -1)"
                               [disabled]="i === 0 || editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-                              [attr.aria-label]="'Move ' + (i === 0 ? 'primary model' : 'fallback ' + i) + ' up'"
-                              [attr.data-tooltip]="'Move ' + (i === 0 ? 'primary model' : 'fallback ' + i) + ' up'"
+                              [attr.aria-label]="'Subir ' + (i === 0 ? 'modelo principal' : 'respaldo ' + i)"
+                              [attr.data-tooltip]="'Subir ' + (i === 0 ? 'modelo principal' : 'respaldo ' + i)"
+                              [attr.aria-describedby]="modelChainDisabledReason('up', i, entry, chain.length - 1) ? 'model-up-reason-' + i : null"
+                              [attr.title]="modelChainDisabledReason('up', i, entry, chain.length - 1) || null"
                               data-tooltip-placement="left"
                             >
                               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1027,8 +2139,10 @@
                               class="icon-action"
                               (click)="moveModel(i, 1)"
                               [disabled]="i === chain.length - 1 || (i === 0 && entry === null) || editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-                              [attr.aria-label]="'Move ' + (i === 0 ? 'primary model' : 'fallback ' + i) + ' down'"
-                              [attr.data-tooltip]="'Move ' + (i === 0 ? 'primary model' : 'fallback ' + i) + ' down'"
+                              [attr.aria-label]="'Bajar ' + (i === 0 ? 'modelo principal' : 'respaldo ' + i)"
+                              [attr.data-tooltip]="'Bajar ' + (i === 0 ? 'modelo principal' : 'respaldo ' + i)"
+                              [attr.aria-describedby]="modelChainDisabledReason('down', i, entry, chain.length - 1) ? 'model-down-reason-' + i : null"
+                              [attr.title]="modelChainDisabledReason('down', i, entry, chain.length - 1) || null"
                               data-tooltip-placement="left"
                             >
                               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1044,8 +2158,10 @@
                                 class="icon-action"
                                 (click)="removeModelAt(i)"
                                 [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-                                [attr.aria-label]="'Remove ' + (i === 0 ? 'primary model' : 'fallback ' + i)"
-                                [attr.data-tooltip]="'Remove ' + (i === 0 ? 'primary model' : 'fallback ' + i)"
+                                [attr.aria-label]="'Quitar ' + (i === 0 ? 'modelo principal' : 'respaldo ' + i)"
+                                [attr.data-tooltip]="'Quitar ' + (i === 0 ? 'modelo principal' : 'respaldo ' + i)"
+                                [attr.aria-describedby]="modelChainDisabledReason('remove', i, entry, chain.length - 1) ? 'model-remove-reason-' + i : null"
+                                [attr.title]="modelChainDisabledReason('remove', i, entry, chain.length - 1) || null"
                                 data-tooltip-placement="left"
                               >
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1053,13 +2169,16 @@
                                 </svg>
                               </button>
                             }
+                            <span class="sr-only" [attr.id]="'model-up-reason-' + i">{{ modelChainDisabledReason('up', i, entry, chain.length - 1) }}</span>
+                            <span class="sr-only" [attr.id]="'model-down-reason-' + i">{{ modelChainDisabledReason('down', i, entry, chain.length - 1) }}</span>
+                            <span class="sr-only" [attr.id]="'model-remove-reason-' + i">{{ modelChainDisabledReason('remove', i, entry, chain.length - 1) }}</span>
                           </div>
                         </li>
                       }
                     </ul>
 
                     <div class="model-picker">
-                      <label for="edit-agent-model-search">add model</label>
+                      <label for="edit-agent-model-search">Agregar modelo</label>
                       <input
                         id="edit-agent-model-search"
                         class="model-search"
@@ -1067,8 +2186,8 @@
                         type="text"
                         [value]="modelSearchTerm()"
                         (input)="onModelSearchInput($any($event.target).value)"
-                        placeholder="filter (provider / model)"
-                        aria-label="Filter model list"
+                        placeholder="filtrar (proveedor / modelo)"
+                        aria-label="Filtrar lista de modelos"
                         aria-controls="edit-agent-model-select"
                         [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
                         autocomplete="off"
@@ -1079,32 +2198,32 @@
                         class="model-select"
                         size="6"
                         (change)="onModelSelectChange($any($event.target).value)"
-                        aria-label="Select a model to add"
+                        aria-label="Seleccionar un modelo para agregar"
                         [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
                       >
-                        <option value="" [selected]="modelSelectionValue === ''">Select model…</option>
-                        <option value="__inherit__" [selected]="modelSelectionValue === '__inherit__'">Inherit default model</option>
-                        <option value="__custom__" [selected]="modelSelectionValue === '__custom__'">Custom model…</option>
+                        <option value="" [selected]="modelSelectionValue === ''">Seleccionar modelo…</option>
+                        <option value="__inherit__" [selected]="modelSelectionValue === '__inherit__'">Heredar modelo por defecto</option>
+                        <option value="__custom__" [selected]="modelSelectionValue === '__custom__'">Modelo personalizado…</option>
                         @for (g of modelRows; track g.base) {
-                          <option [value]="g.base" [selected]="modelBase === g.base">{{ g.base }}{{ g.variants.length > 0 ? ' (default)' : '' }}</option>
+                          <option [value]="g.base" [selected]="modelBase === g.base">{{ g.base }}{{ g.variants.length > 0 ? ' (predeterminado)' : '' }}</option>
                         }
                       </select>
                       @if (modelRows.length === 0) {
                         <p class="meta-text model-empty" role="status">
-                          No models match the filter. Use Custom model… to enter a manual id.
+                          Ningún modelo coincide con el filtro. Usa «Modelo personalizado…» para escribir un id manual.
                         </p>
                       }
                       @if (modelVariants.length > 0) {
                         <div class="model-variant">
-                          <label for="edit-agent-model-variant">variant</label>
+                          <label for="edit-agent-model-variant">Variante</label>
                           <select
                             id="edit-agent-model-variant"
                             class="model-variant-select"
                             (change)="onModelVariantChange($any($event.target).value)"
-                            aria-label="Select a variant for the add picker"
+                            aria-label="Seleccionar variante para agregar"
                             [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
                           >
-                            <option [value]="modelBase" [selected]="modelVariantValue === modelBase">Default ({{ modelBase }})</option>
+                            <option [value]="modelBase" [selected]="modelVariantValue === modelBase">Predeterminada ({{ modelBase }})</option>
                             @for (v of modelVariants; track v) {
                               <option [value]="v" [selected]="modelVariantValue === v">{{ v }}</option>
                             }
@@ -1119,8 +2238,8 @@
                           type="text"
                           [value]="modelCustomInput()"
                           (input)="onModelCustomInput($any($event.target).value)"
-                          placeholder="provider/model"
-                          aria-label="Custom model id"
+                          placeholder="proveedor/modelo"
+                          aria-label="Id de modelo personalizado"
                           [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
                           autocomplete="off"
                           spellcheck="false"
@@ -1133,7 +2252,9 @@
                           size="sm"
                           (click)="addSelectedModel()"
                           [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending() || !modelSelectionValid()"
-                        >Add model</button>
+                          [attr.aria-describedby]="disabledReason('editor-add-model') ? 'editor-add-model-reason' : null"
+                          [attr.title]="disabledReason('editor-add-model') || null"
+                        >Agregar modelo</button>
                         <button
                           type="button"
                           hlmBtn
@@ -1141,32 +2262,35 @@
                           size="sm"
                           (click)="startDiscoverModels()"
                           [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending() || editSaving()"
-                        >Load models</button>
+                          [attr.aria-describedby]="disabledReason('editor-action') ? 'editor-action-reason' : null"
+                          [attr.title]="disabledReason('editor-action') || null"
+                        >Cargar modelos</button>
+                        <span id="editor-add-model-reason" class="sr-only">{{ disabledReason('editor-add-model') }}</span>
                       </div>
                     </div>
                   </div>
                 </div>
 
             <div class="permissions">
-              <h4>permissions</h4>
+              <h4>Permisos</h4>
               @for (key of editPermissionKeys(); track key) {
                 <div class="perm-row">
                   <span class="perm-key">
                     {{ key }}
                     @if (!isKnownPermission(key)) {
-                      <em>(unknown)</em>
+                      <em>(desconocido)</em>
                     }
                   </span>
                   <select
-                    [value]="d.permissions[key] || 'ask'"
+                    [value]="permissionValue(d, key) || 'ask'"
                     (change)="onEditPermissionChange(key, $any($event.target).value)"
                     [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-                    [attr.aria-label]="'Permission mode for ' + key"
+                    [attr.aria-label]="'Modo de permiso para ' + key"
                   >
-                    <option value="allow">allow</option>
-                    <option value="ask">ask</option>
-                    <option value="deny">deny</option>
-                    <option value="(unset)">(unset)</option>
+                    <option value="allow">Permitir</option>
+                    <option value="ask">Preguntar</option>
+                    <option value="deny">Denegar</option>
+                    <option value="(unset)">(sin definir)</option>
                   </select>
                   <button
                     type="button"
@@ -1176,21 +2300,26 @@
                     class="icon-action"
                     (click)="removePermissionKey(key)"
                     [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending()"
-                    [attr.aria-label]="'Remove permission ' + key"
-                    data-tooltip="Remove permission key"
+                    [attr.aria-label]="'Quitar permiso ' + key"
+                    [attr.aria-describedby]="disabledReason('editor-action') ? 'permission-remove-reason-' + $index : null"
+                    [attr.title]="disabledReason('editor-action') || ('Quitar permiso ' + key)"
+                    data-tooltip="Quitar clave de permiso"
                     data-tooltip-placement="left"
                   >
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <path d="M6 6l12 12M18 6 6 18" />
                     </svg>
                   </button>
+                  <span class="sr-only" [attr.id]="'permission-remove-reason-' + $index">{{ disabledReason('editor-action') }}</span>
                 </div>
               }
               <div class="perm-add">
-                <label for="edit-agent-add-key">add key:</label>
+                <label for="edit-agent-add-key">Agregar clave:</label>
                 <select
                   id="edit-agent-add-key"
                   [disabled]="editSaving() || busy() || !mutationsEnabled() || activeJob() || startPending() || availableKnownPermissionKeys().length === 0"
+                  [attr.aria-describedby]="disabledReason('editor-permission-add') ? 'permission-add-reason' : null"
+                  [attr.title]="disabledReason('editor-permission-add') || null"
                   (change)="addPermissionKey($any($event.target).value); $any($event.target).value = ''"
                 >
                   <option value="">—</option>
@@ -1198,6 +2327,7 @@
                     <option [value]="k">{{ k }}</option>
                   }
                 </select>
+                <span id="permission-add-reason" class="sr-only">{{ disabledReason('editor-permission-add') }}</span>
               </div>
             </div>
 
@@ -1205,13 +2335,13 @@
             </div>
           </div>
           @if (editError() || knownPermissionKeysError() || editActionConfirm() || jobError() || jobFailureError() || connectionError() || reloadRequired()) {
-            <div class="editor-notices" role="region" aria-label="Editor messages">
+            <div class="editor-notices" role="region" aria-label="Mensajes del editor">
               @if (editError(); as err) {
                 <p class="error" role="alert">{{ err }}</p>
               }
               @if (knownPermissionKeysError(); as err) {
                 <p class="warning" role="alert">
-                  permission keys refresh failed (showing previous vocabulary): {{ err }}
+                  No se pudieron actualizar las claves de permisos; se muestra la lista anterior: {{ err }}
                 </p>
               }
               @if (jobError(); as err) {
@@ -1231,11 +2361,16 @@
               @if (editActionConfirm(); as confirmation) {
                 <p class="warning" role="alert">{{ confirmation.message }}</p>
                 <button type="button" hlmBtn variant="outline" size="sm" class="secondary" (click)="cancelEditorAction()"
-                  [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending()">Cancel action</button>
+                  [disabled]="!mutationsEnabled() || busy() || activeJob() || startPending()"
+                  [attr.aria-describedby]="disabledReason('editor-action') ? 'editor-action-reason' : null"
+                  [attr.title]="disabledReason('editor-action') || null">Cancelar</button>
               }
               @if (connectionRetryAvailable()) {
                 <button type="button" hlmBtn variant="outline" size="sm" class="secondary" (click)="retryConnection()"
-                  [disabled]="busy() || reloadRequired() !== null || (subscribed() && !connectionError())">Reintentar</button>
+                  [disabled]="busy() || reloadRequired() !== null || (subscribed() && !connectionError())"
+                  [attr.aria-describedby]="disabledReason('retry-connection') ? 'editor-retry-reason' : null"
+                  [attr.title]="disabledReason('retry-connection') || null">Reintentar</button>
+                <span id="editor-retry-reason" class="sr-only">{{ disabledReason('retry-connection') }}</span>
               }
             </div>
           }
@@ -1250,7 +2385,9 @@
                   class="danger"
                   (click)="deleteEditor()"
                   [disabled]="!mutationsEnabled() || busy() || editSaving() || startPending() || activeJob()"
-                >Delete canonical</button>
+                  [attr.aria-describedby]="disabledReason('editor-action') ? 'editor-action-reason' : null"
+                  [attr.title]="disabledReason('editor-action') || null"
+                >Eliminar agente</button>
               }
             </div>
             <div class="editor-footer-right">
@@ -1262,8 +2399,10 @@
                 class="secondary"
                 (click)="discardEditor()"
                 [disabled]="!mutationsEnabled() || busy() || editSaving() || startPending() || activeJob()"
+                [attr.aria-describedby]="disabledReason('editor-action') ? 'editor-action-reason' : null"
+                [attr.title]="disabledReason('editor-action') || null"
               >
-                @if (dirtyConfirmArmed()) { Discard (confirm) } @else { Discard }
+                @if (dirtyConfirmArmed()) { Descartar (confirmar) } @else { Descartar }
               </button>
               <button
                 type="button"
@@ -1272,10 +2411,13 @@
                 class="primary"
                 (click)="saveEditor()"
                 [disabled]="!mutationsEnabled() || busy() || editSaving() || startPending() || activeJob()"
+                [attr.aria-describedby]="disabledReason('editor-action') ? 'editor-action-reason' : null"
+                [attr.title]="disabledReason('editor-action') || null"
               >
-                @if (editSaving()) { Saving… } @else { Save }
+                @if (editSaving()) { Guardando… } @else { Guardar }
               </button>
             </div>
+            <span id="editor-action-reason" class="sr-only">{{ disabledReason('editor-action') }}</span>
           </footer>
         </article>
       }

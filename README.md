@@ -2,8 +2,9 @@
 
 `agenthd` is a small terminal UI that keeps your agent definitions under your
 own control. The canonical sources live in a single user-configured checkout
-on disk, and `Install/Update` safely synchronizes them into the directories
-OpenCode and Pi read agents from.
+on disk, and `Install/Update` safely synchronizes them as direct Markdown into
+the named destination directories you register in Settings. There are no fixed
+OpenCode/Pi agent targets and no Pi-specific conversion.
 
 ## Current GUI and packaging status (2026-10-04)
 
@@ -94,6 +95,34 @@ A missing or moved checkout is an explicit error, never a silent
 fallback to a different checkout. An invalid path is repairable through
 the Settings screen or with `--repo <absolute>` on the next launch.
 
+### Destinations and agent sync
+
+Fresh settings start with an **empty destination list**. In Settings or in the
+GUI Settings view, register any number of named destinations with arbitrary
+names and absolute directory paths. A destination path must be absolute and
+distinct after normalization, must not be a symlink/non-directory when it
+exists, and must not overlap the configured canonical source tree. Destination
+directories are created on sync write, not during planning.
+
+- **Add:** name + absolute directory. **Remove/unregister:** removes only the
+  settings entry; it never deletes files or ownership history. Re-registering
+  the same directory is safe.
+- **Install/Update:** select one configured destination (or Skills); with no
+  destinations configured the screen shows guidance to add one in Settings.
+  Each destination receives the canonical Markdown from the configured
+  checkout's `agents/` base directly, preserving each agent's `model` selector
+  (including `#variant`) and ordered `fallback_models` verbatim. Listing,
+  filters, the editor, duplication and sync all read from that same base.
+- **Legacy history:** older `state.json` files may contain unbound
+  `installed` / `pi_installed` maps. Those records are preserved verbatim but
+  are **inert**: they never authorize writes, overwrites, or removals and are
+  never mirrored into new ownership. Ownership is recorded per directory in
+  `installed_by_destination`. To manage files in an old OpenCode or Pi
+  directory, re-register that absolute directory as a destination; it then
+  starts a bound ownership record there.
+- **Skills:** the separate `skills/` sync flow into the OpenCode global skills
+  root is unchanged and is not driven by the destination list.
+
 ### `--repo` CLI override
 
 ```sh
@@ -102,13 +131,14 @@ agenthd tui --repo <abs-path>        # explicit TUI mode (default)
 agenthd --repo <abs-path> tui        # --repo and mode keyword in either order
 ```
 
-`--repo` requires an absolute path. The path is validated up front so
-the user sees a clear error if the checkout is unusable. When the path
-is valid it is persisted to `settings.json` so subsequent launches
-agree with the user. The `--repo` value is rejected when it equals
-`tui` or `gui` so the parser never confuses the value with the mode
-keyword — matters when the user types `agenthd --repo tui` by
-accident.
+`--repo` requires an absolute path. The path and the combined resulting
+settings (checkout plus the existing destination list) are validated before
+anything is written; if the new checkout would overlap a registered
+destination or otherwise make the combined settings unusable, the command
+fails and preserves the existing `settings.json` selection. When valid, the
+path is persisted so subsequent launches agree with the user. `--repo` is
+rejected when it equals `tui` or `gui` so the parser never confuses the value
+with the mode keyword.
 
 ### Modes (TUI + companion GUI)
 
@@ -277,8 +307,8 @@ from `agents/*.md` in the configured checkout.
 
 `lukateric` is `mode: primary`; the other eight are `mode: subagent`.
 Each starter's frontmatter pins a model and per-permission actions;
-Pi receives equivalent Pi subagent definitions with the appropriate
-Pi tool allowlists.
+every registered destination receives that canonical Markdown directly
+(no Pi-specific tool allowlist or subagent conversion is generated).
 
 The canonical files in the configured checkout are yours: edit them
 freely. `Install/Update` updates every owned target safely — sync
@@ -546,19 +576,18 @@ anunciado** (no se cierra cross-platform).
 
 | Purpose | Path |
 | --- | --- |
-| Settings (configured checkout path) | `$HOME/.agenthd/settings.json` |
-| Ownership manifest | `$HOME/.agenthd/state.json` |
+| Settings (checkout path, destinations) | `$HOME/.agenthd/settings.json` |
+| Ownership manifest (per-directory + skills) | `$HOME/.agenthd/state.json` |
 | Canonical agents | `<configured-checkout>/agents/*.md` |
 | Checked-out skills | `<configured-checkout>/skills/<name>/` |
-| OpenCode agents | `$XDG_CONFIG_HOME/opencode/agents/*.md` (falls back to `$HOME/.config/opencode/agents/*.md`) |
+| Agent destinations | Arbitrary absolute directories listed in `settings.json` |
 | OpenCode skills | `$XDG_CONFIG_HOME/opencode/skills/<name>/` (falls back to `$HOME/.config/opencode/skills/<name>/`) |
-| Pi agents | `$HOME/.pi/agent/agents/*.md` |
 
 `agenthd`-owned state lives under `$HOME/.agenthd`, independent of
-`XDG_CONFIG_HOME`. The OpenCode output directory follows the XDG layout;
-Pi reads its global agents from `$HOME/.pi/agent/agents`. The
-configured checkout lives wherever the user points `settings.json`;
-`agenthd` reads from and writes to it without copy or staging.
+`XDG_CONFIG_HOME`. Agent destinations are not fixed or auto-created; their
+paths come only from `settings.json`. The OpenCode skills root still follows
+the XDG layout. The configured checkout lives wherever the user points
+`settings.json`; `agenthd` reads from and writes to it without copy or staging.
 
 ## Source layout
 
@@ -567,13 +596,14 @@ shared across the app.
 
 - `src/store/mod.rs` — path resolution, the ownership manifest,
   atomic temp+rename, parsing, and shared SHA-256 helper.
-- `src/store/settings.rs` — per-machine settings (the configured
-  checkout path), `validate_checkout_path`, and the cwd-ancestor hint
-  resolver used by the first-run picker.
+- `src/store/settings.rs` — per-machine settings (checkout path, named
+  destinations), destination validation/registration helpers,
+  `validate_checkout_path`, and the cwd-ancestor hint resolver used by the
+  first-run picker.
 - `src/store/canonical.rs` — load/save of the canonical agents (source
   of truth) under the configured checkout.
-- `src/store/sync.rs` — plan/apply for the OpenCode and Pi agent
-  targets driven by `Install/Update`.
+- `src/store/sync.rs` — plan/apply for configured named destinations driven
+  by `Install/Update`, with per-directory ownership and direct Markdown.
 - `src/store/skills.rs` — plan/apply for the configured checkout's
   `skills/` directory into the OpenCode global skills dir; whole-tree
   hash, identity check, no force-overwrite, third-party tools
@@ -590,13 +620,16 @@ shared across the app.
 
 Main menu: `Up/Down` or `j/k`, `Enter`, `q` / `Esc` exit.
 
-Settings (first-run; gated): `Up/Down` or `j/k`, `Enter` to open the
-path editor. The path editor accepts printable characters, `Backspace`,
-`Ctrl+U` to clear, `Enter` to validate + apply (and write
-`settings.json`), `Esc` to cancel.
+Settings (first-run; gated): `Up/Down` or `j/k` select a configured
+destination; `Enter` edits the checkout path. The path editor accepts
+printable characters, `Backspace`, `Ctrl+U` to clear, `Enter` to validate +
+apply (and write `settings.json`), `Esc` to cancel.
 
-Settings (menu entry; non-gated): same path editor keys, plus `Esc` to
-return to the Workspace menu.
+Settings (menu entry; non-gated): same path editor keys, plus `a` to add a
+destination (type name, `Enter`, then type an absolute directory, `Enter`),
+`x` to unregister the selected destination (files and history are preserved),
+and `Esc` to return to the Workspace menu. Destination editing uses the same
+typing/backspace/`Ctrl+U`/`Enter`/`Esc` conventions.
 
 Agents: `n` create, `Enter`/`e` edit, `d` delete (confirm), `Esc` back.
 
@@ -682,20 +715,22 @@ order, including saved selectors that discovery does not know about;
 every row returns the list to zero. All fallback edits go through the
 existing dirty/save and cancel-discard path.
 
-Install/Update: opens the **harness selector** on entry. `↑/↓` or
-`j/k` pick OpenCode, Pi, or Skills; `Enter` opens the per-file list
-scoped to that target only. On the OpenCode/Pi list, `i` applies all
-safe actions for the bound harness, `o` overwrites the selected
-conflict (confirm with `Y`, cancel with `N` / `Esc`), `r` refreshes
-the bound harness's plan. On the Skills list, `i` applies the safe
-plan, `r` refreshes from disk, `o` is intentionally refused with a
-status-bar explanation (skills sync has no force-overwrite path —
-third-party tools like `pi-psql` must remain untouched unless the
-configured checkout ships them and the manifest already records
-them). `Esc` walks back through the sheets in order: armed popup →
-list → harness selector → main menu. A session bound to one harness
-never reads the other's directory or ownership map; `plan_for` and
-the per-target `apply_safe` cleanup guarantee per-harness isolation.
+Install/Update: opens the **destination selector** on entry. `↑/↓` or
+`j/k` pick a configured destination, or Skills; long lists scroll to keep the
+selected row visible, including Skills. With no destinations configured the
+screen shows guidance to add one in Settings. `Enter` opens the per-file list
+scoped to that destination only. On a destination list, `i` applies all safe
+actions for that destination, `o` overwrites the selected conflict (confirm
+with `Y`, cancel with `N` / `Esc`), `r` refreshes its plan. On the Skills
+list, `i` applies the safe plan, `r` refreshes from disk, `o` is intentionally
+refused with a status-bar explanation (skills sync has no force-overwrite
+path — third-party tools like `pi-psql` must remain untouched unless the
+configured checkout ships them and the manifest already records them). `Esc`
+walks back through the sheets in order: armed popup → list → destination
+selector → main menu. A session bound to one destination never reads another
+destination's directory or ownership map; planning and apply recheck the
+exact current destination registration before mutations, so removed or
+redirected destinations cannot write.
 
 Tools: `i` install the third-party OpenCode skill, `r` refresh, `Esc`
 back.
@@ -706,7 +741,7 @@ The configured checkout's `skills/<name>/` directories install into
 the OpenCode global skills root via `Install/Update` → `Skills`. The
 installer is driven by `src/store/skills.rs` and surfaced through
 `src/app/skills_list.rs`; the flow is intentionally separate from
-the per-target agent sync because the safety contract differs:
+the per-destination agent sync because the safety contract differs:
 
 - The unit of identity is the **whole tree**: a deterministic
   SHA-256 over `(relative path, bytes)` pairs in sorted order, so
@@ -810,8 +845,10 @@ with **explicit argv** — no shell, no string interpolation.
 
 ## Synchronization safeguards
 
-`Install/Update` plans and applies OpenCode and Pi targets
-independently. A conflict in one never overwrites the other.
+`Install/Update` plans and applies each configured destination directory
+independently. A conflict in one never overwrites another, and a destination
+removed or reassigned (including same-name path reassignment) is rejected
+before planning/binding/writing.
 
 - Safe sync never touches `Conflict`, `Unowned`, or modified orphan
   targets.
@@ -821,6 +858,9 @@ independently. A conflict in one never overwrites the other.
   + rename.
 - Files that cannot be parsed fail closed: nothing is installed that
   round.
+- Unregistering a destination updates settings only; it never deletes
+  destination files or ownership history. Legacy unbound OpenCode/Pi state is
+  preserved but inert (see Destinations and agent sync).
 
 `Install/Update` → `Skills` syncs the configured checkout's
 `skills/` directory into the OpenCode global skills root with its

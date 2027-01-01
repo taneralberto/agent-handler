@@ -1,12 +1,10 @@
-//! Settings screen: configure the canonical checkout path.
+//! Settings screen: configure the canonical checkout path and the
+//! machine-local list of named agent destinations.
 //!
-//! The screen keeps the path editor minimal — a single text field
-//! plus the same `validate_checkout_path` helper used at startup. The
-//! settings file lives at `$HOME/.agenthd/settings.json`; the runtime
-//! reads it on every launch and re-points `Paths.canonical_dir` at
-//! `<checkout>/agents`. There is no Local mode and no Compare mode:
-//! the configured checkout is the only source of truth, and the
-//! settings screen exists purely to change that one path.
+//! The settings file lives at `$HOME/.agenthd/settings.json`; the
+//! runtime reads it on every launch and re-points `Paths.canonical_dir`
+//! at `<checkout>/agents`. Destinations are registered/unregistered as
+//! metadata only: removing one never deletes files or ownership history.
 //!
 //! Key conventions:
 //! - `↑/↓`: move the validation / status list (read-only rows that
@@ -29,7 +27,10 @@
 //!   - `Esc` cancels the edit
 
 use super::{panel, selected_style, App, Screen, DANGER};
-use crate::store::find_checkout_root_from;
+use crate::store::{
+    find_checkout_root_from, load_destinations, register_destination, unregister_destination,
+    Destination,
+};
 use crate::workflows::{self, CheckoutStatus};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -52,6 +53,13 @@ pub(super) struct PathInputState {
     pub(super) error: Option<String>,
 }
 
+/// Which field of the add-destination form is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DestinationEditField {
+    Name,
+    Path,
+}
+
 /// Full screen state.
 #[derive(Debug)]
 pub(super) struct SettingsState {
@@ -69,6 +77,14 @@ pub(super) struct SettingsState {
     /// `--repo` may repair) rather than have the runtime silently
     /// fall back. `None` for the first-run / menu entries.
     pub(super) recovery_error: Option<String>,
+    /// Persisted named destinations loaded from settings.
+    pub(super) destinations: Vec<Destination>,
+    pub(super) destination_selected: usize,
+    /// Active add-destination form, if any.
+    pub(super) destination_editing: Option<DestinationEditField>,
+    pub(super) destination_name_buffer: String,
+    pub(super) destination_path_buffer: String,
+    pub(super) destination_error: Option<String>,
 }
 
 impl SettingsState {
@@ -129,7 +145,17 @@ impl SettingsState {
             path_editing,
             status: None,
             recovery_error,
+            destinations: Vec::new(),
+            destination_selected: 0,
+            destination_editing: None,
+            destination_name_buffer: String::new(),
+            destination_path_buffer: String::new(),
+            destination_error: None,
         }
+    }
+
+    pub(super) fn is_destination_editing(&self) -> bool {
+        self.destination_editing.is_some()
     }
 
     /// `true` while the inline path editor is active. The parent
@@ -207,7 +233,11 @@ impl App {
                     (hint.map(PathBuf::from), None)
                 }
             };
-        let state = SettingsState::new(gated, initial, initial_raw_invalid, error);
+        let mut state = SettingsState::new(gated, initial, initial_raw_invalid, error);
+        match load_destinations(&self.paths) {
+            Ok(destinations) => state.destinations = destinations,
+            Err(e) => state.destination_error = Some(e.to_string()),
+        }
         self.screen = Screen::Settings { state };
     }
 
@@ -222,14 +252,15 @@ impl App {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(3),
+                Constraint::Length(3),
                 Constraint::Min(3),
-                Constraint::Min(5),
+                Constraint::Min(4),
             ])
             .split(area);
         let intro = if state.gated {
             "First-run setup: pick the absolute path to a checkout that contains an `agents/` directory. agenthd reads and writes agent definitions only inside that directory."
         } else {
-            "Change the absolute path to the checkout that contains the `agents/` directory. agenthd reads and writes agent definitions only inside that directory."
+            "Configure the checkout path and the named destination directories that receive synced agents. Removing a destination never deletes files."
         };
         frame.render_widget(
             Paragraph::new(intro)
@@ -237,10 +268,6 @@ impl App {
                 .block(panel("Settings")),
             chunks[0],
         );
-        // Body row: a single-list summary of the current effective
-        // path. The list keeps the screen shape symmetric with the
-        // rest of the app even though there is only one row — adding
-        // a second persisted field later becomes one extra list row.
         let current = state.path_input.buffer.clone();
         let rows: Vec<ListItem> = vec![ListItem::new(Line::from(vec![
             "Checkout path: ".bold(),
@@ -258,12 +285,59 @@ impl App {
             .highlight_symbol("▌ ");
         frame.render_stateful_widget(list, chunks[1], &mut list_state);
 
-        // Status panel: the recovery banner (when opened via the
-        // stale-checkout recovery flow), validation errors, and the
-        // optional success status share the same panel because they
-        // are mutually exclusive in practice (the banner only
-        // appears at open time, errors only appear after Enter, and
-        // success banners live in the bottom status bar).
+        // Destinations panel: list of configured destination names/paths
+        // or the add-destination form. The selected index is only
+        // highlighted on the summary view.
+        let mut dest_items: Vec<ListItem> = Vec::new();
+        if let Some(field) = state.destination_editing {
+            match field {
+                DestinationEditField::Name => {
+                    dest_items.push(ListItem::new(Line::from(format!(
+                        "Destination name: {}",
+                        state.destination_name_buffer
+                    ))));
+                }
+                DestinationEditField::Path => {
+                    dest_items.push(ListItem::new(Line::from(format!(
+                        "Name: {}",
+                        state.destination_name_buffer
+                    ))));
+                    dest_items.push(ListItem::new(Line::from(format!(
+                        "Absolute directory: {}",
+                        state.destination_path_buffer
+                    ))));
+                }
+            }
+        } else if state.destinations.is_empty() {
+            dest_items.push(ListItem::new(Line::from(
+                "No destinations configured. Press 'a' to add a name and an absolute directory.",
+            )));
+        } else {
+            for destination in &state.destinations {
+                dest_items.push(ListItem::new(Line::from(format!(
+                    "{} — {}",
+                    destination.name, destination.path
+                ))));
+            }
+        }
+        let mut dest_state = ListState::default();
+        if !state.path_editing && !state.is_destination_editing() && !state.destinations.is_empty()
+        {
+            dest_state.select(Some(
+                state.destination_selected.min(state.destinations.len() - 1),
+            ));
+        }
+        let dest_title = if state.is_destination_editing() {
+            "Destinations — add destination"
+        } else {
+            "Destinations"
+        };
+        let dest_list = List::new(dest_items)
+            .block(panel(dest_title))
+            .highlight_style(selected_style())
+            .highlight_symbol("▌ ");
+        frame.render_stateful_widget(dest_list, chunks[2], &mut dest_state);
+
         let mut lines: Vec<Line> = Vec::new();
         if let Some(banner) = &state.recovery_error {
             lines.push(Line::from(format!("error: {banner}")).style(error_style()));
@@ -271,20 +345,28 @@ impl App {
         if let Some(err) = &state.path_input.error {
             lines.push(Line::from(format!("error: {err}")).style(error_style()));
         }
+        if let Some(err) = &state.destination_error {
+            lines.push(Line::from(format!("error: {err}")).style(error_style()));
+        }
+        if let Some(s) = &state.status {
+            lines.push(Line::from(s.clone()));
+        }
         if let Some(s) = status {
             lines.push(Line::from(s));
         }
         if lines.is_empty() {
             lines.push(Line::from(
-                "Press Enter to edit the path; Esc to go back (only when opened from the menu).",
+                "Enter: edit checkout path · a: add destination · x: remove selected · ↑/↓: select · Esc: back (only when opened from the menu).",
             ));
         }
-        let status_area = chunks[2];
+        let status_area = chunks[3];
         let bordered_height_needed = lines.len() as u16 + 2;
         let can_border = status_area.height >= bordered_height_needed.max(3);
         let mut render_lines = lines;
         if !can_border
-            && (state.recovery_error.is_some() || state.path_input.error.is_some())
+            && (state.recovery_error.is_some()
+                || state.path_input.error.is_some()
+                || state.destination_error.is_some())
             && render_lines.len() > 1
         {
             render_lines.remove(0);
@@ -302,40 +384,91 @@ impl App {
         if key.kind != KeyEventKind::Press {
             return Ok(());
         }
-        let Screen::Settings { state } = &self.screen else {
-            return Ok(());
+        let (path_editing, gated, destination_field, destination_selected) = match &self.screen {
+            Screen::Settings { state } => (
+                state.path_editing,
+                state.gated,
+                state.destination_editing,
+                state.destination_selected,
+            ),
+            _ => return Ok(()),
         };
-        let path_editing = state.path_editing;
-        let gated = state.gated;
+        if let Some(field) = destination_field {
+            match key.code {
+                KeyCode::Esc => {
+                    let Screen::Settings { state } = &mut self.screen else {
+                        return Ok(());
+                    };
+                    state.destination_editing = None;
+                    state.destination_name_buffer.clear();
+                    state.destination_path_buffer.clear();
+                    state.destination_error = None;
+                }
+                KeyCode::Enter => match field {
+                    DestinationEditField::Name => {
+                        let Screen::Settings { state } = &mut self.screen else {
+                            return Ok(());
+                        };
+                        if state.destination_name_buffer.trim().is_empty() {
+                            state.destination_error =
+                                Some("destination name must not be empty".to_string());
+                        } else {
+                            state.destination_editing = Some(DestinationEditField::Path);
+                            state.destination_error = None;
+                        }
+                    }
+                    DestinationEditField::Path => self.apply_add_destination(),
+                },
+                KeyCode::Backspace => {
+                    let Screen::Settings { state } = &mut self.screen else {
+                        return Ok(());
+                    };
+                    match state.destination_editing {
+                        Some(DestinationEditField::Name) => {
+                            state.destination_name_buffer.pop();
+                        }
+                        Some(DestinationEditField::Path) => {
+                            state.destination_path_buffer.pop();
+                        }
+                        None => {}
+                    }
+                    state.destination_error = None;
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let Screen::Settings { state } = &mut self.screen else {
+                        return Ok(());
+                    };
+                    match state.destination_editing {
+                        Some(DestinationEditField::Name) => state.destination_name_buffer.clear(),
+                        Some(DestinationEditField::Path) => state.destination_path_buffer.clear(),
+                        None => {}
+                    }
+                    state.destination_error = None;
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let Screen::Settings { state } = &mut self.screen else {
+                        return Ok(());
+                    };
+                    match state.destination_editing {
+                        Some(DestinationEditField::Name) => state.destination_name_buffer.push(c),
+                        Some(DestinationEditField::Path) => state.destination_path_buffer.push(c),
+                        None => {}
+                    }
+                    state.destination_error = None;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
         match key.code {
             KeyCode::Esc => {
                 if path_editing {
-                    // Esc inside the path editor cancels the edit,
-                    // not the screen. Restore the buffer to the
-                    // on-disk / pre-edit value so a stray Esc does
-                    // not destroy a typed path. On a gated screen
-                    // (first run or recovery) the user MUST pick a
-                    // checkout before leaving — Esc keeps them in
-                    // edit mode and only restores the buffer; the
-                    // next Esc leaves the editor open with the
-                    // restored text. On a non-gated screen, Esc
-                    // drops out of edit mode so a subsequent Esc
-                    // can fall through to the screen-exit branch.
                     let Screen::Settings { state } = &mut self.screen else {
                         return Ok(());
                     };
                     let initial = state.path_input.initial.clone();
                     state.path_input.buffer = initial.clone();
                     state.path_input.error = None;
-                    // The recovery banner keeps the user in edit
-                    // mode (the banner is the reason we entered
-                    // edit mode at open time). On the first run
-                    // the gate itself keeps the user in edit mode
-                    // even if the buffer (with the cwd-ancestor
-                    // hint) is non-empty. On a non-gated menu
-                    // entry with a valid persisted path, Esc drops
-                    // out of edit mode so a subsequent Esc can
-                    // close the screen.
                     state.path_editing = state.recovery_error.is_some() || state.gated;
                 } else if !gated {
                     self.screen = Screen::Main { selected: 0 };
@@ -344,13 +477,47 @@ impl App {
             KeyCode::Char('q') if !path_editing && !gated => {
                 self.screen = Screen::Main { selected: 0 };
             }
+            KeyCode::Up | KeyCode::Char('k') if !path_editing => {
+                let Screen::Settings { state } = &mut self.screen else {
+                    return Ok(());
+                };
+                state.destination_selected = state.destination_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') if !path_editing => {
+                let Screen::Settings { state } = &mut self.screen else {
+                    return Ok(());
+                };
+                if !state.destinations.is_empty() {
+                    state.destination_selected =
+                        (state.destination_selected + 1).min(state.destinations.len() - 1);
+                }
+            }
+            KeyCode::Char('a') if !path_editing => {
+                let Screen::Settings { state } = &mut self.screen else {
+                    return Ok(());
+                };
+                state.destination_editing = Some(DestinationEditField::Name);
+                state.destination_name_buffer.clear();
+                state.destination_path_buffer.clear();
+                state.destination_error = None;
+            }
+            KeyCode::Char('x') if !path_editing => {
+                let name = match &self.screen {
+                    Screen::Settings { state } => state
+                        .destinations
+                        .get(destination_selected.min(state.destinations.len().saturating_sub(1)))
+                        .map(|destination| destination.name.clone()),
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    self.apply_remove_destination(&name);
+                }
+            }
             KeyCode::Enter => {
                 if !path_editing {
                     let Screen::Settings { state } = &mut self.screen else {
                         return Ok(());
                     };
-                    // Snapshot the buffer so a future Esc restores
-                    // the value the editor opened with.
                     state.path_input.initial = state.path_input.buffer.clone();
                     state.path_editing = true;
                     state.path_input.error = None;
@@ -376,15 +543,6 @@ impl App {
                 let Screen::Settings { state } = &mut self.screen else {
                     return Ok(());
                 };
-                // First keystroke after a prefill: replace the
-                // suggestion rather than appending to it. The
-                // placeholder hint is meant to be either accepted
-                // (Enter without typing) or replaced (start typing);
-                // appending would produce an invalid path the user
-                // would have to clear out by hand. Only fire when
-                // the buffer still equals the on-open snapshot — a
-                // buffer the user has already edited is theirs to
-                // extend.
                 if state.path_input.buffer == state.path_input.initial
                     && !state.path_input.initial.is_empty()
                 {
@@ -396,6 +554,66 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    fn apply_add_destination(&mut self) {
+        let (name, path) = match &self.screen {
+            Screen::Settings { state } => (
+                state.destination_name_buffer.clone(),
+                state.destination_path_buffer.clone(),
+            ),
+            _ => return,
+        };
+        match register_destination(&self.paths, Destination::new(name.clone(), path)) {
+            Ok(()) => {
+                let destinations = load_destinations(&self.paths).unwrap_or_default();
+                let selected = destinations
+                    .iter()
+                    .position(|destination| destination.name == name)
+                    .unwrap_or(0);
+                if let Screen::Settings { state } = &mut self.screen {
+                    state.destinations = destinations;
+                    state.destination_selected = selected;
+                    state.destination_editing = None;
+                    state.destination_name_buffer.clear();
+                    state.destination_path_buffer.clear();
+                    state.destination_error = None;
+                    state.status = Some(format!(
+                        "added destination `{name}` (sync to copy agent files; nothing was deleted)"
+                    ));
+                }
+            }
+            Err(err) => {
+                if let Screen::Settings { state } = &mut self.screen {
+                    state.destination_error = Some(err.to_string());
+                }
+            }
+        }
+    }
+
+    fn apply_remove_destination(&mut self, name: &str) {
+        match unregister_destination(&self.paths, name) {
+            Ok(removed) => {
+                let destinations = load_destinations(&self.paths).unwrap_or_default();
+                if let Screen::Settings { state } = &mut self.screen {
+                    state.destinations = destinations;
+                    state.destination_selected = state
+                        .destination_selected
+                        .min(state.destinations.len().saturating_sub(1));
+                    state.destination_error = None;
+                    if removed {
+                        state.status = Some(format!(
+                            "removed destination `{name}` (files and ownership history were preserved)"
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                if let Screen::Settings { state } = &mut self.screen {
+                    state.destination_error = Some(err.to_string());
+                }
+            }
+        }
     }
 
     fn apply_settings_path_input(&mut self) -> Result<()> {
@@ -427,6 +645,13 @@ impl App {
                     state.path_input.error = None;
                     state.recovery_error = None;
                     state.status = Some(format!("saved checkout path: {}", path.display()));
+                }
+                let destinations = load_destinations(&self.paths).unwrap_or_default();
+                if let Screen::Settings { state } = &mut self.screen {
+                    state.destinations = destinations;
+                    state.destination_selected = state
+                        .destination_selected
+                        .min(state.destinations.len().saturating_sub(1));
                 }
                 self.status_bar = Some(format!("saved checkout path: {}", path.display()));
             }

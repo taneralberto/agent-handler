@@ -81,12 +81,14 @@ function emptyPlan({ request }) {
 }
 
 function inventoryPlan({ request }) {
-  return {
-    ...emptyPlan({ request }),
-    rows: [{ name: "inventory-item", status: "root label verbatim", source_path: "/configured/source",
-      target_path: `/actual/${request.target ?? "skills"}/inventory-item`, source_hash: "source-hash",
-      target_hash: "target-hash", owned_hash: "owned-hash", reason: "root reason verbatim" }],
-  };
+  const row = { name: "inventory-item", status: "root label verbatim", source_path: "/configured/source",
+    target_path: `/actual/${request.destination ?? "skills"}/inventory-item`, source_hash: "source-hash",
+    target_hash: "target-hash", owned_hash: "owned-hash", reason: "root reason verbatim" };
+  if (request.kind === "install_skills" && request.destination && request.destination_path) {
+    row.destination = request.destination;
+    row.destination_path = request.destination_path;
+  }
+  return { ...emptyPlan({ request }), rows: [row] };
 }
 
 /** Deferred controller for `invoke`. Each test
@@ -537,6 +539,7 @@ async function loadHarness({ invoke, listen }) {
     console,
     setTimeout,
     clearTimeout,
+    queueMicrotask,
     Promise,
     __harnessInvoke: invoke,
     __harnessListen: listen,
@@ -731,7 +734,7 @@ test("editor rename confirmation is keyed to action/context/name; failure preser
   component.onEditName("renamed");
   assert.equal(component.isEditDirty(), true);
   await component.saveEditor();
-  assert.match(component.editActionConfirm().message, /non-atomic.*No rollback/);
+  assert.match(component.editActionConfirm().message, /no es atómico.*Pulsa Guardar de nuevo/);
   assert.equal(harness.invokeCtrl.recorder.length, 1);
   component.cancelEditorAction();
   await component.saveEditor();
@@ -773,7 +776,7 @@ test("editor delete confirmation, failed delete retains dirty draft, successful 
   component.onEditPrompt("unsaved draft");
   const draft = component.editDraft();
   await component.deleteEditor();
-  assert.match(component.editActionConfirm().message, /Unsaved draft.*only if deletion succeeds/);
+  assert.match(component.editActionConfirm().message, /cambios sin guardar.*solo si la eliminación se completa/);
   assert.equal(harness.invokeCtrl.recorder.length, 1);
   component.cancelEditorAction();
   await component.deleteEditor();
@@ -926,17 +929,17 @@ test("job starts refuse busy, pending, active and disconnected without arming co
     const harness = await setup();
     const component = newComponent(harness);
     component.mutationsEnabled.set(gate !== "disabled");
-    component.selectedToolId.set("tool-x");
     if (gate === "busy") component.busy.set(true);
     if (gate === "pending") component.startPending.set(true);
     if (gate === "active") component.currentView.set(view("1", snapshot({ id: "running", phase: "running" })));
     await component.startSyncAgents("opencode");
-    await component.startInstallSkills();
-    await component.startInstallTool();
+    await component.startSyncSkill("alpha");
+    await component.startSyncSkillsDestination("SkillsTeam");
+    await component.startInstallTool("tool-x");
     await component.startDiscoverModels();
     assert.equal(harness.invokeCtrl.recorder.length, 0, gate);
     assert.equal(component.syncConfirmArmed(), null, gate);
-    assert.equal(component.skillsConfirmArmed(), false, gate);
+    assert.equal(component.skillRemovalConfirm(), null, gate);
     assert.equal(component.toolConfirmArmed(), null, gate);
   }
 });
@@ -1128,7 +1131,7 @@ test("event-before-start-reply: reducer accepts running snapshot first", async (
   await component.startSyncAgents("opencode");
   await new Promise((r) => setImmediate(r));
   assert.equal(component.activeJob(), false);
-  assert.equal(component.syncConfirmArmed(), "opencode");
+  assert.equal(component.syncConfirmArmed()?.name, "opencode");
   // The `op_start` call is NOT queued yet.
   assert.equal(
     harness.invokeCtrl.pending(),
@@ -1446,7 +1449,7 @@ test("uncertain-start-cancel-reconcile: terminal settles, no auto-resubmit", asy
   // `invoke("op_start", …)` yet.
   await component.startSyncAgents("opencode");
   await new Promise((r) => setImmediate(r));
-  assert.equal(component.syncConfirmArmed(), "opencode");
+  assert.equal(component.syncConfirmArmed()?.name, "opencode");
   // Second click: confirm; the start fires.
   const startPromise = component.startSyncAgents("opencode");
   await new Promise((r) => setImmediate(r));
@@ -1567,7 +1570,8 @@ test("gate-all-mutations: failed listener disables all public actions", async ()
   await component.openEditor("scout");
   await component.saveEditor();
   await component.startSyncAgents("opencode");
-  await component.startInstallSkills();
+  await component.startSyncSkill("alpha");
+  await component.startSyncSkillsDestination("SkillsTeam");
   await component.startDiscoverModels();
   // No additional `invoke` calls were made.
   assert.equal(
@@ -2494,7 +2498,12 @@ test("cancel-recovery-blocks-short-writes-after-terminal-and-drains-on-settle", 
   harness.invokeCtrl.enqueue("op_current", () => new Promise(() => {}));
   const cancel = component.cancelActiveJob();
   await new Promise((r) => setImmediate(r));
-  const terminal = view("2", snapshot({ id: "job-C", phase: "finished", finish: "cancelled" }));
+  const terminal = view("2", snapshot({
+    id: "job-C",
+    request: { kind: "install_tool", tool_id: "tool-c" },
+    phase: "finished",
+    finish: "cancelled",
+  }));
   harness.listenCtrl.fire("agenthd-operation", terminal);
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(component.activeJob(), false);
@@ -2668,7 +2677,7 @@ test("old-cancel-and-status-finally-cannot-clear-new-connection-flags", async ()
   component.ngOnDestroy();
 });
 
-test("confirmations-mismatched-target-id-and-tool-picker-change", async () => {
+test("confirmations-mismatched-target-id-and-tool-row-change", async () => {
   const harness = await setup();
   const component = newComponent(harness);
   harness.invokeCtrl.enqueue("op_current", () => view("0", null));
@@ -2722,22 +2731,80 @@ test("confirmations-mismatched-target-id-and-tool-picker-change", async () => {
   await component.refreshAll();
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
-  assert.equal(component.selectedToolId(), "tool-a");
-  // First click: arm Tool confirm for "tool-a".
-  await component.startInstallTool();
+  const startsBefore = harness.invokeCtrl.recorder.filter(
+    (c) => c.command === "op_start",
+  ).length;
+  // First click on row A: arm Tool confirm for "tool-a".
+  await component.startInstallTool("tool-a");
   assert.equal(component.toolConfirmArmed(), "tool-a");
-  // Change the picker: arm disarms.
-  component.onToolSelected("tool-b");
-  assert.equal(component.toolConfirmArmed(), null);
-  assert.equal(component.selectedToolId(), "tool-b");
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((c) => c.command === "op_start").length,
+    startsBefore,
+    "first click on a row must arm, not start a job",
+  );
+  // Clicking another row arms B and never confirms A.
+  await component.startInstallTool("tool-b");
+  assert.equal(component.toolConfirmArmed(), "tool-b");
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((c) => c.command === "op_start").length,
+    startsBefore,
+    "switching rows must not confirm the previous row",
+  );
   // First click Sync OpenCode: arm sync.
   await component.startSyncAgents("opencode");
-  assert.equal(component.syncConfirmArmed(), "opencode");
+  assert.equal(component.syncConfirmArmed()?.name, "opencode");
   // Mismatched second click on Sync Pi: re-arm
   // (syncConfirmArmed becomes "pi" but does NOT
   // accidentally confirm "opencode").
   await component.startSyncAgents("pi");
-  assert.equal(component.syncConfirmArmed(), "pi");});
+  assert.equal(component.syncConfirmArmed()?.name, "pi");
+});
+
+test("tool row second click confirms only its own tool_id", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  harness.invokeCtrl.enqueue("op_current", () => view("0", null));
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/x" },
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({
+    agents: [],
+    error: null,
+  }));
+  harness.invokeCtrl.enqueue("tool_catalog_status", () => ({
+    rows: [
+      { tool_id: "tool-a", display: "Tool A", status: "not installed", detail: "", destination: "/a" },
+      { tool_id: "tool-b", display: "Tool B", status: "installed", detail: "", destination: "/b" },
+    ],
+  }));
+  harness.invokeCtrl.enqueue("permission_keys", () => ({ keys: [] }));
+  await component.ngOnInit();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  // Arm A, switch to B (must not confirm A), then confirm B.
+  await component.startInstallTool("tool-a");
+  await component.startInstallTool("tool-b");
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((c) => c.command === "op_start").length,
+    0,
+  );
+  harness.invokeCtrl.enqueue("op_start", () => ({
+    job_id: "job-tool",
+    view: view("1", snapshot({ id: "job-tool", phase: "running" })),
+  }));
+  await component.startInstallTool("tool-b");
+  const starts = harness.invokeCtrl.recorder.filter(
+    (c) => c.command === "op_start",
+  );
+  assert.equal(starts.length, 1);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(starts[0].args.request)),
+    { kind: "install_tool", tool_id: "tool-b" },
+  );
+  assert.equal(component.toolConfirmArmed(), null);
+  component.ngOnDestroy();
+});
 
 test("job-report-observed-state-partial-count", async () => {
   const harness = await setup();
@@ -3627,6 +3694,7 @@ test("unhealthy-terminal-no-timer-loop-fresh-retry-drains", async () => {
       "1",
       snapshot({
         id: "job-UT",
+        request: { kind: "install_tool", tool_id: "tool-ut" },
         phase: "finished",
         finish: "completed",
       }),
@@ -3753,6 +3821,7 @@ test("metadata-late-after-destroy-ignored", async () => {
       "1",
       snapshot({
         id: "job-MD",
+        request: { kind: "install_tool", tool_id: "tool-md" },
         phase: "finished",
         finish: "completed",
       }),
@@ -3779,11 +3848,10 @@ test("metadata-late-after-destroy-ignored", async () => {
       { rows: [{ tool_id: "late-tool", display: "Late", status: "ok", detail: "", destination: "/late" }] },
     ),
   );
-  assert.ok(
-    harness.invokeCtrl.resolvePending(
-      (c) => c.command === "permission_keys",
-      { keys: ["late-key"] },
-    ),
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((c) => c.command === "permission_keys").length,
+    1,
+    "tool install terminal refreshes only the tool catalog, not permission keys",
   );
   await new Promise((r) => setImmediate(r));
   // The signals were NOT updated (the
@@ -3792,79 +3860,40 @@ test("metadata-late-after-destroy-ignored", async () => {
   assert.deepEqual(component.knownPermissionKeys(), []);
 });
 
-/** Cover the "toolpicker change does not kill
- *  Sync timer" scenario. The user arms the
- *  Sync confirmation (which arms the shared
- *  `actionConfirmTimer` for 5 seconds). The
- *  user changes the tool picker. The Tool
- *  confirm flag is disarmed, but the shared
- *  `actionConfirmTimer` MUST stay armed so
- *  the Sync confirmation's lifetime is not
- *  killed by a picker change. The previous
- *  design cancelled the shared timer, which
- *  meant a Sync arm could be killed by a
- *  picker change. */
-test("toolpicker-does-not-kill-shared-action-timer", async () => {
-  const harness = await setup();
-  const component = newComponent(harness);
-  harness.invokeCtrl.enqueue("op_current", () => view("0", null));
-  harness.invokeCtrl.enqueue("settings_status", () => ({
-    settings_file: "/x",
-    status: { kind: "ready", checkout_path: "/x" },
-  }));
-  harness.invokeCtrl.enqueue("list_agents", () => ({
-    agents: [],
-    error: null,
-  }));
-  // Pre-arm a tool catalog with two entries
-  // so the picker has content.
-  harness.invokeCtrl.enqueue("tool_catalog_status", () => ({
-    rows: [
-      { tool_id: "tool-a", display: "A", status: "ok", detail: "", destination: "/a" },
-      { tool_id: "tool-b", display: "B", status: "ok", detail: "", destination: "/b" },
-    ],
-  }));
-  harness.invokeCtrl.enqueue("permission_keys", () => ({ keys: [] }));
-  await component.ngOnInit();
-  await new Promise((r) => setImmediate(r));
-  await new Promise((r) => setImmediate(r));
-  // Arm the Sync confirmation. The shared
-  // `actionConfirmTimer` is running.
-  await component.startSyncAgents("opencode");
-  await new Promise((r) => setImmediate(r));
-  assert.equal(component.syncConfirmArmed(), "opencode");
-  assert.notEqual(component["actionConfirmTimer"], null);
-  const timerBefore = component["actionConfirmTimer"];
-  // Change the picker. The shared timer MUST
-  // stay running.
-  component.onToolSelected("tool-b");
-  assert.equal(component["actionConfirmTimer"], timerBefore);
-  // The Sync confirmation is still armed.
-  assert.equal(component.syncConfirmArmed(), "opencode");
-});
-
 test("operation-plan read-only inventory preserves wire labels and renders paths", async () => {
   const harness = await setup();
   const component = newComponent(harness);
   component.mutationsEnabled.set(true);
+  component["applyDestinations"]([
+    { name: "OpenCode", path: "/targets/opencode" },
+    { name: "Pi", path: "/targets/pi" },
+  ]);
+  component["applySkillDestinations"]([
+    { name: "SkillDest", path: "/targets/skills" },
+  ]);
   harness.invokeCtrl.planDefault = inventoryPlan;
   await component.refreshPlans();
   const calls = harness.invokeCtrl.recorder;
   assert.deepEqual(calls.map((c) => c.command), ["operation_plan", "operation_plan", "operation_plan"]);
   assert.deepEqual(JSON.parse(JSON.stringify(calls.map((c) => c.args.request))), [
-    { kind: "sync_agents", target: "opencode" }, { kind: "sync_agents", target: "pi" }, { kind: "install_skills" },
+    { kind: "sync_agents", destination: "OpenCode", destination_path: "/targets/opencode" },
+    { kind: "sync_agents", destination: "Pi", destination_path: "/targets/pi" },
+    { kind: "install_skills", destination: "SkillDest", destination_path: "/targets/skills" },
   ]);
-  for (const id of ["opencode", "pi", "skills"]) {
+  for (const id of ["destination:OpenCode", "destination:Pi", "skill-destination:SkillDest"]) {
+    const name = id.startsWith("skill-destination:")
+      ? id.slice("skill-destination:".length)
+      : id.slice("destination:".length);
     assert.equal(component.plans()[id].plan.rows[0].status, "root label verbatim");
-    assert.equal(component.plans()[id].plan.rows[0].target_path, `/actual/${id}/inventory-item`);
+    assert.equal(component.plans()[id].plan.rows[0].target_path, `/actual/${name}/inventory-item`);
   }
   const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
   for (const field of ["status", "source_path", "target_path", "source_hash", "target_hash", "owned_hash", "reason"]) {
     assert.ok(html.includes(`row.${field}`), `renders wire ${field}`);
   }
-  assert.ok(html.includes("STALE — retained previous snapshot"));
+  assert.ok(html.includes("Mostrando el plan anterior; puede estar desactualizado."));
   assert.ok(!html.includes("not an executable plan"));
-  assert.ok(html.includes("No plan rows in this snapshot."));
+  assert.ok(html.includes("No hay skills para sincronizar."));
   assert.ok(!html.includes("Target writes to the\n      configured checkout"));
   component.ngOnDestroy();
 });
@@ -3873,16 +3902,23 @@ test("operation-plan failed refresh retains previous snapshot; empty is valid", 
   const harness = await setup();
   const component = newComponent(harness);
   component.mutationsEnabled.set(true);
+  component.destinations.set([
+    { name: "OpenCode", path: "/targets/opencode" },
+    { name: "Pi", path: "/targets/pi" },
+  ]);
+  component.skillDestinations.set([
+    { name: "SkillDest", path: "/targets/skills" },
+  ]);
   await component.refreshPlans();
-  assert.equal(component.plans().skills.plan.rows.length, 0);
-  assert.equal(component.plans().skills.error, null);
+  assert.equal(component.plans()["skill-destination:SkillDest"].plan.rows.length, 0);
+  assert.equal(component.plans()["skill-destination:SkillDest"].error, null);
   harness.invokeCtrl.planDefault = inventoryPlan;
   await component.refreshPlans();
-  const old = component.plans().skills.plan;
+  const old = component.plans()["skill-destination:SkillDest"].plan;
   for (let i = 0; i < 3; i++) harness.invokeCtrl.enqueue("operation_plan", () => { throw new Error("state is malformed"); });
   await component.refreshPlans();
-  assert.equal(component.plans().skills.plan, old);
-  for (const id of ["opencode", "pi", "skills"]) {
+  assert.equal(component.plans()["skill-destination:SkillDest"].plan, old);
+  for (const id of ["destination:OpenCode", "destination:Pi", "skill-destination:SkillDest"]) {
     assert.equal(component.plans()[id].error, "state is malformed");
     assert.equal(component.plans()[id].loading, false);
   }
@@ -3894,31 +3930,55 @@ for (const invalidate of ["destroy", "connection"]) {
     const harness = await setup();
     const component = newComponent(harness);
     component.mutationsEnabled.set(true);
+    component.destinations.set([
+      { name: "OpenCode", path: "/targets/opencode" },
+      { name: "Pi", path: "/targets/pi" },
+    ]);
+    component.skillDestinations.set([
+      { name: "SkillDest", path: "/targets/skills" },
+    ]);
     await component.refreshPlans();
-    const old = component.plans().skills.plan;
+    const old = component.plans()["skill-destination:SkillDest"].plan;
     harness.invokeCtrl.planDefault = null;
     const pending = component.refreshPlans();
     if (invalidate === "destroy") component.ngOnDestroy();
     else component["connectionGeneration"] += 1;
-    for (const id of ["opencode", "pi", "skills"]) {
+    const requests = [
+      { kind: "sync_agents", destination: "OpenCode", destination_path: "/targets/opencode" },
+      { kind: "sync_agents", destination: "Pi", destination_path: "/targets/pi" },
+      { kind: "install_skills", destination: "SkillDest", destination_path: "/targets/skills" },
+    ];
+    for (const request of requests) {
       assert.ok(harness.invokeCtrl.resolvePending(
-        (c) => c.command === "operation_plan" && (c.args.request.target ?? "skills") === id,
-        inventoryPlan({ request: id === "skills" ? { kind: "install_skills" } : { kind: "sync_agents", target: id } }),
+        (c) => c.command === "operation_plan" &&
+          c.args.request.kind === request.kind &&
+          (request.kind === "install_skills" || c.args.request.destination === request.destination),
+        inventoryPlan({ request }),
       ));
     }
     await pending;
-    assert.equal(component.plans().skills.plan, old);
-    assert.equal(component.plans().skills.error, null);
+    assert.equal(component.plans()["skill-destination:SkillDest"].plan, old);
+    assert.equal(component.plans()["skill-destination:SkillDest"].error, null);
     component.ngOnDestroy();
   });
 }
 
 for (const finish of ["completed", "cancelled", "failed"]) {
-  test(`operation-plan bootstrap and terminal ${finish} refresh each inventory once`, async () => {
+  test(`operation-plan bootstrap and terminal ${finish} refresh only the bound destination`, async () => {
     const harness = await setup();
     const component = newComponent(harness);
     const armRefresh = () => {
-      harness.invokeCtrl.enqueue("settings_status", () => ({ settings_file: "/settings", status: { kind: "empty" } }));
+      harness.invokeCtrl.enqueue("settings_status", () => ({
+        settings_file: "/settings",
+        status: { kind: "empty" },
+        destinations: [
+          { name: "OpenCode", path: "/targets/opencode" },
+          { name: "Pi", path: "/targets/pi" },
+        ],
+        skill_destinations: [
+          { name: "SkillDest", path: "/targets/skills" },
+        ],
+      }));
       harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: "configure checkout" }));
       harness.invokeCtrl.enqueue("tool_catalog_status", () => ({ rows: [] }));
       harness.invokeCtrl.enqueue("permission_keys", () => ({ keys: [] }));
@@ -3927,22 +3987,29 @@ for (const finish of ["completed", "cancelled", "failed"]) {
     armRefresh();
     await component.ngOnInit();
     await new Promise((r) => setImmediate(r));
-    assert.equal(harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan").length, 3);
+    {
+      const initial = harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan");
+      assert.equal(initial.length, 3);
+    }
     component.editDraft.set(editorResponse().agent);
     const draft = component.editDraft();
-    armRefresh();
-    const terminal = view("1", snapshot({ id: `job-plan-${finish}`, phase: "finished", finish }));
+    const terminal = view("1", snapshot({
+      id: `job-plan-${finish}`,
+      request: { kind: "sync_agents", destination: "OpenCode", destination_path: "/targets/opencode" },
+      phase: "finished",
+      finish,
+    }));
     harness.listenCtrl.fire("agenthd-operation", terminal);
     await new Promise((r) => setTimeout(r, 10));
     harness.listenCtrl.fire("agenthd-operation", terminal);
     await new Promise((r) => setTimeout(r, 10));
-    assert.equal(harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan").length, 6);
-    for (const id of ["opencode", "pi", "skills"]) {
-      assert.equal(harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan" &&
-        (c.args.request.target ?? "skills") === id).length, 2, `${id}: bootstrap + one terminal refresh`);
-    }
+    const plans = harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan");
+    assert.equal(plans.length, 4, "only the bound destination plan refreshes once");
+    assert.equal(plans.filter((c) => c.args.request.destination === "OpenCode").length, 2);
+    assert.equal(plans.filter((c) => c.args.request.destination === "Pi").length, 1);
+    assert.equal(plans.filter((c) => c.args.request.destination === "SkillDest").length, 1);
     assert.equal(component.editDraft(), draft);
-    assert.equal(component.plans().skills.error, null);
+    assert.equal(component.plans()["skill-destination:SkillDest"].error, null);
     assert.equal(component.toolCatalogError(), null, "empty Settings does not block tool metadata");
     component.ngOnDestroy();
   });
@@ -3952,17 +4019,22 @@ test("operation-plan RefreshAll failure does not block independent metadata or d
   const harness = await setup();
   const component = newComponent(harness);
   component.mutationsEnabled.set(true);
+  component.skillDestinations.set([{ name: "SkillDest", path: "/targets/skills" }]);
   await component.refreshPlans();
   component.editDraft.set(editorResponse().agent);
   const draft = component.editDraft();
-  harness.invokeCtrl.enqueue("settings_status", () => ({ settings_file: "/settings", status: { kind: "empty" } }));
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/settings",
+    status: { kind: "empty" },
+    skill_destinations: [{ name: "SkillDest", path: "/targets/skills" }],
+  }));
   harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: "configure checkout" }));
   harness.invokeCtrl.enqueue("tool_catalog_status", () => ({ rows: [{ tool_id: "independent", display: "Tool", status: "not installed", detail: "", destination: "/tool" }] }));
   harness.invokeCtrl.enqueue("permission_keys", () => ({ keys: ["bash"] }));
-  for (let i = 0; i < 3; i++) harness.invokeCtrl.enqueue("operation_plan", () => { throw new Error("configure checkout first"); });
+  for (let i = 0; i < 2; i++) harness.invokeCtrl.enqueue("operation_plan", () => { throw new Error("configure checkout first"); });
   await component.refreshAll();
-  assert.equal(component.plans().skills.error, "configure checkout first");
-  assert.equal(component.plans().skills.plan.rows.length, 0);
+  assert.equal(component.plans()["skill-destination:SkillDest"].error, "configure checkout first");
+  assert.equal(component.plans()["skill-destination:SkillDest"].plan.rows.length, 0);
   assert.equal(component.toolCatalog()[0].tool_id, "independent");
   assert.equal(component.knownPermissionKeys()[0], "bash");
   assert.equal(component.editDraft(), draft);
@@ -4017,21 +4089,23 @@ test("view navigation: setView flips readonly signal without IPC", async () => {
 
   // Default view.
   assert.equal(component.activeView(), "agents");
-  assert.equal(component.activeViewTitle(), "Agents");
+  assert.equal(component.activeViewTitle(), "Agentes");
   // setView flips the signal.
   component.setView("sync");
   assert.equal(component.activeView(), "sync");
-  assert.equal(component.activeViewTitle(), "Sync & Plans");
+  assert.equal(component.activeViewTitle(), "Sincronización");
+  component.setView("skills");
+  assert.equal(component.activeViewTitle(), "Skills");
   component.setView("tools");
-  assert.equal(component.activeViewTitle(), "Tools");
+  assert.equal(component.activeViewTitle(), "Herramientas");
   component.setView("models");
-  assert.equal(component.activeViewTitle(), "Models");
+  assert.equal(component.activeViewTitle(), "Modelos");
   component.setView("settings");
-  assert.equal(component.activeViewTitle(), "Settings");
+  assert.equal(component.activeViewTitle(), "Ajustes");
   assert.deepEqual(
     JSON.parse(JSON.stringify(component.views.map((v) => v.id))),
-    ["agents", "sync", "tools", "models", "settings"],
-    "sidebar exposes exactly the five remaining views",
+    ["agents", "sync", "skills", "tools", "models", "settings"],
+    "sidebar exposes Sync and Skills as separate views",
   );
   // setView back to agents.
   component.setView("agents");
@@ -4157,9 +4231,9 @@ test("view navigation: badge / count helpers", async () => {
   await component.ngOnInit();
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
-  // Agents count = 2.
+  // Agents count = 2; Sync count tracks configured destinations.
   assert.equal(component.viewBadgeCount("agents"), 2);
-  assert.equal(component.viewBadgeCount("sync"), 2);
+  assert.equal(component.viewBadgeCount("sync"), null);
   // Settings: stale warning badge.
   assert.equal(component.viewBadgeWarning("settings"), true);
   // Tools: empty catalog, no warning.
@@ -4316,6 +4390,10 @@ test("static-a11y: permission <select> inside editor has a key-specific aria-lab
     /permission/i.test(block),
     "permission <select> aria-label must mention the permission concept",
   );
+  assert.ok(
+    block.includes("permissionValue(d, key)"),
+    "permission value must use an own-property helper (valid 'constructor' key)",
+  );
   // Sanity: the four permission-mode options are still
   // present and untouched.
   assert.ok(block.includes('value="allow"'));
@@ -4449,7 +4527,7 @@ test("static-template: contextual Cancel and Retry are minimal and properly gate
       "each Cancel button must be gated by activeJob() so it appears only while executing",
     );
     assert.ok(
-      html.slice(idx, idx + 300).includes("Cancelar"),
+      html.slice(idx, idx + 500).includes("Cancelar"),
       "Cancel button label must remain Cancelar",
     );
   }
@@ -4460,7 +4538,7 @@ test("static-template: contextual Cancel and Retry are minimal and properly gate
       "each Retry button must be gated by connectionRetryAvailable()",
     );
     assert.ok(
-      html.slice(idx, idx + 300).includes("Reintentar"),
+      html.slice(idx, idx + 500).includes("Reintentar"),
       "Retry button label must remain Reintentar",
     );
   }
@@ -4511,7 +4589,7 @@ test("contextual operation helpers: only expose retry/error when applicable", as
   assert.equal(component.reloadRequired(), null);
   assert.deepEqual(
     JSON.parse(JSON.stringify(component.views.map((v) => v.id))),
-    ["agents", "sync", "tools", "models", "settings"],
+    ["agents", "sync", "skills", "tools", "models", "settings"],
   );
   // Presentational label helpers remain tolerant of unknown values.
   assert.equal(component.activityOperationLabel("sync_agents"), "Sincronizar agentes");
@@ -5539,7 +5617,7 @@ test("editorTitle: New agent when original_name is null, Edit agent otherwise", 
   const component = newComponent(harness);
   // No context yet: the helper returns the safe
   // default.
-  assert.equal(component.editorTitle(), "Agent");
+  assert.equal(component.editorTitle(), "Agente");
   component.mutationsEnabled.set(true);
   // Open a new agent (original_name: null).
   harness.invokeCtrl.enqueue(
@@ -5553,7 +5631,7 @@ test("editorTitle: New agent when original_name is null, Edit agent otherwise", 
     }),
   );
   await component.newAgent();
-  assert.equal(component.editorTitle(), "New agent");
+  assert.equal(component.editorTitle(), "Nuevo agente");
   // Close + open an existing agent.
   component.closeEditor();
   harness.invokeCtrl.enqueue(
@@ -5570,7 +5648,7 @@ test("editorTitle: New agent when original_name is null, Edit agent otherwise", 
     }),
   );
   await component.openEditor("scout");
-  assert.equal(component.editorTitle(), "Edit agent");
+  assert.equal(component.editorTitle(), "Editar agente");
 });
 
 test("discoverModels: terminal does not overwrite draft model", async () => {
@@ -5682,7 +5760,7 @@ test("agent search: filters by name, description, model and mode case-insensitiv
   component.agents.set(roster);
   assert.equal(component.agentSearchTerm(), "");
   assert.equal(component.agentSearchActive(), false);
-  assert.equal(component.agentSearchCountLabel(), "3 agents");
+  assert.equal(component.agentSearchCountLabel(), "3 agentes");
   assert.deepEqual(
     component.filteredAgents().map((a) => a.name),
     ["scout", "reviewer", "implementer"],
@@ -5691,7 +5769,7 @@ test("agent search: filters by name, description, model and mode case-insensitiv
   component.onAgentSearchInput("  SCOUT ");
   assert.equal(component.agentSearchActive(), true);
   assert.deepEqual(component.filteredAgents().map((a) => a.name), ["scout"]);
-  assert.equal(component.agentSearchCountLabel(), "1 of 3 agents");
+  assert.equal(component.agentSearchCountLabel(), "1 de 3 agentes");
 
   component.onAgentSearchInput("risky changes");
   assert.deepEqual(component.filteredAgents().map((a) => a.name), ["reviewer"]);
@@ -5704,19 +5782,19 @@ test("agent search: filters by name, description, model and mode case-insensitiv
 
   component.onAgentSearchInput("   ");
   assert.equal(component.agentSearchActive(), false);
-  assert.equal(component.agentSearchCountLabel(), "3 agents");
+  assert.equal(component.agentSearchCountLabel(), "3 agentes");
   assert.equal(component.filteredAgents().length, 3);
 
   component.onAgentSearchInput("no-such-agent");
   assert.equal(component.filteredAgents().length, 0);
-  assert.equal(component.agentSearchCountLabel(), "0 of 3 agents");
+  assert.equal(component.agentSearchCountLabel(), "0 de 3 agentes");
   assert.equal(component.agents().length, 3, "search must not mutate the canonical list");
   assert.equal(harness.invokeCtrl.recorder.length, 0, "search is local UI state only");
 
   component.clearAgentSearch();
   assert.equal(component.agentSearchTerm(), "");
   assert.equal(component.agentSearchActive(), false);
-  assert.equal(component.agentSearchCountLabel(), "3 agents");
+  assert.equal(component.agentSearchCountLabel(), "3 agentes");
   assert.deepEqual(
     component.filteredAgents().map((a) => a.name),
     ["scout", "reviewer", "implementer"],
@@ -5736,11 +5814,14 @@ test("static-template: agents search exposes accessible input, clear, count and 
   const block = html.slice(start, end);
   assert.ok(block.includes('id="agent-search"'), "agent search input must exist");
   assert.match(block, /type="search"/);
-  assert.match(block, /<label for="agent-search">Search agents<\/label>/);
+  assert.match(block, /<label for="agent-search">Buscar<\/label>/);
   assert.match(
     block,
-    /aria-label="Search agents by name, description, model or mode"/,
+    /aria-label="Buscar agentes por nombre, descripción, modelo, respaldos o modo"/,
   );
+  assert.match(block, /aria-label="Filtrar por modelo"/);
+  assert.match(block, /aria-label="Filtrar por modo"/);
+  assert.match(block, /aria-label="Filtrar por estado de sincronización"/);
   assert.match(block, /aria-controls="agents-list"/);
   assert.match(block, /aria-describedby="agent-search-count"/);
   assert.match(
@@ -5749,14 +5830,14 @@ test("static-template: agents search exposes accessible input, clear, count and 
   );
   assert.match(block, /@if \(agentSearchTerm\(\)\)[\s\S]{0,400}class="secondary agent-search-clear"/);
   assert.match(block, /\(click\)="clearAgentSearch\(\)"/);
-  assert.match(block, /aria-label="Clear agent search"/);
+  assert.match(block, /aria-label="Limpiar búsqueda"/);
   assert.match(
     block,
     /id="agent-search-count"[\s\S]{0,160}role="status"[\s\S]{0,160}agentSearchCountLabel\(\)/,
   );
   assert.match(block, /@for \(a of filteredAgents\(\); track a\.name\)/);
-  assert.match(block, /<ul class="agents" id="agents-list" aria-label="Agents">/);
-  assert.match(block, /No agents match your search/);
+  assert.match(block, /<ul class="agents" id="agents-list" aria-label="Agentes">/);
+  assert.match(block, /Ningún agente coincide con la búsqueda o los filtros/);
   assert.match(block, /class="agents-empty" role="status"/);
   const css = readFileSync(
     resolvePath(__dirname, "src/styles.css"),
@@ -5856,11 +5937,14 @@ test("static-template: agent card uses CSS flex with gap, no fragile '·' text",
   assert.ok(/class="agent-badge"/.test(headBlock), "mode label must be a dedicated badge");
   // The Edit button has an aria-label and title
   // for screen-reader / keyboard access.
-  const editIdx = headBlock.indexOf("(click)=\"captureOpener($event); openEditor(a.name)\"");
+  const editIdx = headBlock.indexOf("captureOpener($event); openEditor(a.name)");
   assert.ok(editIdx > 0, "Edit button must be wired with captureOpener + openEditor");
-  const editBlock = headBlock.slice(editIdx, editIdx + 400);
+  const editBlock = headBlock.slice(editIdx, editIdx + 500);
   assert.ok(/\[attr\.aria-label\]/.test(editBlock), "Edit button must carry aria-label");
   assert.ok(/\[title\]/.test(editBlock), "Edit button must carry a title");
+  assert.ok(headBlock.includes("duplicateAgent(a.name)"), "Duplicate action must be in secondary menu");
+  assert.ok(headBlock.includes("renameAgent(a.name)"), "Rename action must be in secondary menu");
+  assert.ok(headBlock.includes("deleteAgent(a.name)"), "Delete action must be in secondary menu");
 });
 
 /** Find the offset of the closing tag that matches
@@ -5905,12 +5989,12 @@ test("static-template: agent card has only 'New agent' button, no inline name in
     "utf8",
   );
   // Locate the agents card-actions block.
-  const agentsHeader = html.indexOf("Agents");
+  const agentsHeader = html.indexOf('aria-label="Agentes"');
   const actionsOpen = html.indexOf("class=\"card-actions\"", agentsHeader);
   const actionsClose = html.indexOf("</div>", actionsOpen);
   const actionsBlock = html.slice(actionsOpen, actionsClose);
   // The New agent button is the only New affordance.
-  assert.ok(/New agent/.test(actionsBlock), "agents card must render a 'New agent' button");
+  assert.ok(/Nuevo agente/.test(actionsBlock), "agents card must render a 'Nuevo agente' button");
   // The newAgentName input / label that the
   // previous design used to render inline is
   // removed. Assert no input bound to
@@ -5949,10 +6033,10 @@ test("static-template: editor dialog carries aria-labelledby + accessible close 
   // The close button has both an aria-label and a
   // title so screen-reader + keyboard users have a
   // discoverable close affordance.
-  const closeIdx = html.indexOf('aria-label="Close editor"');
-  assert.ok(closeIdx > 0, "close button must carry aria-label='Close editor'");
+  const closeIdx = html.indexOf('aria-label="Cerrar editor"');
+  assert.ok(closeIdx > 0, "close button must carry aria-label='Cerrar editor'");
   assert.ok(
-    html.indexOf('title="Close editor"') > 0,
+    html.indexOf('title="Cerrar editor"') > 0,
     "close button must carry a title",
   );
   // The (cancel) handler is wired (Escape routes
@@ -6002,7 +6086,7 @@ test("static-template: editor dialog has no activity block and keeps contextual 
     header.slice(0, cancelIdx).includes("@if (activeJob())"),
     "editor Cancel must be gated by activeJob()",
   );
-  assert.match(header.slice(cancelIdx, cancelIdx + 250), /Cancelar/);
+  assert.match(header.slice(cancelIdx, cancelIdx + 500), /Cancelar/);
   // Retry/error stays in the notices region, only when needed.
   const noticesOpen = dialog.indexOf('class="editor-notices"');
   const footerOpen = dialog.indexOf('class="card-footer editor-footer"');
@@ -6023,7 +6107,7 @@ test("static-template: editor dialog has no activity block and keeps contextual 
     notices.slice(0, retryIdx).includes("@if (connectionRetryAvailable())"),
     "editor Retry must be gated by connectionRetryAvailable()",
   );
-  assert.match(notices.slice(retryIdx, retryIdx + 250), /Reintentar/);
+  assert.match(notices.slice(retryIdx, retryIdx + 500), /Reintentar/);
   // The editor's fixed footer remains intact.
   assert.ok(dialog.includes('class="card-footer editor-footer"'));
 });
@@ -6239,11 +6323,11 @@ test("static-template: model chain exposes CDK drag-drop, single picker and reor
   assert.ok(html.includes("applyDiscoveryGroup(g.base)"));
   assert.ok(html.includes("onDiscoveryVariantChange(g.base"));
   // One ordered chain: primary row + numbered fallback rows.
-  assert.ok(dialog.includes("Primary"));
-  assert.ok(dialog.includes("'Fallback ' + i"));
-  assert.ok(dialog.includes("Inherit default model"));
-  assert.ok(dialog.includes("[attr.aria-label]=\"'Move ' +"));
-  assert.ok(dialog.includes("[attr.aria-label]=\"'Remove ' +"));
+  assert.ok(dialog.includes("Principal"));
+  assert.ok(dialog.includes("'Respaldo ' + i"));
+  assert.ok(dialog.includes("Heredar modelo por defecto"));
+  assert.ok(dialog.includes("[attr.aria-label]=\"'Subir ' +"));
+  assert.ok(dialog.includes("[attr.aria-label]=\"'Quitar ' +"));
   // The separate primary/fallback pickers are gone.
   for (const gone of [
     "edit-agent-fallback-search",
@@ -6340,8 +6424,8 @@ test("static-template: editor dialog footer has Delete / Discard / Save", () => 
   );
   // Save has the Saving... / Save label
   // (same as the inline editor).
-  assert.ok(/Saving/.test(footerBlock));
-  assert.ok(/Save/.test(footerBlock));
+  assert.ok(/Guardando/.test(footerBlock));
+  assert.ok(/Guardar/.test(footerBlock));
 });
 
 test("static-template: editor uses #editorDialog template reference variable", () => {
@@ -6420,6 +6504,7 @@ function makeFakeDialog() {
         close() { calls.push("close"); this.open = false; },
         open: false,
         getBoundingClientRect() { return { left: 100, top: 100, right: 500, bottom: 400 }; },
+        querySelector() { return null; },
       },
     },
   };
@@ -6821,8 +6906,8 @@ test("agent-cards: name + badge live in separate elements with own-column/row CS
   //    by literal text.
   assert.ok(/class="agent-name"[^>]*>{{\s*a\.name\s*}}<\/span>/.test(html),
     "agent-name must be its own element rendering a.name verbatim");
-  assert.ok(/class="agent-badge"[^>]*>{{\s*a\.mode\s*}}<\/span>/.test(html),
-    "agent-badge must be its own element rendering a.mode verbatim");
+  assert.ok(/class="agent-badge"[^>]*>{{\s*agentModeLabel\(a\.mode\)\s*}}<\/span>/.test(html),
+    "agent-badge must be its own element rendering the Spanish mode label");
   // The agent-row container exists. The class
   // attribute can be on the same or a different
   // line; the regex handles both.
@@ -6948,7 +7033,7 @@ test("static-template: editor dialog separates main form, contextual sidebar, no
     const idx = dialog.indexOf(token);
     assert.ok(idx > sidebarIdx, `${token} must live in the contextual sidebar`);
   }
-  assert.match(dialog, /<aside class="editor-sidebar" aria-label="Configuration">/);
+  assert.match(dialog, /<aside class="editor-sidebar" aria-label="Configuración">/);
   assert.equal(dialog.includes('data-testid="editor-activity"'), false);
 
   // Notices live between the scrolling layout and the footer
@@ -7010,8 +7095,8 @@ test("editor-close: prominent 42x42 button with hover red tint and accessible na
     "utf8",
   );
   // The X close button has `aria-label="Close editor"`.
-  assert.ok(/aria-label="Close editor"/.test(html),
-    "X close button must have aria-label='Close editor'");
+  assert.ok(/aria-label="Cerrar editor"/.test(html),
+    "X close button must have aria-label='Cerrar editor'");
   assert.match(html, /class="editor-close"/);
   assert.match(css.split(".editor-close {")[1]?.split("}")[0] ?? "",
     /background:\s*var\(--slate-bg-elev-2\)/);
@@ -7236,7 +7321,12 @@ test("stream-reconnect: terminal refresh drains once after resync, not while dis
   component["handleStreamDisconnected"](myGen, myConn);
   harness.listenCtrl.fire(
     "agenthd-operation",
-    view("1", snapshot({ id: "job-offline", phase: "finished", finish: "completed" })),
+    view("1", snapshot({
+      id: "job-offline",
+      request: { kind: "install_tool", tool_id: "tool-offline" },
+      phase: "finished",
+      finish: "completed",
+    })),
   );
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setTimeout(r, 5));
@@ -7253,7 +7343,12 @@ test("stream-reconnect: terminal refresh drains once after resync, not while dis
     "terminal refresh must stay parked while the stream is disconnected",
   );
 
-  harness.invokeCtrl.enqueue("op_current", () => view("1", snapshot({ id: "job-offline", phase: "finished", finish: "completed" })));
+  harness.invokeCtrl.enqueue("op_current", () => view("1", snapshot({
+    id: "job-offline",
+    request: { kind: "install_tool", tool_id: "tool-offline" },
+    phase: "finished",
+    finish: "completed",
+  })));
   harness.invokeCtrl.enqueue("settings_status", () => ({
     settings_file: "/x",
     status: { kind: "ready", checkout_path: "/x" },
@@ -7272,11 +7367,11 @@ test("stream-reconnect: terminal refresh drains once after resync, not while dis
     keys: count("permission_keys"),
   };
   assert.deepEqual(after, {
-    settings: baseline.settings + 1,
-    agents: baseline.agents + 1,
+    settings: baseline.settings,
+    agents: baseline.agents,
     tools: baseline.tools + 1,
-    keys: baseline.keys + 1,
-  }, "resync must drain the parked terminal refresh exactly once");
+    keys: baseline.keys,
+  }, "resync drains only the corresponding parked terminal resource exactly once");
 
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setTimeout(r, 5));
@@ -7292,7 +7387,7 @@ test("stream-reconnect: terminal refresh drains once after resync, not while dis
   );
 });
 
-test("static-template: five views share one card pattern and icon tooltips", () => {
+test("static-template: six views share one card pattern and icon tooltips", () => {
   const html = readFileSync(
     resolvePath(__dirname, "src/app/app.component.html"),
     "utf8",
@@ -7305,14 +7400,14 @@ test("static-template: five views share one card pattern and icon tooltips", () 
   assert.equal(
     (html.match(/class="view-card gap-0 overflow-visible py-0"/g) ?? []).length,
     9,
-    "all nine view cards share the same card primitive and spacing",
+    "all view cards share the same card primitive and spacing",
   );
   assert.equal(
     (html.match(/\bhlmCard\b/g) ?? []).length,
     9,
-    "all nine view cards use the Spartan card directive",
+    "all view cards use the Spartan card directive",
   );
-  for (const id of ["agents", "sync", "tools", "models", "settings"]) {
+  for (const id of ["agents", "sync", "skills", "tools", "models", "settings"]) {
     const start = html.indexOf(
       `<div class="view" [hidden]="activeView() !== '${id}'">`,
     );
@@ -7329,17 +7424,17 @@ test("static-template: five views share one card pattern and icon tooltips", () 
   assert.equal(html.includes("item(s)"), false);
   // Obvious icon-only actions keep accessible names and hover/focus tooltips.
   for (const label of [
-    "Refresh agents",
-    "Refresh plans",
-    "Refresh library status",
+    "Actualizar agentes",
+    "Actualizar planes",
+    "Actualizar estado",
   ]) {
     assert.ok(
       html.includes(`aria-label="${label}"`) && html.includes(`data-tooltip="${label}"`),
       `${label} icon button must expose aria-label and tooltip`,
     );
   }
-  assert.ok(html.includes('aria-label="Clear agent search"'));
-  assert.ok(html.includes('data-tooltip="Clear search"'));
+  assert.ok(html.includes('aria-label="Limpiar búsqueda"'));
+  assert.ok(html.includes('data-tooltip="Limpiar búsqueda"'));
   // Tooltip styles cover both hover and keyboard focus; shared toolbar styles exist.
   assert.match(css, /\[data-tooltip\]:hover::after,\s*\[data-tooltip\]:focus-visible::after/);
   assert.match(css, /\.view-toolbar\s*\{/);
@@ -7370,21 +7465,21 @@ test("static-template: editor uses SVG icon actions, shared tooltips and respons
   const closeIdx = dialog.indexOf('class="editor-close"');
   const closeBlock = dialog.slice(closeIdx, dialog.indexOf("</button>", closeIdx));
   assert.ok(closeBlock.includes("<svg"), "close button must render an SVG icon");
-  assert.ok(closeBlock.includes('aria-label="Close editor"'));
-  assert.ok(closeBlock.includes('title="Close editor"'));
-  assert.ok(closeBlock.includes('data-tooltip="Close editor"'));
+  assert.ok(closeBlock.includes('aria-label="Cerrar editor"'));
+  assert.ok(closeBlock.includes('title="Cerrar editor"'));
+  assert.ok(closeBlock.includes('data-tooltip="Cerrar editor"'));
   assert.ok(closeBlock.includes('data-tooltip-placement="left"'));
   const handleIdx = dialog.indexOf("cdkDragHandle");
   const handleBlock = dialog.slice(handleIdx, dialog.indexOf("</span>", handleIdx));
   assert.ok(handleBlock.includes("<svg"), "drag handle must render an SVG icon");
-  assert.ok(handleBlock.includes('aria-label="Drag to reorder"'));
-  assert.ok(handleBlock.includes('data-tooltip="Drag to reorder"'));
+  assert.ok(handleBlock.includes('aria-label="Arrastrar para reordenar"'));
+  assert.ok(handleBlock.includes('data-tooltip="Arrastrar para reordenar"'));
   assert.ok(handleBlock.includes('data-tooltip-placement="right"'));
-  for (const label of ["'Move ' +", "'Remove ' +"]) {
+  for (const label of ["'Subir ' +", "'Bajar ' +", "'Quitar ' +"]) {
     assert.ok(dialog.includes(`[attr.aria-label]="${label}`), `${label} accessible name must remain`);
     assert.ok(dialog.includes(`[attr.data-tooltip]="${label}`), `${label} tooltip must remain dynamic`);
   }
-  assert.ok(dialog.includes('data-tooltip="Remove permission key"'));
+  assert.ok(dialog.includes('data-tooltip="Quitar clave de permiso"'));
   assert.ok(
     (dialog.match(/data-tooltip-placement="left"/g) ?? []).length >= 4,
     "row actions must use the non-clipping left placement",
@@ -7415,7 +7510,7 @@ test("static-template: mobile tool rows stack with labels, search placeholder is
     "utf8",
   );
   // Tools keeps the desktop table but exposes labeled stacked cells on mobile.
-  for (const label of ["id", "name", "status", "detail", "destination"]) {
+  for (const label of ["id", "name", "status", "detail", "destination", "action"]) {
     assert.ok(
       html.includes(`data-label="${label}"`),
       `tool row must expose a visible mobile label for ${label}`,
@@ -7428,9 +7523,9 @@ test("static-template: mobile tool rows stack with labels, search placeholder is
   assert.match(css, /\.tool-cell::before\s*\{[\s\S]*?content:\s*attr\(data-label\)/);
   assert.match(css, /@media\s*\(width\s*<\s*48rem\)[\s\S]*?\.tool-cell::before\s*\{[\s\S]*?display:\s*block/);
   // Shortened agent placeholder, full accessible label preserved.
-  assert.ok(html.includes('placeholder="name, model, mode"'));
+  assert.ok(html.includes('placeholder="nombre, descripción, modelo o modo"'));
   assert.equal(html.includes('placeholder="name, description, model or mode"'), false);
-  assert.ok(html.includes('aria-label="Search agents by name, description, model or mode"'));
+  assert.ok(html.includes('aria-label="Buscar agentes por nombre, descripción, modelo, respaldos o modo"'));
   // Redundant prose subtitles are gone; risk/behavior notices remain.
   for (const removed of [
     "Companion for the agenthd library",
@@ -7444,8 +7539,10 @@ test("static-template: mobile tool rows stack with labels, search placeholder is
   ]) {
     assert.equal(html.includes(removed), false, `redundant subtitle must be removed: ${removed}`);
   }
-  assert.ok(html.includes("Safe sync can remove unchanged owned targets whose source was removed."));
-  assert.ok(html.includes("OpenCode-only; installation can remove unchanged owned skills whose source was removed."));
+  assert.ok(html.includes("Sincronizar es seguro: no borra archivos y no sobrescribe conflictos."));
+  assert.equal(html.includes("Solo OpenCode"), false);
+  assert.ok(html.includes("Los conflictos de Skills se conservan; no se sobrescriben automáticamente."));
+  assert.equal(html.includes("Instalar todas"), false);
   assert.ok(html.includes("Only the selected catalog entry is installed; cancel is cooperative."));
 });
 
@@ -7472,4 +7569,5996 @@ test("static-template: tools desktop table keeps readable ID/name widths with in
   assert.ok(destinationCell.includes("[overflow-wrap:anywhere]"));
   assert.ok(html.includes('class="tool-table-wrap overflow-x-auto'));
   assert.ok(html.includes("max-md:overflow-visible"));
+});
+
+test("static-template: tool rows own Spanish install confirmation without global selector", () => {
+  const html = readFileSync(
+    resolvePath(__dirname, "src/app/app.component.html"),
+    "utf8",
+  );
+  assert.equal(html.includes('id="tool-picker"'), false, "global tool selector must be removed");
+  assert.equal(html.includes('startInstallTool()'), false, "global install button must be removed");
+  assert.ok(html.includes('(click)="startInstallTool(t.tool_id)"'));
+  assert.ok(html.includes("@if (toolConfirmArmed() === t.tool_id) { Confirmar instalación } @else { Instalar }"));
+  const actionCell = html.slice(
+    html.indexOf('<td data-label="action"'),
+    html.indexOf("</td>", html.indexOf('<td data-label="action"')),
+  );
+  assert.ok(actionCell.includes("max-md:grid"), "install action stays visible on mobile");
+  assert.ok(actionCell.includes("startInstallTool(t.tool_id)"));
+  assert.ok(actionCell.includes("Confirmar instalación"));
+  assert.ok(actionCell.includes("Instalar"));
+});
+
+const SKILL_DEST_A = { name: "SkillsTeam", path: "/skills/team" };
+const SKILL_DEST_B = { name: "SkillsBeta", path: "/skills/beta" };
+
+const skillPlanKey = (destination) => `skill-destination:${destination.name}`;
+
+function skillsPlanFixture(rows, overrides = {}, destination = SKILL_DEST_A) {
+  const scopedRows = rows.map((row) => ({
+    destination: destination.name,
+    destination_path: destination.path,
+    ...row,
+  }));
+  return {
+    [skillPlanKey(destination)]: {
+      plan: {
+        kind: "install_skills",
+        destination: destination.name,
+        destination_path: destination.path,
+        checkout_path: "/configured",
+        rows: scopedRows,
+      },
+      error: null,
+      loading: false,
+      checkoutMismatch: false,
+      ...overrides,
+    },
+  };
+}
+
+function setSkillDestinations(component, destinations) {
+  component["applySkillDestinations"](destinations);
+}
+
+test("skills sync uses install_skills with destination+path and skill only for individual, one click", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+  });
+  setSkillDestinations(component, [SKILL_DEST_A]);
+  component.plans.set(skillsPlanFixture([
+    planRow("alpha", "install", { sourcePath: "/configured/skills/alpha", sourceHash: "alpha-source" }),
+    planRow("beta", "update", { sourcePath: "/configured/skills/beta", sourceHash: "beta-source" }),
+  ]));
+  const requests = [];
+  let seq = 0;
+  const armStart = () => harness.invokeCtrl.enqueue("op_start", (args) => {
+    requests.push(JSON.parse(JSON.stringify(args.request)));
+    seq += 1;
+    return {
+      job_id: `job-${seq}`,
+      view: view(String(seq), snapshot({
+        id: `job-${seq}`,
+        request: args.request,
+        phase: "running",
+      })),
+    };
+  });
+  const finish = (request) => {
+    seq += 1;
+    acceptTerminal(component, String(seq), snapshot({
+      id: `job-${requests.length}`,
+      request,
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "install_skills",
+        destination: request.destination,
+        destination_path: request.destination_path,
+        outcomes: [],
+      },
+    }));
+  };
+
+  // Whole-destination sync: one click, exact destination+path, no `skill`.
+  armStart();
+  await component.startSyncSkillsDestination(SKILL_DEST_A);
+  await tick();
+  assert.deepEqual(requests[0], {
+    kind: "install_skills",
+    destination: SKILL_DEST_A.name,
+    destination_path: SKILL_DEST_A.path,
+  });
+  assert.equal(Object.hasOwn(requests[0], "skill"), false);
+  assert.equal(component.skillRemovalConfirm(), null);
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((c) => c.command === "confirm_skill_removals").length,
+    0,
+    "one-click skills sync never deletes automatically",
+  );
+  finish(requests[0]);
+
+  // Individual sync: one click, exact destination+path plus `skill`.
+  armStart();
+  await component.startSyncSkill("alpha", SKILL_DEST_A);
+  await tick();
+  assert.deepEqual(requests[1], {
+    kind: "install_skills",
+    destination: SKILL_DEST_A.name,
+    destination_path: SKILL_DEST_A.path,
+    skill: "alpha",
+  });
+  assert.equal(harness.invokeCtrl.recorder.filter((c) => c.command === "op_start").length, 2);
+  assert.equal(harness.invokeCtrl.recorder.filter((c) => c.command === "confirm_skill_removals").length, 0);
+  component.ngOnDestroy();
+});
+
+test("skill shortcuts require fresh plans, source present, explicit destination with several and mutation gates", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+  });
+  setSkillDestinations(component, [SKILL_DEST_A, SKILL_DEST_B]);
+  const rawRows = [
+    planRow("alpha", "install", { sourcePath: "/configured/skills/alpha", sourceHash: "alpha-source" }),
+    { ...planRow("gone", "remove", { sourcePath: "/configured/skills/gone" }), source_hash: null },
+    planRow("ghost", "ghost", { sourcePath: "", sourceHash: "ghost-source" }),
+  ];
+  const fixture = skillsPlanFixture(rawRows, {}, SKILL_DEST_A);
+  const key = skillPlanKey(SKILL_DEST_A);
+  const base = fixture[key];
+  component.plans.set(fixture);
+  assert.equal(component.skillRowSyncBlocked(SKILL_DEST_A, "alpha"), false);
+  assert.equal(component.skillRowSyncBlocked(SKILL_DEST_A, "gone"), true);
+  assert.equal(component.skillRowSyncBlocked(SKILL_DEST_A, "ghost"), true);
+  assert.equal(component.skillRowSyncBlocked(SKILL_DEST_A, "missing"), true);
+  assert.equal(component.skillRowSyncBlocked(SKILL_DEST_B, "alpha"), true);
+  assert.equal(component.skillRowSyncBlocked(SKILL_DEST_A, "../escape"), true);
+
+  // Several destinations: omitting the destination refuses without dispatch.
+  await component.startSyncSkill("alpha");
+  assert.equal(harness.invokeCtrl.recorder.filter((c) => c.command === "op_start").length, 0);
+
+  const blockedPlans = [
+    ["loading", { ...fixture, [key]: { ...base, loading: true } }],
+    ["error", { ...fixture, [key]: { ...base, error: "state is malformed" } }],
+    ["checkout mismatch", { ...fixture, [key]: { ...base, checkoutMismatch: true, error: "El plan recibido no corresponde al repositorio vigente." } }],
+    ["missing plan", { ...fixture, [key]: { ...base, plan: null } }],
+    ["wrong kind", { ...fixture, [key]: { ...base, plan: { kind: "sync_agents", checkout_path: "/configured", rows: [base.plan.rows[0]] } } }],
+    ["other checkout", { ...fixture, [key]: { ...base, plan: { ...base.plan, checkout_path: "/other" } } }],
+    ["mixed row identity", {
+      ...fixture,
+      [key]: {
+        ...base,
+        plan: {
+          ...base.plan,
+          rows: [{ ...base.plan.rows[0], destination: SKILL_DEST_B.name }],
+        },
+      },
+    }],
+  ];
+  for (const [label, plans] of blockedPlans) {
+    component.plans.set(plans);
+    assert.equal(component.skillRowSyncBlocked(SKILL_DEST_A, "alpha"), true, label);
+    await component.startSyncSkill("alpha", SKILL_DEST_A);
+    assert.equal(component.skillRemovalConfirm(), null, label);
+    assert.equal(harness.invokeCtrl.recorder.filter((c) => c.command === "op_start").length, 0, label);
+  }
+
+  component.plans.set(fixture);
+  for (const gate of ["busy", "pending", "active", "disabled", "editing", "sync-all"]) {
+    component.busy.set(gate === "busy");
+    component.startPending.set(gate === "pending");
+    component.mutationsEnabled.set(gate !== "disabled");
+    component.editing.set(gate === "editing" ? "scout" : null);
+    component.syncAllActive.set(gate === "sync-all");
+    if (gate === "active") component.currentView.set(view("1", snapshot({ id: "running", phase: "running" })));
+    else component.currentView.set(null);
+    assert.equal(component.skillRowSyncBlocked(SKILL_DEST_A, "alpha"), true, gate);
+    await component.startSyncSkill("alpha", SKILL_DEST_A);
+    assert.equal(harness.invokeCtrl.recorder.filter((c) => c.command === "op_start").length, 0, gate);
+  }
+  component.busy.set(false);
+  component.startPending.set(false);
+  component.mutationsEnabled.set(true);
+  component.editing.set(null);
+  component.syncAllActive.set(false);
+  component.currentView.set(null);
+
+  // Explicit destination with several works from the shortcut in one click.
+  component.plans.set({
+    ...fixture,
+    ...skillsPlanFixture([planRow("alpha", "install", { sourcePath: "/configured/skills/alpha", sourceHash: "alpha-source" })], {}, SKILL_DEST_B),
+  });
+  let started = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    started = args.request;
+    return {
+      job_id: "job-beta-skill",
+      view: view("3", snapshot({ id: "job-beta-skill", request: args.request, phase: "running" })),
+    };
+  });
+  await component.startSyncSkill("alpha", SKILL_DEST_B);
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(started)), {
+    kind: "install_skills",
+    destination: SKILL_DEST_B.name,
+    destination_path: SKILL_DEST_B.path,
+    skill: "alpha",
+  });
+  component.ngOnDestroy();
+});
+
+test("skills per-destination plans and scoped results stay isolated and merge without stale overwrite", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+  });
+  setSkillDestinations(component, [SKILL_DEST_A, SKILL_DEST_B]);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.planRequests.map((entry) => entry.id))),
+    [skillPlanKey(SKILL_DEST_A), skillPlanKey(SKILL_DEST_B)],
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.planRequests.map((entry) => entry.request))),
+    [
+      { kind: "install_skills", destination: SKILL_DEST_A.name, destination_path: SKILL_DEST_A.path },
+      { kind: "install_skills", destination: SKILL_DEST_B.name, destination_path: SKILL_DEST_B.path },
+    ],
+  );
+
+  harness.invokeCtrl.planDefault = null;
+  const pending = component.refreshPlans("skills");
+  const planCalls = harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan");
+  assert.equal(planCalls.length, 2);
+  const wrongForA = skillsPlanFixture([
+    planRow("alpha", "install", { sourcePath: "/configured/skills/alpha", sourceHash: "alpha-source" }),
+  ], {}, SKILL_DEST_B)[skillPlanKey(SKILL_DEST_B)].plan;
+  const goodForB = {
+    ...wrongForA,
+    destination: SKILL_DEST_B.name,
+    destination_path: SKILL_DEST_B.path,
+  };
+  assert.ok(harness.invokeCtrl.resolvePending(
+    (c) => c.command === "operation_plan" && c.args.request.destination === SKILL_DEST_A.name,
+    wrongForA,
+  ));
+  assert.ok(harness.invokeCtrl.resolvePending(
+    (c) => c.command === "operation_plan" && c.args.request.destination === SKILL_DEST_B.name,
+    goodForB,
+  ));
+  await pending;
+  assert.match(component.plans()[skillPlanKey(SKILL_DEST_A)].error, /no corresponde al destino de skills solicitado/);
+  assert.equal(component.plans()[skillPlanKey(SKILL_DEST_A)].plan, null);
+  assert.equal(component.plans()[skillPlanKey(SKILL_DEST_B)].error, null);
+  assert.equal(component.plans()[skillPlanKey(SKILL_DEST_B)].plan.destination, SKILL_DEST_B.name);
+
+  const reqA = { kind: "install_skills", destination: SKILL_DEST_A.name, destination_path: SKILL_DEST_A.path };
+  const reqB = { kind: "install_skills", destination: SKILL_DEST_B.name, destination_path: SKILL_DEST_B.path };
+  const rowA = (name, action, detail = "", ok = true) => ({
+    destination: SKILL_DEST_A.name,
+    destination_path: SKILL_DEST_A.path,
+    name,
+    action,
+    detail,
+    ok,
+  });
+  const rowB = (name, action, detail = "", ok = true) => ({
+    destination: SKILL_DEST_B.name,
+    destination_path: SKILL_DEST_B.path,
+    name,
+    action,
+    detail,
+    ok,
+  });
+  acceptTerminal(component, "1", snapshot({
+    id: "job-mass-a",
+    request: reqA,
+    phase: "finished",
+    finish: "completed",
+    report: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+      outcomes: [rowA("alpha", "installed", "a1"), rowA("beta", "installed", "b1")],
+    },
+  }));
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.skillResultFor(SKILL_DEST_A).outcomes.map((row) => `${row.name}:${row.action}`))),
+    ["alpha:installed", "beta:installed"],
+  );
+  assert.equal(component.skillResultFor(SKILL_DEST_B), null);
+
+  // Scoped alpha run merges only alpha into A; beta is preserved and an
+  // outcome claiming another skill is filtered by the scoped identity.
+  acceptTerminal(component, "2", snapshot({
+    id: "job-alpha-a",
+    request: { ...reqA, skill: "alpha" },
+    phase: "finished",
+    finish: "completed",
+    report: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+      outcomes: [rowA("alpha", "updated", "a2"), rowA("beta", "updated", "must-filter")],
+    },
+  }));
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.skillResultFor(SKILL_DEST_A).outcomes.map((row) => `${row.name}:${row.action}:${row.detail}`))),
+    ["alpha:updated:a2", "beta:installed:b1"],
+  );
+
+  // B result is isolated from A; a mixed report row for A is filtered out.
+  acceptTerminal(component, "3", snapshot({
+    id: "job-mass-b",
+    request: reqB,
+    phase: "finished",
+    finish: "completed",
+    report: {
+      kind: "install_skills",
+      destination: SKILL_DEST_B.name,
+      destination_path: SKILL_DEST_B.path,
+      outcomes: [rowB("beta", "installed", "b2"), rowA("alpha", "updated", "wrong-dest")],
+    },
+  }));
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.skillResultFor(SKILL_DEST_B).outcomes.map((row) => row.name))),
+    ["beta"],
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.skillResultFor(SKILL_DEST_A).outcomes.map((row) => row.name))),
+    ["alpha", "beta"],
+  );
+
+  // A mismatched report identity is ignored entirely.
+  acceptTerminal(component, "4", snapshot({
+    id: "job-mismatch",
+    request: reqA,
+    phase: "finished",
+    finish: "completed",
+    report: {
+      kind: "install_skills",
+      destination: SKILL_DEST_B.name,
+      destination_path: SKILL_DEST_B.path,
+      outcomes: [rowB("beta", "installed", "wrong-report")],
+    },
+  }));
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.skillResultFor(SKILL_DEST_A).outcomes.map((row) => row.name))),
+    ["alpha", "beta"],
+  );
+  component.ngOnDestroy();
+});
+
+test("skills with no destinations link to Settings and never auto-register or install", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  setSkillDestinations(component, []);
+  assert.equal(component.skillDestinations().length, 0);
+  assert.equal(component.skillsSyncBlocked(), true);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.planRequests)),
+    [],
+    "no skills plan request without a registered destination",
+  );
+  component.setView("skills");
+  await tick(8);
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan").length,
+    0,
+    "entering Skills with no destinations issues no plan query",
+  );
+  await component.startSyncSkill("alpha");
+  await component.startSyncSkillsDestination(SKILL_DEST_A);
+  assert.equal(harness.invokeCtrl.recorder.filter((c) => c.command === "op_start").length, 0);
+
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [],
+    skill_destinations: [],
+  }));
+  await component.refreshSettings();
+  assert.ok(
+    harness.invokeCtrl.recorder.every(
+      (call) => call.command === "settings_status" || call.command === "operation_plan",
+    ),
+    "loading an empty destination list must never call add/update",
+  );
+  assert.equal(component.skillDestinations().length, 0);
+
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  const start = html.indexOf(`<div class="view" [hidden]="activeView() !== 'skills'">`);
+  const end = html.indexOf("<!-- ================================================", start + 10);
+  const skills = html.slice(start, end > start ? end : undefined);
+  assert.ok(skills.includes("skillDestinations().length === 0"));
+  assert.ok(skills.includes("Configurar destinos en Ajustes"));
+  assert.ok(skills.includes("setView('settings')"));
+  assert.ok(skills.includes("No hay destinos de skills configurados."));
+  assert.equal(skills.includes("OpenCode"), false);
+  component.ngOnDestroy();
+});
+
+test("skills view and sync tabs use unified catalog, no selector or mass install, Synced in both", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.setView("skills");
+  assert.equal(component.activeViewTitle(), "Skills");
+  assert.ok(component.views.find((entry) => entry.id === "skills").description.includes("skills"));
+  assert.equal(component.planStatusLabel("up to date"), "Synced");
+  assert.equal(component.planStatusLabel("install"), "Nuevo");
+  assert.equal(component.planStatusLabel("update"), "Actualizable");
+  assert.equal(component.activityOperationLabel("install_skills"), "Sincronizar skills");
+  assert.equal(component.activityOperationLabel("confirm_skill_removals"), "Eliminar skills confirmadas");
+
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  const start = html.indexOf(`<div class="view" [hidden]="activeView() !== 'skills'">`);
+  const end = html.indexOf("<!-- ================================================", start + 10);
+  const skills = html.slice(start, end > start ? end : undefined);
+  assert.equal((skills.match(/class="view-card gap-0 overflow-visible py-0"/g) ?? []).length, 1, "one unified catalog card");
+  assert.equal(skills.includes('id="skill-destination"'), false, "global destination selector is removed");
+  assert.equal(skills.includes("onSkillDestinationSelect"), false);
+  assert.equal(skills.includes("startInstallSkills"), false);
+  assert.equal(skills.includes("Instalar todas"), false, "mass installation is removed from Skills view");
+  assert.equal(skills.includes("isSkillsAllConfirmArmed"), false);
+  assert.equal(skills.includes("Pulsa de nuevo para confirmar"), false);
+  assert.equal(skills.includes("skillStatusLabel"), false);
+  assert.ok(skills.includes('(click)="startSyncSkill(skill)"'));
+  assert.ok(skills.includes('(click)="closeAgentMenu($event); startSyncSkill(skill, destination)"'));
+  assert.ok(skills.includes("skillSyncStateForName(skill)"));
+  assert.ok(skills.includes("skillRowSyncBlocked(skillDestinations()[0], skill)"));
+  assert.ok(skills.includes("skillRowSyncBlocked(destination, skill)"));
+  assert.ok(skills.includes("skillSyncTitle(skill)"));
+  assert.ok(skills.includes("skillDestinations().length === 0"));
+  assert.ok(skills.includes("Configurar destinos en Ajustes"));
+  assert.ok(skills.includes("Actualizar planes"));
+  assert.equal(html.includes("Habilidades"), false);
+
+  const syncStart = html.indexOf(`<div class="view" [hidden]="activeView() !== 'sync'">`);
+  const syncEnd = html.indexOf("<!-- ================================================", syncStart + 10);
+  const sync = html.slice(syncStart, syncEnd > syncStart ? syncEnd : undefined);
+  assert.ok(sync.includes(`(click)="setSyncTab('agents')"`));
+  assert.ok(sync.includes(`(click)="setSyncTab('skills')"`));
+  assert.ok(sync.includes("syncTab() === 'agents'"));
+  assert.ok(sync.includes("activeSyncDestinations()"));
+  assert.ok(sync.includes("startSyncDestination(destination)"));
+  assert.ok(sync.includes("startSyncAll()"));
+  assert.ok(sync.includes("confirmSkillRemovalArmed()"));
+  assert.ok(sync.includes("armAllSkillRemovals(skillResult)"));
+  assert.ok(sync.includes("Los conflictos de Skills se conservan; no se sobrescriben automáticamente."));
+  assert.ok(sync.includes("planStatusLabel(row.status)"));
+  assert.ok(sync.includes("Synced: {{ plan.upToDate }}"));
+  assert.equal(sync.includes("skillStatusLabel"), false);
+  assert.ok(html.includes('<option value="synced">Synced</option>'));
+  assert.equal(html.includes(">Al día<"), false);
+  component.ngOnDestroy();
+});
+
+test("settings skill destinations: separate CRUD calls bridge, updates list, selection and settings", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/checkout" },
+    destinations: [{ name: "AgentsTeam", path: "/agent-team" }],
+    skill_destinations: [SKILL_DEST_A],
+  });
+  component["applyDestinations"]([{ name: "AgentsTeam", path: "/agent-team" }]);
+  setSkillDestinations(component, [SKILL_DEST_A]);
+
+  component.onSkillDestinationNameInput("SkillsScratch");
+  component.onSkillDestinationPathInput("/skills/scratch");
+  let addArgs = null;
+  harness.invokeCtrl.enqueue("add_skill_destination", (args) => {
+    addArgs = args;
+    return [
+      { ...SKILL_DEST_A, directory_state: { kind: "available" } },
+      { name: "SkillsScratch", path: "/skills/scratch", directory_state: { kind: "missing" } },
+    ];
+  });
+  await component.addSkillDestination();
+  assert.deepEqual(JSON.parse(JSON.stringify(addArgs)), { name: "SkillsScratch", path: "/skills/scratch" });
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.skillDestinations().map((d) => d.name))),
+    [SKILL_DEST_A.name, "SkillsScratch"],
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.settings().skill_destinations.map((d) => d.name))),
+    [SKILL_DEST_A.name, "SkillsScratch"],
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.destinations().map((d) => d.name))),
+    ["AgentsTeam"],
+    "skill destinations stay separate from agent destinations",
+  );
+  assert.equal(component.skillDestinationNameInput(), "");
+  assert.equal(component.skillDestinationPathInput(), "");
+  assert.match(component.skillDestinationMessage(), /Destino de skills «SkillsScratch» agregado/);
+
+  const original = component.skillDestinations()[1];
+  component.startEditSkillDestination(original);
+  assert.equal(component.isSkillDestinationEditing(), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(component.skillDestinationEditingOriginal())), {
+    name: "SkillsScratch",
+    path: "/skills/scratch",
+  });
+  component.onSkillDestinationNameInput("SkillsRenamed");
+  component.onSkillDestinationPathInput("/skills/renamed");
+  let updateArgs = null;
+  harness.invokeCtrl.enqueue("update_skill_destination", (args) => {
+    updateArgs = args;
+    return [
+      { ...SKILL_DEST_A, directory_state: { kind: "available" } },
+      { name: "SkillsRenamed", path: "/skills/renamed", directory_state: { kind: "missing" } },
+    ];
+  });
+  await component.updateSkillDestination();
+  assert.deepEqual(JSON.parse(JSON.stringify(updateArgs)), {
+    originalName: "SkillsScratch",
+    originalPath: "/skills/scratch",
+    name: "SkillsRenamed",
+    path: "/skills/renamed",
+  });
+  assert.equal(component.isSkillDestinationEditing(), false);
+  assert.equal(component.skillDestinations()[1].name, "SkillsRenamed");
+  assert.match(component.skillDestinationMessage(), /Destino de skills «SkillsRenamed» actualizado/);
+
+  let removeArgs = null;
+  harness.invokeCtrl.enqueue("remove_skill_destination", (args) => {
+    removeArgs = args;
+    return [{ ...SKILL_DEST_A, directory_state: { kind: "available" } }];
+  });
+  await component.removeSkillDestination("SkillsRenamed", "/skills/renamed");
+  assert.deepEqual(JSON.parse(JSON.stringify(removeArgs)), {
+    name: "SkillsRenamed",
+    path: "/skills/renamed",
+  });
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.skillDestinations().map((d) => d.name))),
+    [SKILL_DEST_A.name],
+  );
+  assert.match(component.skillDestinationMessage(), /Destino de skills «SkillsRenamed» quitado/);
+  component.ngOnDestroy();
+});
+
+test("skill destination mutations reject HTML or object replies without .map, false success or automatic retry", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/checkout" },
+    destinations: [],
+    skill_destinations: [SKILL_DEST_A],
+  });
+  setSkillDestinations(component, [SKILL_DEST_A]);
+
+  component.onSkillDestinationNameInput("SkillsNew");
+  component.onSkillDestinationPathInput("/skills/new");
+  harness.invokeCtrl.enqueue("add_skill_destination", () => "<!doctype html><html></html>");
+  await component.addSkillDestination();
+  assert.equal(component.skillDestinations().length, 1, "HTML reply must not replace destinations");
+  assert.equal(component.skillDestinationNameInput(), "SkillsNew", "draft survives failed add");
+  assert.equal(component.skillDestinationPathInput(), "/skills/new");
+  assert.equal(component.skillDestinationMessage(), null, "HTML reply must not report success");
+  assert.match(component.skillDestinationError(), /HTML/);
+  assert.match(component.skillDestinationError(), /backend|agenthd-web/);
+  assert.doesNotMatch(component.skillDestinationError(), /\.map is not a function/);
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "add_skill_destination").length,
+    1,
+    "mutation must not retry automatically",
+  );
+
+  component.skillDestinationError.set(null);
+  harness.invokeCtrl.enqueue("add_skill_destination", () => ({
+    skill_destinations: [SKILL_DEST_A, { name: "SkillsNew", path: "/skills/new" }],
+  }));
+  await component.addSkillDestination();
+  assert.equal(component.skillDestinations().length, 1, "object reply must not replace destinations");
+  assert.equal(component.skillDestinationMessage(), null, "object reply must not report success");
+  assert.match(component.skillDestinationError(), /lista de destinos/);
+  assert.match(component.skillDestinationError(), /backend/);
+  assert.doesNotMatch(component.skillDestinationError(), /\.map is not a function/);
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "add_skill_destination").length,
+    2,
+    "only the explicit user retry reached the backend",
+  );
+  component.ngOnDestroy();
+});
+
+test("settings_status rejects a non-array skill_destinations payload without .map", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [],
+    skill_destinations: { name: SKILL_DEST_A.name, path: SKILL_DEST_A.path },
+  }));
+  await component.refreshSettings();
+  assert.match(component.settingsError(), /lista de destinos/);
+  assert.doesNotMatch(component.settingsError(), /\.map is not a function/);
+  assert.deepEqual(JSON.parse(JSON.stringify(component.skillDestinations())), []);
+  component.ngOnDestroy();
+});
+
+test("settings skill destinations picker: native selection fills path only, pending locks and cancel invalidates late selection", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  setSkillDestinations(component, [SKILL_DEST_A]);
+  component.onSkillDestinationNameInput("SkillsNew");
+  component.onSkillDestinationPathInput("/manual/skills");
+  harness.invokeCtrl.enqueue("pick_directory", () => "/picked/skills");
+  await component.openSkillDestinationDirectoryPicker();
+  assert.equal(component.skillDestinationPathInput(), "/picked/skills");
+  assert.equal(component.skillDestinationError(), null);
+  assert.equal(component.skillDirectoryPickerError(), null);
+  assert.equal(component.skillDirectoryPickerLoading(), false);
+  assert.equal(harness.invokeCtrl.recorder.length, 1);
+  assert.equal(harness.invokeCtrl.recorder[0].command, "pick_directory");
+  assert.equal(harness.invokeCtrl.recorder[0].args, undefined);
+  assert.ok(
+    harness.invokeCtrl.recorder.every((entry) => entry.command === "pick_directory"),
+    "selecting a directory must not add/save a skill destination",
+  );
+
+  let resolvePicker;
+  harness.invokeCtrl.enqueue(
+    "pick_directory",
+    () => new Promise((resolve) => { resolvePicker = resolve; }),
+  );
+  const pending = component.openSkillDestinationDirectoryPicker();
+  await tick();
+  assert.equal(component.skillDirectoryPickerLoading(), true);
+  component.onSkillDestinationPathInput("/edited/during");
+  assert.equal(component.skillDestinationPathInput(), "/picked/skills");
+  await component.addSkillDestination();
+  assert.ok(
+    harness.invokeCtrl.recorder.every((entry) => entry.command === "pick_directory"),
+    "Add must be blocked while the native dialog is pending",
+  );
+  assert.equal(component.skillDestinationSaving(), false);
+  component.cancelEditSkillDestination();
+  resolvePicker("/late/selected");
+  await pending;
+  assert.equal(component.skillDestinationPathInput(), "");
+  assert.equal(component.skillDirectoryPickerLoading(), false);
+
+  component.onSkillDestinationPathInput("/manual/path");
+  harness.invokeCtrl.enqueue("pick_directory", () => null);
+  await component.openSkillDestinationDirectoryPicker();
+  assert.equal(component.skillDestinationPathInput(), "/manual/path");
+  harness.invokeCtrl.enqueue("pick_directory", () => {
+    throw "native directory picker unavailable: no graphical display";
+  });
+  await component.openSkillDestinationDirectoryPicker();
+  assert.equal(component.skillDirectoryPickerError(), "native directory picker unavailable: no graphical display");
+  assert.equal(component.skillDestinationPathInput(), "/manual/path");
+  component.ngOnDestroy();
+});
+
+test("settings skill destinations edit failure preserves draft and template keeps both destination sections separate", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  setSkillDestinations(component, [SKILL_DEST_A, SKILL_DEST_B]);
+  component.startEditSkillDestination(SKILL_DEST_A);
+  component.onSkillDestinationNameInput(SKILL_DEST_B.name);
+  harness.invokeCtrl.enqueue("update_skill_destination", () => {
+    throw new Error("duplicate destination name `SkillsBeta`");
+  });
+  await component.updateSkillDestination();
+  assert.equal(component.isSkillDestinationEditing(), true);
+  assert.equal(component.skillDestinationNameInput(), SKILL_DEST_B.name);
+  assert.equal(component.skillDestinationPathInput(), SKILL_DEST_A.path);
+  assert.match(component.skillDestinationError(), /duplicate destination name/);
+  assert.equal(component.skillDestinationMessage(), null);
+
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  assert.ok(html.includes("Destinos de Skills"));
+  assert.ok(html.includes("Lista de destinos de skills"));
+  assert.ok(html.includes("startEditSkillDestination(destination)"));
+  assert.ok(html.includes("updateSkillDestination()"));
+  assert.ok(html.includes("cancelEditSkillDestination()"));
+  assert.ok(html.includes("removeSkillDestination(destination.name, destination.path)"));
+  assert.ok(html.includes("addSkillDestination()"));
+  assert.ok(html.includes("openSkillDestinationDirectoryPicker()"));
+  assert.ok(html.includes("skillDirectoryPickerError()"));
+  assert.ok(html.includes("destinationDirectoryLabel(destination)"));
+  assert.ok(html.includes("skill-destination-path"));
+  assert.ok(html.includes("add_skill_destination") === false, "template does not call raw IPC commands");
+  component.ngOnDestroy();
+});
+
+test("settings_status loads skill destinations with state and validation, selecting the first without auto-register", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [{ name: "AgentsTeam", path: "/agent-team" }],
+    skill_destinations: [
+      { name: "SkillsTeam", path: "/skills/team", directory_state: { kind: "available" } },
+      {
+        name: "SkillsBroken",
+        path: "/skills/broken",
+        directory_state: { kind: "inaccessible", reason: "not a directory" },
+        validation_error: "skill destination overlaps checkout",
+      },
+    ],
+  }));
+  await component.refreshSettings();
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.skillDestinations().map((d) => d.name))),
+    ["SkillsTeam", "SkillsBroken"],
+  );
+  assert.equal(component.skillDestinations()[0].name, "SkillsTeam");
+  assert.equal(component.skillDestinations()[0].directory_state.kind, "available");
+  assert.equal(component.destinationDirectoryLabel(component.skillDestinations()[1]), "Inaccesible");
+  assert.equal(
+    component.destinationDirectoryTitle(component.skillDestinations()[1]),
+    "not a directory",
+  );
+  assert.equal(component.skillDestinations()[1].validation_error, "skill destination overlaps checkout");
+  assert.ok(
+    harness.invokeCtrl.recorder.every((call) => call.command === "settings_status"),
+    "loading settings must never write skill destinations",
+  );
+  component.ngOnDestroy();
+});
+
+test("skills destination path reassignment invalidates confirmation, plan and retained result", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+  });
+  setSkillDestinations(component, [SKILL_DEST_A]);
+  component.plans.set(skillsPlanFixture([
+    planRow("alpha", "install", { sourcePath: "/configured/skills/alpha", sourceHash: "alpha-source" }),
+  ]));
+  let started = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    started = args.request;
+    return {
+      job_id: "job-alpha",
+      view: view("1", snapshot({ id: "job-alpha", request: args.request, phase: "running" })),
+    };
+  });
+  await component.startSyncSkillsDestination(SKILL_DEST_A);
+  await tick();
+  assert.equal(started.kind, "install_skills");
+  acceptTerminal(component, "2", snapshot({
+    id: "job-alpha",
+    request: started,
+    phase: "finished",
+    finish: "completed",
+    report: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+      outcomes: [
+        { destination: SKILL_DEST_A.name, destination_path: SKILL_DEST_A.path, name: "alpha", action: "installed", detail: "", ok: true },
+      ],
+      removals: [
+        {
+          checkout_path: "/configured",
+          destination: SKILL_DEST_A.name,
+          destination_path: SKILL_DEST_A.path,
+          name: "old-skill",
+          target_hash: "target-hash",
+          owned_hash: "owned-hash",
+        },
+      ],
+    },
+  }));
+  const result = component.skillResultFor(SKILL_DEST_A);
+  assert.ok(result);
+  component.armAllSkillRemovals(result);
+  assert.ok(component.skillRemovalConfirm());
+
+  // A plan read started under the old path must not repopulate the new path.
+  harness.invokeCtrl.planDefault = null;
+  const pendingPlan = component["loadPlans"]("skills");
+  await tick();
+  const oldPlan = skillsPlanFixture([
+    planRow("alpha", "install", { sourcePath: "/configured/skills/alpha", sourceHash: "alpha-source" }),
+  ])[skillPlanKey(SKILL_DEST_A)].plan;
+
+  const moved = { name: SKILL_DEST_A.name, path: "/skills/team-moved" };
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [],
+    skill_destinations: [moved],
+  }));
+  await component.refreshSettings();
+  assert.deepEqual(JSON.parse(JSON.stringify(component.skillDestinations()[0])), moved);
+  assert.equal(component.skillRemovalConfirm(), null);
+  assert.equal(component.plans()[skillPlanKey(SKILL_DEST_A)].plan, null);
+  assert.equal(component.skillResultFor(SKILL_DEST_A), null);
+  assert.equal(component.skillResultFor(moved), null);
+  assert.ok(harness.invokeCtrl.resolvePending(
+    (call) => call.command === "operation_plan" && call.args.request.destination === SKILL_DEST_A.name,
+    oldPlan,
+  ));
+  await pendingPlan;
+  assert.equal(component.plans()[skillPlanKey(SKILL_DEST_A)].plan, null);
+  assert.equal(component.plans()[skillPlanKey(SKILL_DEST_A)].error, null);
+  assert.equal(component.plans()[skillPlanKey(SKILL_DEST_A)].loading, false);
+  component.ngOnDestroy();
+});
+
+test("settings refresh is blocked during skills CRUD and stale settings reads cannot overwrite the mutation", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [],
+    skill_destinations: [SKILL_DEST_A],
+  });
+  setSkillDestinations(component, [SKILL_DEST_A]);
+
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  const refreshButton = html.slice(
+    html.indexOf('(click)="refreshSettings()"'),
+    html.indexOf("</button>", html.indexOf('(click)="refreshSettings()"')),
+  );
+  assert.ok(refreshButton.includes("skillDestinationSaving()"), "Settings refresh is disabled during skills CRUD");
+
+  // A settings read started before the mutation is still pending.
+  let resolveRead;
+  harness.invokeCtrl.enqueue("settings_status", () => new Promise((resolve) => { resolveRead = resolve; }));
+  const read = component["loadSettingsIntoState"]();
+  await tick();
+  assert.equal(typeof resolveRead, "function");
+
+  component.onSkillDestinationNameInput("SkillsNew");
+  component.onSkillDestinationPathInput("/skills/new");
+  let resolveAdd;
+  harness.invokeCtrl.enqueue("add_skill_destination", () => new Promise((resolve) => { resolveAdd = resolve; }));
+  const add = component.addSkillDestination();
+  await tick();
+  assert.equal(component.skillDestinationSaving(), true);
+
+  const settingsCallsBefore = harness.invokeCtrl.recorder.filter(
+    (call) => call.command === "settings_status",
+  ).length;
+  await component.refreshSettings();
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "settings_status").length,
+    settingsCallsBefore,
+    "refreshSettings refuses while a skills CRUD write is in flight",
+  );
+  assert.equal(component.busy(), false);
+
+  const updated = [
+    SKILL_DEST_A,
+    { name: "SkillsNew", path: "/skills/new" },
+  ];
+  resolveAdd(updated);
+  await add;
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.skillDestinations().map((d) => d.name))),
+    ["SkillsTeam", "SkillsNew"],
+  );
+
+  // The old read resolves late with the pre-mutation list and is discarded.
+  resolveRead({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [],
+    skill_destinations: [SKILL_DEST_A],
+  });
+  await read;
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.skillDestinations().map((d) => d.name))),
+    ["SkillsTeam", "SkillsNew"],
+    "late settings read cannot roll back a completed skills destination mutation",
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.settings().skill_destinations.map((d) => d.name))),
+    ["SkillsTeam", "SkillsNew"],
+  );
+
+  // A read started while the mutation is already in flight is also discarded.
+  component.onSkillDestinationNameInput("SkillsThird");
+  component.onSkillDestinationPathInput("/skills/third");
+  let resolveAdd2;
+  harness.invokeCtrl.enqueue("add_skill_destination", () => new Promise((resolve) => { resolveAdd2 = resolve; }));
+  const add2 = component.addSkillDestination();
+  await tick();
+  let resolveRead2;
+  harness.invokeCtrl.enqueue("settings_status", () => new Promise((resolve) => { resolveRead2 = resolve; }));
+  const read2 = component["loadSettingsIntoState"]();
+  await tick();
+  const withThird = [...updated, { name: "SkillsThird", path: "/skills/third" }];
+  resolveAdd2(withThird);
+  await add2;
+  resolveRead2({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [],
+    skill_destinations: updated,
+  });
+  await read2;
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.skillDestinations().map((d) => d.name))),
+    ["SkillsTeam", "SkillsNew", "SkillsThird"],
+    "settings read overlapping the mutation cannot overwrite the mutation result",
+  );
+  component.ngOnDestroy();
+});
+
+test("settings refresh is blocked during agent CRUD and stale settings reads cannot overwrite the mutation", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [{ name: "AgentsTeam", path: "/agent-team" }],
+    skill_destinations: [SKILL_DEST_A],
+  });
+  component["applyDestinations"]([{ name: "AgentsTeam", path: "/agent-team" }]);
+  setSkillDestinations(component, [SKILL_DEST_A]);
+
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  const refreshButton = html.slice(
+    html.indexOf('(click)="refreshSettings()"'),
+    html.indexOf("</button>", html.indexOf('(click)="refreshSettings()"')),
+  );
+  assert.ok(refreshButton.includes("destinationSaving()"), "Settings refresh is disabled during agents CRUD");
+  assert.ok(refreshButton.includes("skillDestinationSaving()"), "Settings refresh is disabled during skills CRUD");
+
+  // A settings read started before the mutation is still pending.
+  let resolveRead;
+  harness.invokeCtrl.enqueue("settings_status", () => new Promise((resolve) => { resolveRead = resolve; }));
+  const read = component["loadSettingsIntoState"]();
+  await tick();
+  assert.equal(typeof resolveRead, "function");
+
+  component.onDestinationNameInput("AgentsNew");
+  component.onDestinationPathInput("/agents/new");
+  let resolveAdd;
+  harness.invokeCtrl.enqueue("add_destination", () => new Promise((resolve) => { resolveAdd = resolve; }));
+  const add = component.addDestination();
+  await tick();
+  assert.equal(component.destinationSaving(), true);
+  assert.match(component.disabledReason("refresh"), /Guardando destinos de agentes/);
+
+  const settingsCallsBefore = harness.invokeCtrl.recorder.filter(
+    (call) => call.command === "settings_status",
+  ).length;
+  await component.refreshSettings();
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "settings_status").length,
+    settingsCallsBefore,
+    "refreshSettings refuses while an agents CRUD write is in flight",
+  );
+  assert.equal(component.busy(), false);
+
+  const afterAdd = [
+    { name: "AgentsTeam", path: "/agent-team" },
+    { name: "AgentsNew", path: "/agents/new" },
+  ];
+  resolveAdd(afterAdd);
+  await add;
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.destinations().map((d) => d.name))),
+    ["AgentsTeam", "AgentsNew"],
+  );
+
+  // The old read resolves late with the pre-mutation list and is discarded.
+  resolveRead({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [{ name: "AgentsTeam", path: "/agent-team" }],
+    skill_destinations: [SKILL_DEST_A],
+  });
+  await read;
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.destinations().map((d) => d.name))),
+    ["AgentsTeam", "AgentsNew"],
+    "late settings read cannot roll back a completed agents destination add",
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.settings().destinations.map((d) => d.name))),
+    ["AgentsTeam", "AgentsNew"],
+  );
+
+  // A read started while an update is already in flight is also discarded.
+  component.startEditDestination(component.destinations()[1]);
+  component.onDestinationNameInput("AgentsRenamed");
+  component.onDestinationPathInput("/agents/renamed");
+  let resolveUpdate;
+  harness.invokeCtrl.enqueue("update_destination", () => new Promise((resolve) => { resolveUpdate = resolve; }));
+  const update = component.updateDestination();
+  await tick();
+  let resolveReadUpdate;
+  harness.invokeCtrl.enqueue("settings_status", () => new Promise((resolve) => { resolveReadUpdate = resolve; }));
+  const readUpdate = component["loadSettingsIntoState"]();
+  await tick();
+  const afterUpdate = [
+    { name: "AgentsTeam", path: "/agent-team" },
+    { name: "AgentsRenamed", path: "/agents/renamed" },
+  ];
+  resolveUpdate(afterUpdate);
+  await update;
+  resolveReadUpdate({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: afterAdd,
+    skill_destinations: [SKILL_DEST_A],
+  });
+  await readUpdate;
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.destinations().map((d) => d.name))),
+    ["AgentsTeam", "AgentsRenamed"],
+    "settings read overlapping the update cannot overwrite the mutation result",
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.settings().destinations.map((d) => d.name))),
+    ["AgentsTeam", "AgentsRenamed"],
+  );
+
+  // A read started while a remove is in flight is discarded as well.
+  let resolveRemove;
+  harness.invokeCtrl.enqueue("remove_destination", () => new Promise((resolve) => { resolveRemove = resolve; }));
+  const remove = component.removeDestination("AgentsTeam", "/agent-team");
+  await tick();
+  let resolveReadRemove;
+  harness.invokeCtrl.enqueue("settings_status", () => new Promise((resolve) => { resolveReadRemove = resolve; }));
+  const readRemove = component["loadSettingsIntoState"]();
+  await tick();
+  const afterRemove = [{ name: "AgentsRenamed", path: "/agents/renamed" }];
+  resolveRemove(afterRemove);
+  await remove;
+  resolveReadRemove({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: afterUpdate,
+    skill_destinations: [SKILL_DEST_A],
+  });
+  await readRemove;
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.destinations().map((d) => d.name))),
+    ["AgentsRenamed"],
+    "settings read overlapping the removal cannot restore the removed destination",
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.settings().destinations.map((d) => d.name))),
+    ["AgentsRenamed"],
+  );
+  component.ngOnDestroy();
+});
+
+test("destination CRUD blocks cross-type mutations in both directions", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [{ name: "AgentsTeam", path: "/agent-team" }],
+    skill_destinations: [SKILL_DEST_A],
+  });
+  component["applyDestinations"]([{ name: "AgentsTeam", path: "/agent-team" }]);
+  setSkillDestinations(component, [SKILL_DEST_A]);
+
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  const agentAddButton = html.slice(
+    html.indexOf('(click)="addDestination()"'),
+    html.indexOf("</button>", html.indexOf('(click)="addDestination()"')),
+  );
+  assert.ok(agentAddButton.includes("skillDestinationSaving()"), "agents Add disabled during skills CRUD");
+  const skillAddButton = html.slice(
+    html.indexOf('(click)="addSkillDestination()"'),
+    html.indexOf("</button>", html.indexOf('(click)="addSkillDestination()"')),
+  );
+  assert.ok(skillAddButton.includes("destinationSaving()"), "skills Add disabled during agents CRUD");
+
+  // Agents CRUD in flight blocks every skills destination write.
+  component.startEditSkillDestination(SKILL_DEST_A);
+  component.onDestinationNameInput("AgentsPending");
+  component.onDestinationPathInput("/agents/pending");
+  let resolveAgentAdd;
+  harness.invokeCtrl.enqueue("add_destination", () => new Promise((resolve) => { resolveAgentAdd = resolve; }));
+  const agentAdd = component.addDestination();
+  await tick();
+  assert.equal(component.destinationSaving(), true);
+
+  await component.updateSkillDestination();
+  assert.equal(component.isSkillDestinationEditing(), true, "blocked skill update preserves draft");
+  component.cancelEditSkillDestination();
+  component.onSkillDestinationNameInput("SkillsBlocked");
+  component.onSkillDestinationPathInput("/skills/blocked");
+  const callsBefore = harness.invokeCtrl.recorder.length;
+  await component.addSkillDestination();
+  await component.removeSkillDestination(SKILL_DEST_A.name, SKILL_DEST_A.path);
+  component.startEditSkillDestination(SKILL_DEST_A);
+  assert.equal(component.isSkillDestinationEditing(), false);
+  assert.equal(component.skillDestinations().length, 1);
+  assert.equal(component.skillDestinationNameInput(), "SkillsBlocked", "agent CRUD does not clear the skill draft");
+  assert.equal(harness.invokeCtrl.recorder.length, callsBefore, "no cross skill mutation while agents CRUD is in flight");
+  assert.equal(component.disabledReason("skill-destination-save"), "Guardando destinos de agentes…");
+  assert.equal(component.disabledReason("skill-destination-edit"), "Guardando destinos de agentes…");
+  assert.equal(component.disabledReason("skill-destination-row"), "Guardando destinos de agentes…");
+
+  resolveAgentAdd([
+    { name: "AgentsTeam", path: "/agent-team" },
+    { name: "AgentsPending", path: "/agents/pending" },
+  ]);
+  await agentAdd;
+
+  // Skills CRUD in flight blocks every agents destination write.
+  component.startEditDestination(component.destinations()[0]);
+  component.onSkillDestinationNameInput("SkillsPending");
+  component.onSkillDestinationPathInput("/skills/pending");
+  let resolveSkillAdd;
+  harness.invokeCtrl.enqueue("add_skill_destination", () => new Promise((resolve) => { resolveSkillAdd = resolve; }));
+  const skillAdd = component.addSkillDestination();
+  await tick();
+  assert.equal(component.skillDestinationSaving(), true);
+
+  await component.updateDestination();
+  assert.equal(component.isDestinationEditing(), true, "blocked agent update preserves draft");
+  component.cancelEditDestination();
+  component.onDestinationNameInput("AgentsBlocked");
+  component.onDestinationPathInput("/agents/blocked");
+  const callsBeforeSkill = harness.invokeCtrl.recorder.length;
+  await component.addDestination();
+  await component.removeDestination("AgentsTeam", "/agent-team");
+  component.startEditDestination(component.destinations()[0]);
+  assert.equal(component.isDestinationEditing(), false);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.destinations().map((d) => d.name))),
+    ["AgentsTeam", "AgentsPending"],
+  );
+  assert.equal(component.destinationNameInput(), "AgentsBlocked", "skills CRUD does not clear the agent draft");
+  assert.equal(harness.invokeCtrl.recorder.length, callsBeforeSkill, "no cross agent mutation while skills CRUD is in flight");
+  assert.equal(component.disabledReason("destination-save"), "Guardando destinos de skills…");
+  assert.equal(component.disabledReason("destination-edit"), "Guardando destinos de skills…");
+  assert.equal(component.disabledReason("destination-row"), "Guardando destinos de skills…");
+
+  resolveSkillAdd([
+    SKILL_DEST_A,
+    { name: "SkillsPending", path: "/skills/pending" },
+  ]);
+  await skillAdd;
+  component.ngOnDestroy();
+});
+
+test("save checkout is blocked during both destination CRUD types and blocks both while saving", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [{ name: "AgentsTeam", path: "/agent-team" }],
+    skill_destinations: [SKILL_DEST_A],
+  });
+  component["applyDestinations"]([{ name: "AgentsTeam", path: "/agent-team" }]);
+  setSkillDestinations(component, [SKILL_DEST_A]);
+  component.checkoutPath.set("/configured");
+
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  const saveButton = html.slice(
+    html.indexOf('(click)="saveCheckout()"'),
+    html.indexOf("</button>", html.indexOf('(click)="saveCheckout()"')),
+  );
+  assert.ok(saveButton.includes("destinationSaving()"), "Save is disabled during agents CRUD");
+  assert.ok(saveButton.includes("skillDestinationSaving()"), "Save is disabled during skills CRUD");
+
+  // Agents CRUD in flight blocks the reason and method.
+  component.onDestinationNameInput("AgentsPending");
+  component.onDestinationPathInput("/agents/pending");
+  let resolveAgentAdd;
+  harness.invokeCtrl.enqueue("add_destination", () => new Promise((resolve) => { resolveAgentAdd = resolve; }));
+  const agentAdd = component.addDestination();
+  await tick();
+  assert.equal(component.destinationSaving(), true);
+  assert.equal(component.disabledReason("save-checkout"), "Guardando destinos de agentes…");
+  const applyCallsBeforeAgent = harness.invokeCtrl.recorder.filter(
+    (call) => call.command === "apply_checkout",
+  ).length;
+  await component.saveCheckout();
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "apply_checkout").length,
+    applyCallsBeforeAgent,
+    "saveCheckout refuses while agents CRUD is in flight",
+  );
+  assert.equal(component.saving(), false);
+  assert.equal(component.busy(), false);
+  resolveAgentAdd([
+    { name: "AgentsTeam", path: "/agent-team" },
+    { name: "AgentsPending", path: "/agents/pending" },
+  ]);
+  await agentAdd;
+
+  // Skills CRUD in flight blocks the reason and method.
+  component.onSkillDestinationNameInput("SkillsPending");
+  component.onSkillDestinationPathInput("/skills/pending");
+  let resolveSkillAdd;
+  harness.invokeCtrl.enqueue("add_skill_destination", () => new Promise((resolve) => { resolveSkillAdd = resolve; }));
+  const skillAdd = component.addSkillDestination();
+  await tick();
+  assert.equal(component.skillDestinationSaving(), true);
+  assert.equal(component.disabledReason("save-checkout"), "Guardando destinos de skills…");
+  const applyCallsBeforeSkill = harness.invokeCtrl.recorder.filter(
+    (call) => call.command === "apply_checkout",
+  ).length;
+  await component.saveCheckout();
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "apply_checkout").length,
+    applyCallsBeforeSkill,
+    "saveCheckout refuses while skills CRUD is in flight",
+  );
+  assert.equal(component.saving(), false);
+  assert.equal(component.busy(), false);
+  resolveSkillAdd([
+    SKILL_DEST_A,
+    { name: "SkillsPending", path: "/skills/pending" },
+  ]);
+  await skillAdd;
+
+  // Inverse: save checkout in flight blocks both destination CRUD types.
+  let resolveSave;
+  harness.invokeCtrl.enqueue("apply_checkout", () => new Promise((resolve) => { resolveSave = resolve; }));
+  const save = component.saveCheckout();
+  await tick();
+  assert.equal(component.saving(), true);
+  assert.equal(component.busy(), true);
+  component.onDestinationNameInput("AgentsDuringSave");
+  component.onDestinationPathInput("/agents/during-save");
+  component.onSkillDestinationNameInput("SkillsDuringSave");
+  component.onSkillDestinationPathInput("/skills/during-save");
+  const callsBefore = harness.invokeCtrl.recorder.length;
+  await component.addDestination();
+  await component.removeDestination("AgentsTeam", "/agent-team");
+  await component.addSkillDestination();
+  await component.removeSkillDestination(SKILL_DEST_A.name, SKILL_DEST_A.path);
+  component.startEditDestination(component.destinations()[0]);
+  component.startEditSkillDestination(SKILL_DEST_A);
+  assert.equal(component.isDestinationEditing(), false);
+  assert.equal(component.isSkillDestinationEditing(), false);
+  assert.equal(harness.invokeCtrl.recorder.length, callsBefore, "saveCheckout blocks both destination CRUD types while saving");
+  assert.match(component.disabledReason("destination-save"), /operación en curso/);
+  assert.match(component.disabledReason("skill-destination-save"), /operación en curso/);
+
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [{ name: "AgentsTeam", path: "/agent-team" }],
+    skill_destinations: [SKILL_DEST_A],
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+  resolveSave("/configured");
+  await save;
+  component.ngOnDestroy();
+});
+
+test("settings destinations sections share headings, brief messages and equivalent labels", () => {
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  const settingsStart = html.indexOf(`<div class="view" [hidden]="activeView() !== 'settings'">`);
+  const settingsEnd = html.indexOf("<!-- ================================================", settingsStart + 10);
+  const settings = html.slice(settingsStart, settingsEnd > settingsStart ? settingsEnd : undefined);
+  assert.ok(settings.includes(">Destinos de Agentes</h3>"));
+  assert.ok(settings.includes(">Destinos de Skills</h3>"));
+  assert.ok(settings.includes("Carpetas de agentes con nombre. Agregar, editar o quitar solo cambia la configuración: no mueve ni borra archivos ni el historial de propiedad."));
+  assert.ok(settings.includes("Carpetas de skills con nombre. Agregar, editar o quitar solo cambia la configuración: no mueve ni borra archivos ni el historial de propiedad."));
+  assert.ok(settings.includes("No hay destinos de agentes configurados. Agrega un nombre y un directorio absoluto para habilitar la sincronización de agentes."));
+  assert.ok(settings.includes("No hay destinos de skills configurados. Agrega un nombre y un directorio absoluto para habilitar la instalación de skills."));
+  assert.ok(settings.includes('aria-label="Lista de destinos de agentes"'));
+  assert.ok(settings.includes('aria-label="Lista de destinos de skills"'));
+  for (const label of [
+    'aria-label="Nombre del destino de agentes"',
+    'aria-label="Nombre del destino de skills"',
+    'aria-label="Directorio absoluto del destino de agentes"',
+    'aria-label="Directorio absoluto del destino de skills"',
+    'aria-label="Explorar directorio del destino de agentes"',
+    'aria-label="Explorar directorio del destino de skills"',
+    "Agregar destino de agentes",
+    "Agregar destino de skills",
+    "Editar destino de agentes",
+    "Editar destino de skills",
+  ]) {
+    assert.ok(settings.includes(label), `settings destination sections must share ${label}`);
+  }
+});
+
+test("retained op_current skills terminal recovers when exact destinations first load and is not revived after removal", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const retained = view("5", snapshot({
+    id: "job-retained",
+    request: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+    },
+    phase: "finished",
+    finish: "completed",
+    report: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+      outcomes: [
+        {
+          destination: SKILL_DEST_A.name,
+          destination_path: SKILL_DEST_A.path,
+          name: "alpha",
+          action: "installed",
+          detail: "ok",
+          ok: true,
+        },
+      ],
+    },
+  }));
+  assert.equal(component["applyCurrentView"](retained), "accepted");
+  component["pendingTerminalIds"].clear();
+  assert.equal(component.skillResultFor(SKILL_DEST_A), null, "unregistered destination has no result yet");
+
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [],
+    skill_destinations: [SKILL_DEST_A, SKILL_DEST_B],
+  }));
+  await component.refreshSettings();
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.skillResultFor(SKILL_DEST_A).outcomes.map((row) => row.name))),
+    ["alpha"],
+    "retained terminal is recovered once its exact destination is registered",
+  );
+  assert.equal(component.skillResultFor(SKILL_DEST_B), null, "other destinations stay isolated");
+
+  const newer = acceptTerminal(component, "6", snapshot({
+    id: "job-newer",
+    request: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+    },
+    phase: "finished",
+    finish: "completed",
+    report: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+      outcomes: [
+        {
+          destination: SKILL_DEST_A.name,
+          destination_path: SKILL_DEST_A.path,
+          name: "beta",
+          action: "installed",
+          detail: "ok",
+          ok: true,
+        },
+      ],
+    },
+  }));
+  assert.equal(newer, "accepted");
+  assert.equal(component["applyCurrentView"](retained), "stale");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.skillResultFor(SKILL_DEST_A).outcomes.map((row) => row.name))),
+    ["beta"],
+    "stale terminal snapshot cannot overwrite a newer result",
+  );
+
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [],
+    skill_destinations: [SKILL_DEST_B],
+  }));
+  await component.refreshSettings();
+  assert.equal(component.skillResultFor(SKILL_DEST_A), null);
+
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [],
+    skill_destinations: [SKILL_DEST_A, SKILL_DEST_B],
+  }));
+  await component.refreshSettings();
+  assert.equal(
+    component.skillResultFor(SKILL_DEST_A),
+    null,
+    "re-adding a removed destination does not revive its obsolete retained terminal",
+  );
+  component.ngOnDestroy();
+});
+
+test("bootstrap opening recovers a terminal retained by the initial op_current once destinations load", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  harness.invokeCtrl.enqueue("op_current", () => view("1", snapshot({
+    id: "job-open",
+    request: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+    },
+    phase: "finished",
+    finish: "completed",
+    report: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+      outcomes: [
+        {
+          destination: SKILL_DEST_A.name,
+          destination_path: SKILL_DEST_A.path,
+          name: "opened",
+          action: "installed",
+          detail: "ok",
+          ok: true,
+        },
+      ],
+    },
+  })));
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [],
+    skill_destinations: [SKILL_DEST_A],
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+  harness.invokeCtrl.enqueue("tool_catalog_status", () => ({ rows: [] }));
+  harness.invokeCtrl.enqueue("permission_keys", () => ({ keys: [] }));
+  await component.ngOnInit();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.skillResultFor(SKILL_DEST_A).outcomes.map((row) => row.name))),
+    ["opened"],
+  );
+  component.ngOnDestroy();
+});
+
+test("retained op_current skills terminal does not recover for a reassigned path", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const oldPath = "/skills/team-old";
+  const retained = view("1", snapshot({
+    id: "job-old-path",
+    request: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: oldPath,
+    },
+    phase: "finished",
+    finish: "completed",
+    report: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: oldPath,
+      outcomes: [
+        {
+          destination: SKILL_DEST_A.name,
+          destination_path: oldPath,
+          name: "old-skill",
+          action: "installed",
+          detail: "ok",
+          ok: true,
+        },
+      ],
+    },
+  }));
+  assert.equal(component["applyCurrentView"](retained), "accepted");
+  component["pendingTerminalIds"].clear();
+
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [],
+    skill_destinations: [SKILL_DEST_A],
+  }));
+  await component.refreshSettings();
+  assert.equal(component.skillResultFor(SKILL_DEST_A), null);
+  assert.equal(component.skillResultFor({ name: SKILL_DEST_A.name, path: oldPath }), null);
+
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [],
+    skill_destinations: [{ name: SKILL_DEST_A.name, path: oldPath }],
+  }));
+  await component.refreshSettings();
+  assert.equal(
+    component.skillResultFor({ name: SKILL_DEST_A.name, path: oldPath }),
+    null,
+    "reassigned identity never revives the old retained terminal",
+  );
+  component.ngOnDestroy();
+});
+
+test("agent editor permissions treat constructor as an own key, not prototype data", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  harness.invokeCtrl.enqueue("load_agent_for_edit", () => ({
+    agent: {
+      name: "scout", description: "orig", mode: "subagent", model: null,
+      fallback_models: [], prompt: "body", permissions: {},
+    },
+    context: { checkout_path: "/x", original_name: "scout", prior_hash: "a".repeat(64) },
+  }));
+  await component.openEditor("scout");
+  component.knownPermissionKeys.set(["constructor", "bash"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(component.editPermissionKeys())), []);
+  assert.equal(component.permissionValue(component.editDraft(), "constructor"), undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(component.availableKnownPermissionKeys())), ["constructor", "bash"]);
+  component.addPermissionKey("constructor");
+  assert.equal(component.permissionValue(component.editDraft(), "constructor"), "ask");
+  assert.deepEqual(JSON.parse(JSON.stringify(component.editPermissionKeys())), ["constructor"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(component.availableKnownPermissionKeys())), ["bash"]);
+  component.addPermissionKey("constructor");
+  assert.equal(Object.keys(component.editDraft().permissions).length, 1, "duplicate constructor key must not be added");
+  component.onEditPermissionChange("constructor", "deny");
+  assert.equal(component.permissionValue(component.editDraft(), "constructor"), "deny");
+  assert.equal(component.isEditDirty(), true, "own permission edits still dirty the draft");
+  component.removePermissionKey("constructor");
+  assert.equal(component.permissionValue(component.editDraft(), "constructor"), undefined);
+  component.ngOnDestroy();
+});
+
+test("settings destinations: add/remove call bridge, update list and keep files untouched message", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/checkout" },
+    destinations: [{ name: "Team", path: "/team-agents" }],
+  });
+  component.destinations.set([{ name: "Team", path: "/team-agents" }]);
+  component.onDestinationNameInput("Scratch");
+  component.onDestinationPathInput("/scratch-agents");
+  let addArgs = null;
+  harness.invokeCtrl.enqueue("add_destination", (args) => {
+    addArgs = args;
+    return [
+      { name: "Team", path: "/team-agents" },
+      { name: "Scratch", path: "/scratch-agents" },
+    ];
+  });
+  await component.addDestination();
+  assert.deepEqual(JSON.parse(JSON.stringify(addArgs)), { name: "Scratch", path: "/scratch-agents" });
+  assert.deepEqual(JSON.parse(JSON.stringify(component.destinations().map((d) => d.name))), ["Team", "Scratch"]);
+  assert.equal(component.destinationNameInput(), "");
+  assert.equal(component.destinationPathInput(), "");
+  assert.match(component.destinationMessage(), /Destino de agentes «Scratch» agregado/);
+
+  let removeArgs = null;
+  harness.invokeCtrl.enqueue("remove_destination", (args) => {
+    removeArgs = args;
+    return [{ name: "Scratch", path: "/scratch-agents" }];
+  });
+  await component.removeDestination("Team", "/team-agents");
+  assert.deepEqual(JSON.parse(JSON.stringify(removeArgs)), { name: "Team", path: "/team-agents" });
+  assert.deepEqual(JSON.parse(JSON.stringify(component.destinations().map((d) => d.name))), ["Scratch"]);
+  assert.match(component.destinationMessage(), /Destino de agentes «Team» quitado/);
+  component.ngOnDestroy();
+});
+
+test("settings destination picker: native selection fills absolute path without saving", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.onDestinationNameInput("Team");
+  component.onDestinationPathInput("/manual/path");
+  harness.invokeCtrl.enqueue("pick_directory", () => "/home/me/agents");
+  await component.openDestinationDirectoryPicker();
+  assert.equal(component.destinationPathInput(), "/home/me/agents");
+  assert.equal(component.destinationError(), null);
+  assert.equal(component.directoryPickerError(), null);
+  assert.equal(component.directoryPickerLoading(), false);
+  assert.equal(harness.invokeCtrl.recorder.length, 1);
+  assert.equal(harness.invokeCtrl.recorder[0].command, "pick_directory");
+  assert.equal(harness.invokeCtrl.recorder[0].args, undefined);
+  assert.ok(
+    harness.invokeCtrl.recorder.every((entry) => entry.command === "pick_directory"),
+    "selecting a directory must not add/save a destination",
+  );
+  component.onDestinationPathInput("/typed/fallback");
+  assert.equal(component.destinationPathInput(), "/typed/fallback");
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  assert.ok(html.includes("openDestinationDirectoryPicker()"));
+  assert.ok(html.includes(">Explorar</button>"));
+  assert.ok(html.includes("directoryPickerError()"));
+  assert.ok(!html.includes("navigateDestinationDirectory"));
+  assert.ok(!html.includes("selectCurrentDirectory"));
+  assert.ok(!html.includes("cancelDestinationDirectoryPicker"));
+  component.ngOnDestroy();
+});
+
+test("settings destination picker: pending dialog locks path edits and Add until selection resolves", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.onDestinationNameInput("Team");
+  component.onDestinationPathInput("/manual/path");
+  let resolvePicker;
+  harness.invokeCtrl.enqueue(
+    "pick_directory",
+    () => new Promise((resolve) => { resolvePicker = resolve; }),
+  );
+  const pending = component.openDestinationDirectoryPicker();
+  await tick();
+  assert.equal(component.directoryPickerLoading(), true);
+  assert.equal(typeof resolvePicker, "function");
+
+  component.onDestinationPathInput("/edited/during");
+  assert.equal(
+    component.destinationPathInput(),
+    "/manual/path",
+    "manual path edits must be blocked while the native dialog owns the selection",
+  );
+  await component.addDestination();
+  assert.ok(
+    harness.invokeCtrl.recorder.every((entry) => entry.command === "pick_directory"),
+    "Add must be blocked while the native dialog is pending",
+  );
+  assert.equal(component.destinationSaving(), false);
+
+  resolvePicker("/home/me/agents");
+  await pending;
+  assert.equal(component.destinationPathInput(), "/home/me/agents");
+  assert.equal(component.directoryPickerLoading(), false);
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  const pathInput = html.slice(
+    html.indexOf('id="destination-path"'),
+    html.indexOf('aria-label="Directorio absoluto del destino de agentes"'),
+  );
+  assert.ok(pathInput.includes("directoryPickerLoading()"), "path input disabled during selection");
+  const addButton = html.slice(
+    html.indexOf('(click)="addDestination()"'),
+    html.indexOf("Agregar destino", html.indexOf('(click)="addDestination()"')),
+  );
+  assert.ok(addButton.includes("directoryPickerLoading()"), "Add disabled during selection");
+  component.ngOnDestroy();
+});
+
+test("settings destination picker: cancel and picker errors preserve manual input", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.onDestinationPathInput("/manual/path");
+  harness.invokeCtrl.enqueue("pick_directory", () => null);
+  await component.openDestinationDirectoryPicker();
+  assert.equal(component.destinationPathInput(), "/manual/path");
+  assert.equal(component.directoryPickerError(), null);
+  assert.equal(component.directoryPickerLoading(), false);
+
+  harness.invokeCtrl.enqueue("pick_directory", () => {
+    throw "native directory picker unavailable: no graphical display";
+  });
+  await component.openDestinationDirectoryPicker();
+  assert.equal(
+    component.directoryPickerError(),
+    "native directory picker unavailable: no graphical display",
+  );
+  assert.equal(component.destinationPathInput(), "/manual/path");
+  assert.equal(component.directoryPickerLoading(), false);
+
+  component.onDestinationPathInput("/typed/fallback");
+  assert.equal(component.destinationPathInput(), "/typed/fallback");
+  component.ngOnDestroy();
+});
+
+test("settings directory states: real labels for available, missing, inaccessible and unknown", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.checkoutDirectory.set({ kind: "available" });
+  assert.equal(component.checkoutDirectoryLabel(), "Disponible");
+  assert.equal(component.checkoutDirectoryKind(), "available");
+  component.checkoutDirectory.set({ kind: "missing" });
+  assert.equal(component.checkoutDirectoryLabel(), "Inexistente");
+  component.checkoutDirectory.set({ kind: "inaccessible", reason: "not a directory" });
+  assert.equal(component.checkoutDirectoryLabel(), "Inaccesible");
+  assert.equal(component.checkoutDirectoryTitle(), "not a directory");
+  component.checkoutDirectory.set(null);
+  assert.equal(component.checkoutDirectoryLabel(), "Sin verificar");
+  assert.equal(component.checkoutDirectoryKind(), "unknown");
+  assert.equal(
+    component.destinationDirectoryLabel({
+      name: "Team",
+      path: "/team",
+      directory_state: { kind: "missing" },
+    }),
+    "Inexistente",
+  );
+  assert.equal(component.destinationDirectoryLabel({ name: "Legacy", path: "/legacy" }), "Sin verificar");
+  component.ngOnDestroy();
+});
+
+test("settings edit destination: edits in place with exact original identity and cancellation writes nothing", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const original = { name: "Team", path: "/team-agents" };
+  component.destinations.set([original, { name: "Other", path: "/other-agents" }]);
+  component.startEditDestination(original);
+  assert.equal(component.isDestinationEditing(), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(component.destinationEditingOriginal())), original);
+  assert.equal(component.destinationNameInput(), "Team");
+  assert.equal(component.destinationPathInput(), "/team-agents");
+
+  // Cancel restores the form and sends no command.
+  component.onDestinationNameInput("Temporary");
+  component.cancelEditDestination();
+  assert.equal(component.isDestinationEditing(), false);
+  assert.equal(component.destinationNameInput(), "");
+  assert.equal(component.destinationPathInput(), "");
+  assert.equal(harness.invokeCtrl.recorder.filter((c) => c.command === "update_destination").length, 0);
+
+  component.startEditDestination(original);
+  component.onDestinationNameInput("Team Renamed");
+  component.onDestinationPathInput("/team-renamed");
+  let updateArgs = null;
+  harness.invokeCtrl.enqueue("update_destination", (args) => {
+    updateArgs = args;
+    return [
+      { name: "Team Renamed", path: "/team-renamed", directory_state: { kind: "missing" } },
+      { name: "Other", path: "/other-agents", directory_state: { kind: "available" } },
+    ];
+  });
+  await component.updateDestination();
+  assert.deepEqual(JSON.parse(JSON.stringify(updateArgs)), {
+    originalName: "Team",
+    originalPath: "/team-agents",
+    name: "Team Renamed",
+    path: "/team-renamed",
+  });
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.destinations().map((d) => d.name))),
+    ["Team Renamed", "Other"],
+    "order preserved in place; no remove/add round trip",
+  );
+  assert.equal(component.isDestinationEditing(), false);
+  assert.equal(component.destinationNameInput(), "");
+  assert.equal(component.destinationPathInput(), "");
+  assert.match(component.destinationMessage(), /Destino de agentes «Team Renamed» actualizado/);
+  assert.ok(
+    harness.invokeCtrl.recorder.every((c) => c.command === "update_destination"),
+    "edit must call only update_destination, never remove/add",
+  );
+  component.ngOnDestroy();
+});
+
+test("settings edit destination: collision error preserves the edit draft and does not leave edit mode", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const original = { name: "Team", path: "/team-agents" };
+  component.destinations.set([original, { name: "Other", path: "/other-agents" }]);
+  component.startEditDestination(original);
+  component.onDestinationNameInput("Other");
+  harness.invokeCtrl.enqueue("update_destination", () => {
+    throw new Error("duplicate destination name `Other` (paths `/other-agents` and `/team-agents`)");
+  });
+  await component.updateDestination();
+  assert.equal(component.isDestinationEditing(), true);
+  assert.equal(component.destinationNameInput(), "Other");
+  assert.equal(component.destinationPathInput(), "/team-agents");
+  assert.match(component.destinationError(), /duplicate destination name/);
+  assert.equal(component.destinationMessage(), null);
+  component.ngOnDestroy();
+});
+
+test("settings edit destination: cancel invalidates a pending native picker so late selection cannot change the form", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const original = { name: "Team", path: "/team-agents" };
+  component.destinations.set([original]);
+  component.startEditDestination(original);
+  let resolvePicker;
+  harness.invokeCtrl.enqueue(
+    "pick_directory",
+    () => new Promise((resolve) => { resolvePicker = resolve; }),
+  );
+  const pending = component.openDestinationDirectoryPicker();
+  await tick();
+  assert.equal(component.directoryPickerLoading(), true);
+  component.cancelEditDestination();
+  assert.equal(component.isDestinationEditing(), false);
+  resolvePicker("/late-selected");
+  await pending;
+  assert.equal(component.destinationPathInput(), "");
+  assert.equal(component.destinationNameInput(), "");
+  assert.equal(component.directoryPickerLoading(), false);
+  component.ngOnDestroy();
+});
+
+test("settings suggestions: detected OpenCode/Codex paths are optional and never auto-register", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const suggestions = [
+    {
+      tool: "opencode",
+      label: "OpenCode",
+      path: "/home/me/.config/opencode/agents",
+      directory_state: { kind: "missing" },
+    },
+    {
+      tool: "codex",
+      label: "Codex",
+      path: "/home/me/.codex/agents",
+      directory_state: { kind: "available" },
+    },
+  ];
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/checkout" },
+    destinations: [{ name: "Registered", path: "/home/me/.config/opencode/agents" }],
+    checkout_directory: { kind: "available" },
+    suggestions,
+  }));
+  await component["loadSettingsIntoState"]();
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.visibleDestinationSuggestions().map((s) => s.tool))),
+    ["codex"],
+    "already registered paths are not suggested again",
+  );
+  assert.ok(
+    harness.invokeCtrl.recorder.every((c) => c.command === "settings_status"),
+    "loading detected suggestions must never invoke add/update",
+  );
+
+  component.onDestinationNameInput("Mi nombre personalizado");
+  component.onDestinationPathInput("/custom/path");
+  component.useDestinationSuggestion(suggestions[1]);
+  assert.equal(component.destinationNameInput(), "Mi nombre personalizado");
+  assert.equal(component.destinationPathInput(), "/home/me/.codex/agents");
+  assert.equal(component.destinationError(), null);
+  assert.ok(
+    harness.invokeCtrl.recorder.every((c) => c.command === "settings_status"),
+    "using a suggestion only fills the form; nothing is registered automatically",
+  );
+  component.onDestinationPathInput("/otra/ruta/personalizada");
+  assert.equal(component.destinationPathInput(), "/otra/ruta/personalizada");
+  component.ngOnDestroy();
+});
+
+test("settings checkout browse: native selection fills the path without saving; cancel and errors preserve input", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.checkoutPath.set("/current/checkout");
+  let pickerArgs = "unset";
+  harness.invokeCtrl.enqueue("pick_directory", (args) => {
+    pickerArgs = args;
+    return "/picked/checkout";
+  });
+  await component.openCheckoutDirectoryPicker();
+  assert.deepEqual(JSON.parse(JSON.stringify(pickerArgs)), { startDir: "/current/checkout" });
+  assert.equal(component.checkoutPath(), "/picked/checkout");
+  assert.equal(component.checkoutDirectoryPickerError(), null);
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((c) => c.command === "apply_checkout").length,
+    0,
+  );
+
+  component.onCheckoutPathInput("/manual/checkout");
+  harness.invokeCtrl.enqueue("pick_directory", () => null);
+  await component.openCheckoutDirectoryPicker();
+  assert.equal(component.checkoutPath(), "/manual/checkout");
+  assert.equal(component.checkoutDirectoryPickerLoading(), false);
+  assert.equal(component.checkoutDirectoryPickerError(), null);
+
+  harness.invokeCtrl.enqueue("pick_directory", () => {
+    throw "native directory picker unavailable: no graphical display";
+  });
+  await component.openCheckoutDirectoryPicker();
+  assert.equal(
+    component.checkoutDirectoryPickerError(),
+    "native directory picker unavailable: no graphical display",
+  );
+  assert.equal(component.checkoutPath(), "/manual/checkout");
+  assert.equal(component.checkoutDirectoryPickerLoading(), false);
+  component.ngOnDestroy();
+});
+
+test("settings checkout browse: pending dialog locks checkout input and Save", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.checkoutPath.set("/current/checkout");
+  let resolvePicker;
+  harness.invokeCtrl.enqueue(
+    "pick_directory",
+    () => new Promise((resolve) => { resolvePicker = resolve; }),
+  );
+  const pending = component.openCheckoutDirectoryPicker();
+  await tick();
+  assert.equal(component.checkoutDirectoryPickerLoading(), true);
+  component.onCheckoutPathInput("/edited/during");
+  assert.equal(component.checkoutPath(), "/current/checkout");
+  await component.saveCheckout();
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((c) => c.command === "apply_checkout").length,
+    0,
+  );
+  resolvePicker("/picked/checkout");
+  await pending;
+  assert.equal(component.checkoutPath(), "/picked/checkout");
+  assert.equal(component.checkoutDirectoryPickerLoading(), false);
+  component.ngOnDestroy();
+});
+
+test("settings static template: Spanish UI, no technical status card, tool icons and checkout browse", () => {
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  assert.equal(html.includes("Estado técnico"), false);
+  assert.equal(html.includes("Archivo de configuración"), false);
+  assert.equal(html.includes("Configuración local de agenthd"), false);
+  assert.equal(html.includes("settingsDetails()"), false);
+  assert.equal(html.includes("settingsLabel()"), false);
+  assert.equal(html.includes("settings_file"), false);
+  assert.ok(html.includes('(click)="refreshSettings()"'));
+  assert.ok(html.includes('aria-label="Actualizar estado"'));
+  assert.ok(html.includes('data-tooltip="Actualizar estado"'));
+  assert.ok(html.includes("@if (settingsError())"));
+  assert.equal(html.includes("@if (settingsError(); as err)"), false);
+  assert.ok(html.includes("No se pudo cargar la configuración. Reintenta."));
+  assert.ok(html.includes("s.status.kind === 'error'"));
+  assert.ok(html.includes("s.status.kind === 'stale'"));
+  assert.ok(html.includes("openCheckoutDirectoryPicker()"));
+  assert.ok(html.includes("startEditDestination(destination)"));
+  assert.ok(html.includes("updateDestination()"));
+  assert.ok(html.includes("cancelEditDestination()"));
+  assert.ok(html.includes("Sugerencias detectadas"));
+  assert.ok(html.includes("(click)=\"useDestinationSuggestion(suggestion)\""));
+  assert.ok(html.includes("tool-icon"));
+  assert.ok(html.includes("checkoutDirectoryLabel()"));
+  assert.ok(html.includes("destinationDirectoryLabel(destination)"));
+  assert.ok(html.includes("destination.validation_error"));
+  assert.ok(html.includes("removeDestination(destination.name, destination.path)"));
+  assert.ok(html.includes("Guardar cambios"));
+  assert.ok(html.includes("Cancelar"));
+});
+
+test("disabled actions explain their cause in Spanish per state", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(false);
+  assert.match(component.disabledReason("new-agent"), /Modo solo lectura/);
+  assert.match(component.disabledReason("save-checkout"), /Modo solo lectura/);
+  component.mutationsEnabled.set(true);
+  component.busy.set(true);
+  assert.match(component.disabledReason("new-agent"), /operación en curso/);
+  component.busy.set(false);
+  component.destinations.set([]);
+  assert.match(component.disabledReason("sync-all"), /Agrega un destino en Ajustes/);
+  component.destinations.set([{ name: "Team", path: "/team" }]);
+  assert.equal(component.disabledReason("sync-all"), "");
+  component.onDestinationNameInput("");
+  component.onDestinationPathInput("/team");
+  assert.match(component.disabledReason("destination-save"), /nombre/);
+  component.onDestinationNameInput("Team");
+  component.onDestinationPathInput("");
+  assert.match(component.disabledReason("destination-save"), /directorio absoluto/);
+  component.onDestinationPathInput("/team");
+  assert.equal(component.disabledReason("destination-save"), "");
+  component.editDraft.set({
+    name: "x", description: "", mode: "subagent", model: "prov/a",
+    fallback_models: [], prompt: "", permissions: {},
+  });
+  component.modelSelection.set("__custom__");
+  component.modelCustomInput.set("");
+  assert.match(component.disabledReason("editor-add-model"), /modelo válido/);
+  component.ngOnDestroy();
+});
+
+test("static-template: scoped screens hide jargon and explain disabled causes accessibly", () => {
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  for (const removed of [
+    "Ruta del checkout",
+    "Sync de agentes",
+    "Sin outcomes",
+    "outcome summary",
+    "Resolve outcomes",
+    "Remove outcomes",
+    "Close editor",
+    "Delete canonical",
+    "Apply outcomes",
+  ]) {
+    assert.equal(html.includes(removed), false, `visible jargon must be removed: ${removed}`);
+  }
+  for (const id of [
+    "new-agent-reason",
+    "sync-all-reason",
+    "save-checkout-reason",
+    "destination-save-reason",
+    "editor-action-reason",
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `hidden reason ${id} must exist`);
+    assert.ok(html.includes(`'${id}'`), `disabled controls must reference ${id}`);
+  }
+  assert.ok(html.includes("Navegación principal"));
+  assert.ok(html.includes("solo lectura"));
+  assert.ok(html.includes("no mueve ni borra archivos ni el historial de propiedad."));
+  assert.ok(html.includes("Sincronizar es seguro: no borra archivos y no sobrescribe conflictos."));
+  assert.ok(html.includes("Detalles técnicos"));
+});
+
+test("sync uses configured destination names with no fixed harness choices", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.destinations.set([{ name: "Team", path: "/team-agents" }]);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.planRequests.map((entry) => entry.request))),
+    [
+      { kind: "sync_agents", destination: "Team", destination_path: "/team-agents" },
+    ],
+    "no skills plan is inferred without a registered skills destination",
+  );
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  assert.ok(html.includes("startSyncDestination(destination)"));
+  assert.ok(html.includes("setSyncTab('agents')"));
+  assert.ok(html.includes("setSyncTab('skills')"));
+  assert.ok(!html.includes("startSyncAgents('opencode')"));
+  assert.ok(!html.includes("startSyncAgents('pi')"));
+  assert.ok(html.includes("No hay destinos configurados"));
+  let started = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    started = args;
+    return {
+      job_id: "job-team",
+      view: view("1", snapshot({ id: "job-team", phase: "running", request: args.request })),
+    };
+  });
+  await component.startSyncAgents("Team");
+  await component.startSyncAgents("Team");
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(started.request)), {
+    kind: "sync_agents",
+    destination: "Team",
+    destination_path: "/team-agents",
+  });
+  component.ngOnDestroy();
+});
+
+test("plans initialize safely, guard missing views, and namespace destination 'skills' separately", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  // Initial map is empty until destinations are applied; template must guard.
+  assert.deepEqual(JSON.parse(JSON.stringify(component.plans())), {});
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  assert.ok(html.includes("activePlanView(destination)"));
+  assert.ok(html.includes("@if (planView?.plan; as currentPlan)"));
+  component["applyDestinations"]([{ name: "skills", path: "/dest-skills" }]);
+  component["applySkillDestinations"]([{ name: "skills", path: "/skills-dest" }]);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.planRequests.map((entry) => entry.id))),
+    ["destination:skills", "skill-destination:skills"],
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(Object.keys(component.plans()).sort())),
+    ["destination:skills", "skill-destination:skills"],
+  );
+  harness.invokeCtrl.planDefault = inventoryPlan;
+  await component.refreshPlans();
+  const requests = harness.invokeCtrl.recorder
+    .filter((c) => c.command === "operation_plan")
+    .map((c) => JSON.parse(JSON.stringify(c.args.request)));
+  assert.deepEqual(requests, [
+    { kind: "sync_agents", destination: "skills", destination_path: "/dest-skills" },
+    { kind: "install_skills", destination: "skills", destination_path: "/skills-dest" },
+  ]);
+  assert.equal(component.plans()["destination:skills"].plan.rows.length, 1);
+  assert.equal(component.plans()["skill-destination:skills"].plan.rows.length, 1);
+  assert.equal(component.plans()["skill-destination:skills"].plan.destination_path, "/skills-dest");
+  component.ngOnDestroy();
+});
+
+test("destination changes invalidate plans and mutate results, and reject stale dispatch", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component["applyDestinations"]([{ name: "Team", path: "/team-a" }]);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(Object.keys(component.plans()).sort())),
+    ["destination:Team"],
+  );
+  let startedRequest = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    startedRequest = args.request;
+    return {
+      job_id: "job-team",
+      view: view(
+        "1",
+        snapshot({ id: "job-team", request: args.request, phase: "running" }),
+      ),
+    };
+  });
+  await component.startSyncAgents({ name: "Team", path: "/team-a" });
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(startedRequest)), {
+    kind: "sync_agents",
+    destination: "Team",
+    destination_path: "/team-a",
+  });
+  acceptTerminal(
+    component,
+    "2",
+    snapshot({
+      id: "job-team",
+      request: syncRequest("Team", "/team-a"),
+      phase: "finished",
+      finish: "completed",
+      report: { kind: "sync_agents", outcomes: [], conflicts: [], removals: [] },
+    }),
+  );
+  assert.equal(component.syncResultEntries().length, 1);
+
+  // Same-name path reassignment from a settings refresh resets plans,
+  // prunes the old result and changes plan request path.
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/checkout" },
+    destinations: [{ name: "Team", path: "/team-b" }],
+  }));
+  await component.refreshSettings();
+  assert.equal(component.syncConfirmArmed(), null);
+  assert.equal(component.overwriteConfirm(), null);
+  assert.equal(component.removalConfirm(), null);
+  assert.equal(component.plans()["destination:Team"].plan, null);
+  assert.equal(component.planRequests[0].request.destination_path, "/team-b");
+  assert.equal(component.syncResultEntries().length, 0);
+
+  // Stale exact object (old path) cannot dispatch op_start.
+  const beforeStale = harness.invokeCtrl.recorder.filter(
+    (c) => c.command === "op_start",
+  ).length;
+  await component.startSyncAgents({ name: "Team", path: "/team-a" });
+  assert.equal(component.syncConfirmArmed(), null);
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((c) => c.command === "op_start").length,
+    beforeStale,
+  );
+
+  // Removing the destination prunes its plan entry and leaves no orphan
+  // skills plan when no skills destination is configured.
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/x",
+    status: { kind: "ready", checkout_path: "/checkout" },
+    destinations: [],
+  }));
+  await component.refreshSettings();
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.planRequests.map((entry) => entry.id))),
+    [],
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(Object.keys(component.plans()))), []);
+  await component.startSyncAgents({ name: "Team", path: "/team-b" });
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((c) => c.command === "op_start").length,
+    beforeStale,
+  );
+  component.ngOnDestroy();
+});
+
+test("plan selector validates agent IDs only: empty falls back to first agent and preserves valid selection", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  // Empty destinations: selector falls back to the always-present skills entry.
+  component["applyDestinations"]([]);
+  assert.equal(component.selectedPlanTarget(), "skills");
+
+  // Adding the first destination moves selection from skills to that agent.
+  component["applyDestinations"]([{ name: "Alpha", path: "/alpha" }]);
+  assert.equal(component.selectedPlanTarget(), "destination:Alpha");
+
+  // A still-valid explicit selection is preserved across destination refreshes.
+  component["applyDestinations"]([
+    { name: "Alpha", path: "/alpha" },
+    { name: "Beta", path: "/beta" },
+  ]);
+  component.selectedPlanTarget.set("destination:Beta");
+  component["applyDestinations"]([
+    { name: "Alpha", path: "/alpha" },
+    { name: "Beta", path: "/beta-moved" },
+  ]);
+  assert.equal(component.selectedPlanTarget(), "destination:Beta");
+
+  // Removing the selected agent falls back to the first remaining agent.
+  component["applyDestinations"]([{ name: "Alpha", path: "/alpha" }]);
+  assert.equal(component.selectedPlanTarget(), "destination:Alpha");
+
+  // Removing the last agent falls back to skills again.
+  component["applyDestinations"]([]);
+  assert.equal(component.selectedPlanTarget(), "skills");
+  component.ngOnDestroy();
+});
+
+// ===========================================================================
+// Sync results, real outcome summary and explicit conflict overwrite.
+//
+// The Rust contract (jobs.rs) exposes `SyncAgents.conflicts` bound to the
+// exact destination and hashes, and `ResolveSyncConflicts` that revalidates
+// those hashes before writing. These tests drive the frontend reducer/actions
+// without any real filesystem writes.
+// ===========================================================================
+
+function syncOutcome(name, action, detail = "", ok = true, conflict = false) {
+  return conflict ? { name, action, detail, ok, conflict: true } : { name, action, detail, ok };
+}
+
+function syncConflict(filename, options = {}) {
+  return {
+    destination: options.destination ?? "Team",
+    destination_path: options.destinationPath ?? "/team",
+    filename,
+    source_hash: options.source ?? `source-${filename}`,
+    target_hash: options.target ?? `target-${filename}`,
+  };
+}
+
+function syncRequest(destination = "Team", destinationPath = "/team") {
+  return { kind: "sync_agents", destination, destination_path: destinationPath };
+}
+
+function acceptTerminal(component, seq, job) {
+  const enabled = component.mutationsEnabled();
+  component.mutationsEnabled.set(false);
+  const result = component["applyCurrentView"](view(seq, job));
+  component.mutationsEnabled.set(enabled);
+  // The test applies terminal snapshots directly; clear the marker that the
+  // production drain would consume so no background read is issued.
+  component["pendingTerminalIds"].clear();
+  return result;
+}
+
+test("sync results summary reflects real outcome actions and renders every requested category", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component["applyDestinations"]([{ name: "Team", path: "/team" }]);
+  acceptTerminal(
+    component,
+    "1",
+    snapshot({
+      id: "job-sync-summary",
+      request: syncRequest(),
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "sync_agents",
+        outcomes: [
+          syncOutcome("installed.md", "installed", "wrote installed.md"),
+          syncOutcome("updated.md", "updated", "wrote updated.md"),
+          syncOutcome("skipped.md", "skipped", "status: unowned"),
+          syncOutcome("conflict.md", "skipped", "status: conflict", true, true),
+          syncOutcome("error.md", "error", "target changed since plan", false),
+          syncOutcome("same.md", "kept", "already in sync"),
+          syncOutcome("removed.md", "removed", "removed removed.md"),
+          syncOutcome("released.md", "released", "removed stale ownership entry"),
+        ],
+        conflicts: [syncConflict("conflict.md")],
+        observed_state: {},
+      },
+    }),
+  );
+  const entries = component.syncResultEntries();
+  assert.equal(entries.length, 1);
+  const summary = component.outcomeSummary(entries[0].syncOutcomes);
+  assert.deepEqual(JSON.parse(JSON.stringify(summary)), {
+    installed: 1,
+    updated: 1,
+    skipped: 1,
+    conflicts: 1,
+    errors: 1,
+    unchanged: 1,
+    resolved: 0,
+    removed: 1,
+    released: 1,
+    other: 0,
+  });
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  for (const label of [
+    "Instalados: {{ summary.installed }}",
+    "Actualizados: {{ summary.updated }}",
+    "Omitidos: {{ summary.skipped }}",
+    "Conflictos: {{ summary.conflicts }}",
+    "Errores: {{ summary.errors }}",
+    "Sin cambios: {{ summary.unchanged }}",
+  ]) {
+    assert.ok(html.includes(label), `Sync screen must render ${label}`);
+  }
+  component.ngOnDestroy();
+});
+
+test("sync conflict overwrite needs explicit confirmation, sends exact evidence and keeps remaining conflicts actionable", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component["applyDestinations"]([{ name: "Team", path: "/team" }]);
+  const conflicts = ["scout.md", "worker.md", "other.md"].map((name) => syncConflict(name));
+  acceptTerminal(
+    component,
+    "1",
+    snapshot({
+      id: "job-sync-conflicts",
+      request: syncRequest(),
+      phase: "finished",
+      finish: "completed",
+      report: { kind: "sync_agents", outcomes: [], conflicts, observed_state: {} },
+    }),
+  );
+  const result = component.syncResultEntries()[0];
+
+  // First click only arms the explicit confirmation; no op_start is issued.
+  component.armOverwriteConflict(result, conflicts[0]);
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "op_start").length,
+    0,
+  );
+  const armed = component.overwriteConfirm();
+  assert.equal(armed.scope, "one");
+  assert.equal(armed.destination, "Team");
+  assert.equal(armed.destination_path, "/team");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(armed.conflicts)),
+    JSON.parse(JSON.stringify([conflicts[0]])),
+  );
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  assert.ok(html.includes("Se perderán los cambios locales de los archivos seleccionados en el destino."));
+  assert.ok(html.includes("Confirmar sobrescritura"));
+  assert.ok(html.includes("Sobrescribir todos"));
+
+  let started = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    started = args;
+    return {
+      job_id: "job-resolve-1",
+      view: view(
+        "2",
+        snapshot({
+          id: "job-resolve-1",
+          request: args.request,
+          phase: "running",
+        }),
+      ),
+    };
+  });
+  await component.confirmOverwriteArmed();
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(started.request)), {
+    kind: "resolve_sync_conflicts",
+    destination: "Team",
+    destination_path: "/team",
+    conflicts: [
+      {
+        filename: "scout.md",
+        source_hash: "source-scout.md",
+        target_hash: "target-scout.md",
+      },
+    ],
+  });
+  assert.equal(component.overwriteConfirm(), null);
+  assert.equal(component.activeJob(), true);
+
+  acceptTerminal(
+    component,
+    "3",
+    snapshot({
+      id: "job-resolve-1",
+      request: started.request,
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "resolve_sync_conflicts",
+        outcomes: [syncOutcome("scout.md", "resolved", "resolved confirmed conflict")],
+        observed_state: {},
+      },
+    }),
+  );
+  const after = component.syncResultEntries()[0];
+  assert.deepEqual(
+    after.conflicts.map((conflict) => conflict.filename),
+    ["worker.md", "other.md"],
+  );
+  assert.equal(after.resolveFinish, "completed");
+  assert.equal(after.resolveOutcomes[0].action, "resolved");
+  assert.deepEqual(
+    component.confirmableConflictsFor(after).map((conflict) => conflict.filename),
+    ["worker.md", "other.md"],
+  );
+
+  // "Overwrite all" covers only the remaining confirmable conflicts, with
+  // exact destination/path/hashes.
+  component.armOverwriteAll(after);
+  const allArmed = component.overwriteConfirm();
+  assert.equal(allArmed.scope, "all");
+  assert.deepEqual(
+    allArmed.conflicts.map((conflict) => conflict.filename),
+    ["worker.md", "other.md"],
+  );
+  let allStarted = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    allStarted = args;
+    return {
+      job_id: "job-resolve-2",
+      view: view(
+        "4",
+        snapshot({
+          id: "job-resolve-2",
+          request: args.request,
+          phase: "running",
+        }),
+      ),
+    };
+  });
+  await component.confirmOverwriteArmed();
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(allStarted.request)), {
+    kind: "resolve_sync_conflicts",
+    destination: "Team",
+    destination_path: "/team",
+    conflicts: [
+      {
+        filename: "worker.md",
+        source_hash: "source-worker.md",
+        target_hash: "target-worker.md",
+      },
+      {
+        filename: "other.md",
+        source_hash: "source-other.md",
+        target_hash: "target-other.md",
+      },
+    ],
+  });
+  component.ngOnDestroy();
+});
+
+test("sync conflict cancellation preserves partial outcomes; real failed persistence removes resolved; rejection without report keeps unattempted", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component["applyDestinations"]([{ name: "Team", path: "/team" }]);
+  const conflicts = ["scout.md", "worker.md", "other.md"].map((name) => syncConflict(name));
+  acceptTerminal(
+    component,
+    "1",
+    snapshot({
+      id: "job-sync-partial",
+      request: syncRequest(),
+      phase: "finished",
+      finish: "completed",
+      report: { kind: "sync_agents", outcomes: [], conflicts, observed_state: {} },
+    }),
+  );
+
+  component.armOverwriteAll(component.syncResultEntries()[0]);
+  let cancelledRequest = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    cancelledRequest = args.request;
+    return {
+      job_id: "job-resolve-cancel",
+      view: view(
+        "2",
+        snapshot({ id: "job-resolve-cancel", request: args.request, phase: "running" }),
+      ),
+    };
+  });
+  await component.confirmOverwriteArmed();
+  await tick();
+  acceptTerminal(
+    component,
+    "3",
+    snapshot({
+      id: "job-resolve-cancel",
+      request: cancelledRequest,
+      phase: "finished",
+      finish: "cancelled",
+      error: "cancelled before conflict row",
+      report: {
+        kind: "resolve_sync_conflicts",
+        outcomes: [syncOutcome("scout.md", "resolved", "resolved confirmed conflict")],
+        observed_state: {},
+      },
+    }),
+  );
+  const cancelled = component.syncResultEntries()[0];
+  assert.deepEqual(
+    cancelled.conflicts.map((conflict) => conflict.filename),
+    ["worker.md", "other.md"],
+  );
+  assert.equal(cancelled.resolveFinish, "cancelled");
+  assert.equal(cancelled.resolveError, "cancelled before conflict row");
+  assert.equal(cancelled.resolveOutcomes.length, 1);
+  assert.deepEqual(
+    component.confirmableConflictsFor(cancelled).map((conflict) => conflict.filename),
+    ["worker.md", "other.md"],
+  );
+
+  // Real partial persistence failure: the report carries the already
+  // resolved row (target written) plus a failed manifest write. The
+  // resolved evidence leaves the conflict list; the unattempted row stays
+  // actionable and the backend error stays visible.
+  component.armOverwriteConflict(cancelled, cancelled.conflicts[0]);
+  let failedReportRequest = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    failedReportRequest = args.request;
+    return {
+      job_id: "job-resolve-fail-report",
+      view: view(
+        "4",
+        snapshot({ id: "job-resolve-fail-report", request: args.request, phase: "running" }),
+      ),
+    };
+  });
+  await component.confirmOverwriteArmed();
+  await tick();
+  acceptTerminal(
+    component,
+    "5",
+    snapshot({
+      id: "job-resolve-fail-report",
+      request: failedReportRequest,
+      phase: "finished",
+      finish: "failed",
+      error: "manifest write failed after resolving worker.md",
+      report: {
+        kind: "resolve_sync_conflicts",
+        outcomes: [syncOutcome("worker.md", "resolved", "resolved confirmed conflict")],
+        observed_state: {},
+      },
+    }),
+  );
+  const failedReport = component.syncResultEntries()[0];
+  assert.equal(failedReport.resolveFinish, "failed");
+  assert.equal(failedReport.resolveError, "manifest write failed after resolving worker.md");
+  assert.deepEqual(
+    failedReport.conflicts.map((conflict) => conflict.filename),
+    ["other.md"],
+  );
+  assert.deepEqual(
+    component.confirmableConflictsFor(failedReport).map((conflict) => conflict.filename),
+    ["other.md"],
+  );
+  assert.equal(failedReport.resolveOutcomes[0].action, "resolved");
+
+  // Rejection without a report (failed before any row outcome): the
+  // unattempted selected conflict remains actionable and the refusal
+  // error stays visible verbatim.
+  component.armOverwriteConflict(failedReport, failedReport.conflicts[0]);
+  let failedRequest = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    failedRequest = args.request;
+    return {
+      job_id: "job-resolve-fail",
+      view: view(
+        "6",
+        snapshot({ id: "job-resolve-fail", request: args.request, phase: "running" }),
+      ),
+    };
+  });
+  await component.confirmOverwriteArmed();
+  await tick();
+  acceptTerminal(
+    component,
+    "7",
+    snapshot({
+      id: "job-resolve-fail",
+      request: failedRequest,
+      phase: "finished",
+      finish: "failed",
+      error: "destination `Team` path changed before resolving",
+      report: null,
+    }),
+  );
+  const rejected = component.syncResultEntries()[0];
+  assert.equal(rejected.resolveFinish, "failed");
+  assert.equal(rejected.resolveError, "destination `Team` path changed before resolving");
+  assert.deepEqual(
+    rejected.conflicts.map((conflict) => conflict.filename),
+    ["other.md"],
+  );
+  assert.deepEqual(
+    component.confirmableConflictsFor(rejected).map((conflict) => conflict.filename),
+    ["other.md"],
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(rejected.resolveOutcomes)), []);
+  component.ngOnDestroy();
+});
+
+test("sync conflict completed partial excludes resolved and error evidence until repeat Sync, keeping unattempted actionable", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component["applyDestinations"]([{ name: "Team", path: "/team" }]);
+  const conflicts = ["scout.md", "worker.md", "other.md"].map((name) => syncConflict(name));
+  acceptTerminal(
+    component,
+    "1",
+    snapshot({
+      id: "job-sync-review",
+      request: syncRequest(),
+      phase: "finished",
+      finish: "completed",
+      report: { kind: "sync_agents", outcomes: [], conflicts, observed_state: {} },
+    }),
+  );
+
+  component.armOverwriteAll(component.syncResultEntries()[0]);
+  let partialRequest = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    partialRequest = args.request;
+    return {
+      job_id: "job-resolve-partial",
+      view: view(
+        "2",
+        snapshot({ id: "job-resolve-partial", request: args.request, phase: "running" }),
+      ),
+    };
+  });
+  await component.confirmOverwriteArmed();
+  await tick();
+  // Mirrors jobs.rs resolve_sync_conflicts_partial_preserves_valid_row_
+  // and_rejects_changed_target: scout resolved, worker rejected because
+  // its target changed, other never attempted.
+  acceptTerminal(
+    component,
+    "3",
+    snapshot({
+      id: "job-resolve-partial",
+      request: partialRequest,
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "resolve_sync_conflicts",
+        outcomes: [
+          syncOutcome("scout.md", "resolved", "resolved confirmed conflict"),
+          syncOutcome(
+            "worker.md",
+            "error",
+            "/team/worker.md changed since confirmation; refresh Sync before resolving conflicts",
+            false,
+          ),
+        ],
+        observed_state: {},
+      },
+    }),
+  );
+  const partial = component.syncResultEntries()[0];
+  assert.deepEqual(
+    partial.conflicts.map((conflict) => conflict.filename),
+    ["other.md"],
+  );
+  assert.deepEqual(
+    component.confirmableConflictsFor(partial).map((conflict) => conflict.filename),
+    ["other.md"],
+  );
+  assert.equal(partial.resolveOutcomes.length, 2);
+  const workerError = partial.resolveOutcomes.find((outcome) => outcome.name === "worker.md");
+  assert.equal(workerError.ok, false);
+  assert.match(workerError.detail, /changed since confirmation/);
+  const summary = component.outcomeSummary(partial.resolveOutcomes);
+  assert.equal(summary.resolved, 1);
+  assert.equal(summary.errors, 1);
+
+  // UI keeps the error outcome visible with repeat-Sync advice, hides
+  // evidence hashes from the conflict/confirmation rows, and keeps only
+  // the exact filename in the per-file confirmation list.
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  assert.ok(html.includes("repite la sincronización antes de volver a sobrescribir"));
+  assert.equal(html.includes("conflict.source_hash"), false);
+  assert.equal(html.includes("conflict.target_hash"), false);
+  assert.equal(html.includes("file.source_hash"), false);
+  assert.equal(html.includes("file.target_hash"), false);
+  assert.ok(html.includes("{{ file.filename }}"));
+  assert.ok(html.includes("Destino: <code>{{ c.destination }}</code> — <code>{{ c.destination_path }}</code>"));
+  assert.ok(html.includes("Se perderán los cambios locales de los archivos seleccionados en el destino."));
+
+  // The unattempted conflict is still the only item in "overwrite all"
+  // and dispatches with its exact hashes.
+  component.armOverwriteAll(partial);
+  const armed = component.overwriteConfirm();
+  assert.deepEqual(
+    armed.conflicts.map((conflict) => conflict.filename),
+    ["other.md"],
+  );
+  let otherRequest = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    otherRequest = args.request;
+    return {
+      job_id: "job-resolve-other",
+      view: view(
+        "4",
+        snapshot({ id: "job-resolve-other", request: args.request, phase: "running" }),
+      ),
+    };
+  });
+  await component.confirmOverwriteArmed();
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(otherRequest)), {
+    kind: "resolve_sync_conflicts",
+    destination: "Team",
+    destination_path: "/team",
+    conflicts: [
+      {
+        filename: "other.md",
+        source_hash: "source-other.md",
+        target_hash: "target-other.md",
+      },
+    ],
+  });
+  acceptTerminal(
+    component,
+    "5",
+    snapshot({
+      id: "job-resolve-other",
+      request: otherRequest,
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "resolve_sync_conflicts",
+        outcomes: [syncOutcome("other.md", "resolved", "resolved confirmed conflict")],
+        observed_state: {},
+      },
+    }),
+  );
+  assert.equal(component.syncResultEntries()[0].conflicts.length, 0);
+
+  // Repeating Sync refreshes evidence and makes the files confirmable
+  // again (the exclusion lasts only until the next Sync result).
+  acceptTerminal(
+    component,
+    "6",
+    snapshot({
+      id: "job-sync-repeat",
+      request: syncRequest(),
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "sync_agents",
+        outcomes: [],
+        conflicts: ["scout.md", "worker.md", "other.md"].map((name) => syncConflict(name)),
+        observed_state: {},
+      },
+    }),
+  );
+  assert.deepEqual(
+    component.confirmableConflictsFor(component.syncResultEntries()[0]).map(
+      (conflict) => conflict.filename,
+    ),
+    ["scout.md", "worker.md", "other.md"],
+  );
+  component.ngOnDestroy();
+});
+
+test("sync conflict evidence goes stale on changed result, reassigned destination, stale seq and locked mutations", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component["applyDestinations"]([{ name: "Team", path: "/team" }]);
+  acceptTerminal(
+    component,
+    "1",
+    snapshot({
+      id: "job-sync-old",
+      request: syncRequest(),
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "sync_agents",
+        outcomes: [],
+        conflicts: [syncConflict("scout.md")],
+        observed_state: {},
+      },
+    }),
+  );
+
+  // A newer sync result replaces the evidence and disarms any old arm.
+  component.armOverwriteConflict(component.syncResultEntries()[0], {
+    ...syncConflict("scout.md"),
+  });
+  assert.ok(component.overwriteConfirm());
+  acceptTerminal(
+    component,
+    "2",
+    snapshot({
+      id: "job-sync-new",
+      request: syncRequest(),
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "sync_agents",
+        outcomes: [],
+        conflicts: [syncConflict("scout.md", { target: "new-target" })],
+        observed_state: {},
+      },
+    }),
+  );
+  assert.equal(component.overwriteConfirm(), null);
+  assert.equal(
+    component.syncResultEntries()[0].conflicts[0].target_hash,
+    "new-target",
+  );
+  // Older seq terminal cannot resurrect older evidence.
+  assert.equal(
+    acceptTerminal(
+      component,
+      "1",
+      snapshot({
+        id: "job-sync-old",
+        request: syncRequest(),
+        phase: "finished",
+        finish: "completed",
+        report: {
+          kind: "sync_agents",
+          outcomes: [],
+          conflicts: [syncConflict("scout.md", { target: "stale-target" })],
+          observed_state: {},
+        },
+      }),
+    ),
+    "stale",
+  );
+  assert.equal(
+    component.syncResultEntries()[0].conflicts[0].target_hash,
+    "new-target",
+  );
+
+  // Same-name path reassignment invalidates the retained result and armed
+  // confirmation; no op_start can be dispatched with stale evidence.
+  component.armOverwriteConflict(component.syncResultEntries()[0], {
+    ...syncConflict("scout.md", { target: "new-target" }),
+  });
+  component["applyDestinations"]([{ name: "Team", path: "/team-moved" }]);
+  assert.equal(component.overwriteConfirm(), null);
+  assert.equal(component.syncResultEntries().length, 0);
+  const before = harness.invokeCtrl.recorder.filter(
+    (call) => call.command === "op_start",
+  ).length;
+  await component.confirmOverwriteArmed();
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "op_start").length,
+    before,
+  );
+
+  // A changed evidence list between arm and confirm (e.g. a newer result
+  // with extra conflict) also refuses dispatch.
+  component["applyDestinations"]([{ name: "Team", path: "/team" }]);
+  acceptTerminal(
+    component,
+    "3",
+    snapshot({
+      id: "job-sync-all",
+      request: syncRequest(),
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "sync_agents",
+        outcomes: [],
+        conflicts: [syncConflict("scout.md"), syncConflict("worker.md")],
+        observed_state: {},
+      },
+    }),
+  );
+  component.armOverwriteAll(component.syncResultEntries()[0]);
+  acceptTerminal(
+    component,
+    "4",
+    snapshot({
+      id: "job-sync-all-2",
+      request: syncRequest(),
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "sync_agents",
+        outcomes: [],
+        conflicts: [syncConflict("scout.md")],
+        observed_state: {},
+      },
+    }),
+  );
+  const afterRefresh = harness.invokeCtrl.recorder.filter(
+    (call) => call.command === "op_start",
+  ).length;
+  await component.confirmOverwriteArmed();
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "op_start").length,
+    afterRefresh,
+  );
+
+  // All documented locks block conflict actions without arming.
+  const lockedResult = component.syncResultEntries()[0];
+  for (const lock of ["mutations", "busy", "startPending", "editing"]) {
+    component.mutationsEnabled.set(lock !== "mutations");
+    component.busy.set(lock === "busy");
+    component.startPending.set(lock === "startPending");
+    component.editing.set(lock === "editing" ? "scout" : null);
+    assert.equal(component.conflictActionsBlocked(), true, `${lock} must block`);
+    component.armOverwriteAll(lockedResult);
+    assert.equal(component.overwriteConfirm(), null, `${lock} must not arm`);
+  }
+  component.mutationsEnabled.set(true);
+  component.busy.set(false);
+  component.startPending.set(false);
+  component.editing.set(null);
+  assert.equal(component.conflictActionsBlocked(), false);
+  component.ngOnDestroy();
+});
+
+// ===========================================================================
+// New Sync UI: per-destination automatic plan, safe one-click, sequential
+// queue, on-demand diffs, explicit removal lists and last-Sync date.
+// ===========================================================================
+
+function planRow(name, status, options = {}) {
+  return {
+    name,
+    status,
+    source_path: options.sourcePath ?? `/checkout/agents/${name}`,
+    target_path: options.targetPath ?? `/team/${name}`,
+    source_hash: options.sourceHash ?? `source-${name}`,
+    target_hash: options.targetHash === undefined ? `target-${name}` : options.targetHash,
+    owned_hash: options.ownedHash === undefined ? `owned-${name}` : options.ownedHash,
+    reason: options.reason ?? `reason ${status}`,
+  };
+}
+
+function syncPlanResponse(destination, path, rows) {
+  return {
+    kind: "sync_agents",
+    destination: destination.name,
+    destination_path: path,
+    checkout_path: "/checkout",
+    rows,
+  };
+}
+
+function syncRemoval(filename, options = {}) {
+  return {
+    destination: options.destination ?? "Team",
+    destination_path: options.destinationPath ?? "/team",
+    filename,
+    target_hash: options.target ?? `target-${filename}`,
+    owned_hash: options.owned ?? `owned-${filename}`,
+  };
+}
+
+function syncDiffResponse(destination, path, filename, options = {}) {
+  return {
+    destination,
+    destination_path: path,
+    filename,
+    status: options.status ?? "conflict",
+    source_hash: options.sourceHash ?? `source-${filename}`,
+    target_hash: options.targetHash === undefined ? `target-${filename}` : options.targetHash,
+    source_text: options.sourceText ?? "source",
+    target_text: options.targetText === undefined ? "target" : options.targetText,
+    diff: options.diff ?? `--- source (rendered)\n+++ destination\n+ ${filename} changed`,
+  };
+}
+
+test("sync screen: one card per destination, automatic read-only plan, one-click safe sync, last date and hidden technical details", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const destination = { name: "Team", path: "/team" };
+  component["applyDestinations"]([destination]);
+  harness.invokeCtrl.planDefault = ({ request }) =>
+    request.kind === "sync_agents"
+      ? syncPlanResponse({ name: request.destination }, request.destination_path, [
+          planRow("scout.md", "conflict"),
+          planRow("worker.md", "update available"),
+          planRow("old.md", "remove", { sourceHash: null }),
+        ])
+      : emptyPlan({ request });
+
+  // Entering Sync automatically loads a read-only plan for each destination
+  // (not skills), without writing anything.
+  component.setView("sync");
+  await tick();
+  const planCalls = harness.invokeCtrl.recorder.filter(
+    (call) => call.command === "operation_plan",
+  );
+  assert.equal(planCalls.length, 1, "entering Sync loads only destination plans");
+  assert.deepEqual(JSON.parse(JSON.stringify(planCalls[0].args.request)), {
+    kind: "sync_agents",
+    destination: "Team",
+    destination_path: "/team",
+  });
+  assert.equal(component.destinationPlanView(destination).plan.rows.length, 3);
+  assert.deepEqual(JSON.parse(JSON.stringify(component.planSummary(destination))), {
+    total: 3,
+    notInstalled: 0,
+    upToDate: 0,
+    updateAvailable: 1,
+    conflicts: 1,
+    removals: 1,
+    preserved: 0,
+    unowned: 0,
+    other: 0,
+  });
+  assert.equal(component.planStatusLabel("not installed"), "Nuevo");
+  assert.equal(component.planStatusLabel("update available"), "Actualizable");
+  assert.equal(component.planStatusLabel("remove"), "Para eliminar");
+
+  // One click on a registered destination dispatches the safe sync exactly
+  // once; no second confirmation step is required.
+  let started = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    started = args.request;
+    return {
+      job_id: "job-team",
+      view: view(
+        "1",
+        snapshot({ id: "job-team", request: args.request, phase: "running" }),
+      ),
+    };
+  });
+  await component.startSyncAgents(destination);
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(started)), {
+    kind: "sync_agents",
+    destination: "Team",
+    destination_path: "/team",
+  });
+  assert.equal(component.syncConfirmArmed(), null);
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "op_start").length,
+    1,
+  );
+
+  acceptTerminal(
+    component,
+    "2",
+    snapshot({
+      id: "job-team",
+      request: syncRequest("Team", "/team"),
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "sync_agents",
+        outcomes: [
+          syncOutcome("worker.md", "updated", "wrote worker.md"),
+          syncOutcome("conflict.md", "skipped", "status: conflict", true, true),
+        ],
+        conflicts: [syncConflict("conflict.md")],
+        removals: [syncRemoval("old.md")],
+      },
+    }),
+  );
+  const result = component.syncResultFor(destination);
+  assert.ok(result);
+  assert.equal(typeof result.syncFinishedAt, "number");
+  assert.match(component.lastSyncLabel(destination), /^Última sincronización: /);
+  assert.equal(component.syncResultFor({ name: "Other", path: "/other" }), null);
+  assert.equal(component.lastSyncLabel({ name: "Other", path: "/other" }), "Sin sincronizaciones todavía");
+  assert.equal(component.confirmableConflictsFor(result).length, 1);
+  assert.equal(component.confirmableRemovalsFor(result).length, 1);
+
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  assert.ok(html.includes("Sincronizar todo"));
+  assert.ok(html.includes("startSyncDestination(destination)"));
+  assert.ok(!html.includes("Sync to {{ destination.name }}"));
+  assert.ok(html.includes("lastSyncLabelFor(syncTab(), destination)"));
+  assert.ok(html.includes("activePlanView(destination)"));
+  assert.ok(html.includes("toggleSyncDiff(destination, row.name)"));
+  assert.ok(html.includes("Detalles técnicos"));
+  assert.ok(html.includes('<details class="tech-details">'));
+  assert.ok(html.includes("activeView() !== 'skills'"));
+  assert.ok(html.includes("startSyncSkill(skill)"));
+  assert.ok(html.includes("@if (syncTab() === 'agents')"));
+  assert.ok(html.includes("confirmSkillRemovalArmed()"));
+  // Technical paths/hashes stay inside the collapsed details, not in the
+  // visible per-file row.
+  const visibleBeforeDetails = html.slice(
+    html.indexOf('aria-label="Plan actual"'),
+    html.indexOf("<details", html.indexOf('aria-label="Plan actual"')),
+  );
+  assert.equal(visibleBeforeDetails.includes("row.source_path"), false);
+  assert.equal(visibleBeforeDetails.includes("row.target_hash"), false);
+  component.ngOnDestroy();
+});
+
+test("sync all runs sequentially and waits for each terminal before starting the next destination", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component["applyDestinations"]([
+    { name: "Alpha", path: "/alpha" },
+    { name: "Beta", path: "/beta" },
+    { name: "Gamma", path: "/gamma" },
+  ]);
+  const started = [];
+  for (let i = 0; i < 3; i += 1) {
+    harness.invokeCtrl.enqueue("op_start", (args) => {
+      started.push(args.request);
+      const seq = String(started.length);
+      return {
+        job_id: `job-${args.request.destination}`,
+        view: view(
+          seq,
+          snapshot({ id: `job-${args.request.destination}`, request: args.request, phase: "running" }),
+        ),
+      };
+    });
+  }
+  const run = component.startSyncAll();
+  await tick();
+  assert.equal(component.syncAllActive(), true);
+  assert.equal(started.length, 1);
+  assert.equal(started[0].destination, "Alpha");
+  assert.equal(component.syncQueue().current, "Alpha");
+  assert.equal(component.syncQueue().total, 3);
+  // Another start or a second queue cannot overlap the active job/queue.
+  await component.startSyncAll();
+  await component.startSyncAgents({ name: "Beta", path: "/beta" });
+  assert.equal(started.length, 1);
+
+  const terminal = (seq, request, finish = "completed", report = {
+    kind: "sync_agents",
+    outcomes: [],
+    conflicts: [],
+    removals: [],
+  }) =>
+    snapshot({
+      id: `job-${request.destination}`,
+      request,
+      phase: "finished",
+      finish,
+      report,
+    });
+  acceptTerminal(component, "10", terminal("10", started[0]));
+  await tick(8);
+  assert.equal(started.length, 2, "second start waits for first terminal");
+  assert.equal(started[1].destination, "Beta");
+  acceptTerminal(component, "11", terminal("11", started[1]));
+  await tick(8);
+  assert.equal(started.length, 3);
+  assert.equal(started[2].destination, "Gamma");
+  acceptTerminal(component, "12", terminal("12", started[2]));
+  await tick(8);
+  await run;
+  assert.equal(component.syncAllActive(), false);
+  assert.equal(component.syncQueue().finish, "completed");
+  assert.equal(component.syncQueue().completed, 3);
+  assert.equal(started.length, 3);
+  for (const destination of component.destinations()) {
+    assert.ok(typeof component.syncResultFor(destination).syncFinishedAt === "number");
+  }
+  component.ngOnDestroy();
+});
+
+test("sync all stops on failed or cancelled job, row error, stale destination and blocked gates without overlapping", async () => {
+  // Failed job stops before the next destination and keeps its error.
+  {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(true);
+    component["applyDestinations"]([
+      { name: "Alpha", path: "/alpha" },
+      { name: "Beta", path: "/beta" },
+    ]);
+    const started = [];
+    harness.invokeCtrl.enqueue("op_start", (args) => {
+      started.push(args.request);
+      return {
+        job_id: "job-a",
+        view: view("1", snapshot({ id: "job-a", request: args.request, phase: "running" })),
+      };
+    });
+    const run = component.startSyncAll();
+    await tick();
+    acceptTerminal(
+      component,
+      "2",
+      snapshot({
+        id: "job-a",
+        request: started[0],
+        phase: "finished",
+        finish: "failed",
+        error: "target failed",
+        report: { kind: "sync_agents", outcomes: [], conflicts: [], removals: [] },
+      }),
+    );
+    await tick(8);
+    await run;
+    assert.equal(started.length, 1);
+    assert.equal(component.syncQueue().finish, "failed");
+    assert.match(component.syncQueue().error, /target failed/);
+    assert.equal(component.syncResultFor({ name: "Beta", path: "/beta" }), null);
+    component.ngOnDestroy();
+  }
+  // A row error inside a completed job also stops the queue.
+  {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(true);
+    component["applyDestinations"]([
+      { name: "Alpha", path: "/alpha" },
+      { name: "Beta", path: "/beta" },
+    ]);
+    const started = [];
+    harness.invokeCtrl.enqueue("op_start", (args) => {
+      started.push(args.request);
+      return {
+        job_id: "job-a",
+        view: view("1", snapshot({ id: "job-a", request: args.request, phase: "running" })),
+      };
+    });
+    const run = component.startSyncAll();
+    await tick();
+    acceptTerminal(
+      component,
+      "2",
+      snapshot({
+        id: "job-a",
+        request: started[0],
+        phase: "finished",
+        finish: "completed",
+        report: {
+          kind: "sync_agents",
+          outcomes: [syncOutcome("scout.md", "error", "write failed", false)],
+          conflicts: [],
+          removals: [],
+        },
+      }),
+    );
+    await tick(8);
+    await run;
+    assert.equal(started.length, 1);
+    assert.equal(component.syncQueue().finish, "failed");
+    assert.match(component.syncQueue().error, /Alpha/);
+    component.ngOnDestroy();
+  }
+  // Cancellation stops the queue and leaves remaining destinations unstarted.
+  {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(true);
+    component["applyDestinations"]([
+      { name: "Alpha", path: "/alpha" },
+      { name: "Beta", path: "/beta" },
+    ]);
+    const started = [];
+    harness.invokeCtrl.enqueue("op_start", (args) => {
+      started.push(args.request);
+      return {
+        job_id: "job-a",
+        view: view("1", snapshot({ id: "job-a", request: args.request, phase: "running" })),
+      };
+    });
+    const run = component.startSyncAll();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(component.activeJob(), true, "queued sync is running before cancel");
+    component.streamHealthy.set(true);
+    harness.invokeCtrl.enqueue("op_cancel", () =>
+      view("2", snapshot({ id: "job-a", request: started[0], phase: "finished", finish: "cancelled", cancel_requested: true, error: "cancelled" })),
+    );
+    await component.cancelActiveJob();
+    await tick(8);
+    await run;
+    assert.equal(started.length, 1);
+    assert.equal(component.syncQueue().finish, "cancelled");
+    component.ngOnDestroy();
+  }
+  // Destination reassignment mid-queue stops before dispatching stale path.
+  {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(true);
+    component["applyDestinations"]([
+      { name: "Alpha", path: "/alpha" },
+      { name: "Beta", path: "/beta" },
+    ]);
+    const started = [];
+    harness.invokeCtrl.enqueue("op_start", (args) => {
+      started.push(args.request);
+      return {
+        job_id: "job-a",
+        view: view("1", snapshot({ id: "job-a", request: args.request, phase: "running" })),
+      };
+    });
+    const run = component.startSyncAll();
+    await tick();
+    acceptTerminal(
+      component,
+      "2",
+      snapshot({
+        id: "job-a",
+        request: started[0],
+        phase: "finished",
+        finish: "completed",
+        report: { kind: "sync_agents", outcomes: [], conflicts: [], removals: [] },
+      }),
+    );
+    // Reassign Beta after Alpha completes but before Beta starts.
+    component["applyDestinations"]([
+      { name: "Alpha", path: "/alpha" },
+      { name: "Beta", path: "/beta-moved" },
+    ]);
+    await tick(8);
+    await run;
+    assert.equal(started.length, 1);
+    assert.equal(component.syncQueue().finish, "failed");
+    assert.match(component.syncQueue().error, /cambió/);
+    component.ngOnDestroy();
+  }
+  // Blocked gates never start a queue.
+  for (const gate of ["disabled", "busy", "pending", "active", "editing"]) {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(gate !== "disabled");
+    if (gate === "busy") component.busy.set(true);
+    if (gate === "pending") component.startPending.set(true);
+    if (gate === "active") component.currentView.set(view("1", snapshot({ id: "running", phase: "running" })));
+    if (gate === "editing") component.editing.set("scout");
+    component["applyDestinations"]([{ name: "Alpha", path: "/alpha" }]);
+    await component.startSyncAll();
+    assert.equal(component.syncAllActive(), false, gate);
+    assert.equal(
+      harness.invokeCtrl.recorder.filter((call) => call.command === "op_start").length,
+      0,
+      gate,
+    );
+    component.ngOnDestroy();
+  }
+});
+test("sync diff loads on demand and rejects wrong file, destination, version, stale plan or reassigned destination", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const destination = { name: "Team", path: "/team" };
+  component["applyDestinations"]([destination]);
+  harness.invokeCtrl.planDefault = ({ request }) =>
+    request.kind === "sync_agents"
+      ? syncPlanResponse({ name: request.destination }, request.destination_path, [
+          planRow("scout.md", "conflict"),
+        ])
+      : emptyPlan({ request });
+  await component.refreshPlans();
+
+  // No automatic diff call before the user asks.
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "sync_diff").length,
+    0,
+  );
+  let diffArgs = null;
+  harness.invokeCtrl.enqueue("sync_diff", (args) => {
+    diffArgs = args;
+    return syncDiffResponse("Team", "/team", "scout.md", { diff: "DIFF-CONTENT" });
+  });
+  await component.toggleSyncDiff(destination, "scout.md");
+  assert.deepEqual(JSON.parse(JSON.stringify(diffArgs)), {
+    destination: "Team",
+    destinationPath: "/team",
+    filename: "scout.md",
+  });
+  let diff = component.diffStateFor(destination, "scout.md");
+  assert.equal(diff.open, true);
+  assert.equal(diff.error, null);
+  assert.equal(diff.data.diff, "DIFF-CONTENT");
+  assert.equal(
+    readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8").includes("data.diff"),
+    true,
+  );
+  // Toggle closes without another wire call.
+  await component.toggleSyncDiff(destination, "scout.md");
+  assert.equal(component.diffStateFor(destination, "scout.md").open, false);
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "sync_diff").length,
+    1,
+  );
+
+  // Wrong filename/destination response is rejected.
+  for (const [label, response] of [
+    ["filename", syncDiffResponse("Team", "/team", "worker.md")],
+    ["destination", syncDiffResponse("Other", "/team", "scout.md")],
+    ["path", syncDiffResponse("Team", "/other", "scout.md")],
+    ["version", syncDiffResponse("Team", "/team", "scout.md", { targetHash: "changed" })],
+    ["status", syncDiffResponse("Team", "/team", "scout.md", { status: "conflict" })],
+  ]) {
+    if (label === "status") {
+      // Same status as plan; use a different status to assert mismatch.
+      response.status = "up to date";
+    }
+    harness.invokeCtrl.enqueue("sync_diff", () => response);
+    await component.toggleSyncDiff(destination, "scout.md");
+    const state = component.diffStateFor(destination, "scout.md");
+    assert.ok(state.error, `${label} mismatch must surface an error`);
+    assert.equal(state.data, null, `${label} mismatch must not render diff`);
+  }
+
+  // Stale in-flight response when the plan version changes is discarded.
+  harness.invokeCtrl.enqueue("sync_diff", () => new Promise(() => {}));
+  const pending = component.toggleSyncDiff(destination, "scout.md");
+  await tick();
+  const teamPlan = component.plans()["destination:Team"];
+  component.plans.set({
+    ...component.plans(),
+    "destination:Team": {
+      ...teamPlan,
+      plan: {
+        ...teamPlan.plan,
+        rows: [{ ...teamPlan.plan.rows[0], target_hash: "new-target" }],
+      },
+    },
+  });
+  assert.ok(
+    harness.invokeCtrl.resolvePending(
+      (call) => call.command === "sync_diff",
+      syncDiffResponse("Team", "/team", "scout.md"),
+    ),
+  );
+  await pending;
+  assert.ok(component.diffStateFor(destination, "scout.md").error);
+  assert.equal(component.diffStateFor(destination, "scout.md").data, null);
+
+  // Destination reassignment suppresses a late reply and clears diffs.
+  harness.invokeCtrl.enqueue("sync_diff", () => new Promise(() => {}));
+  const reassigned = component.toggleSyncDiff(destination, "scout.md");
+  await tick();
+  component["applyDestinations"]([{ name: "Team", path: "/team-moved" }]);
+  assert.ok(
+    harness.invokeCtrl.resolvePending(
+      (call) => call.command === "sync_diff",
+      syncDiffResponse("Team", "/team", "scout.md"),
+    ),
+  );
+  await reassigned;
+  assert.deepEqual(JSON.parse(JSON.stringify(component.syncDiffs())), {});
+  component.ngOnDestroy();
+});
+
+test("sync removals require explicit list confirmation with exact evidence and keep stale evidence out until repeat Sync", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const destination = { name: "Team", path: "/team" };
+  component["applyDestinations"]([destination]);
+  const removals = [syncRemoval("scout.md"), syncRemoval("worker.md")];
+  acceptTerminal(
+    component,
+    "1",
+    snapshot({
+      id: "job-sync-removals",
+      request: syncRequest(),
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "sync_agents",
+        outcomes: [syncOutcome("scout.md", "skipped", "removal requires explicit confirmation")],
+        conflicts: [],
+        removals,
+      },
+    }),
+  );
+  const result = component.syncResultFor(destination);
+  assert.deepEqual(
+    component.confirmableRemovalsFor(result).map((r) => r.filename),
+    ["scout.md", "worker.md"],
+  );
+
+  // First click arms only; the explicit list carries exact evidence.
+  component.armRemoval(result, removals[1]);
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "op_start").length,
+    0,
+  );
+  const armedOne = component.removalConfirm();
+  assert.equal(armedOne.scope, "one");
+  assert.deepEqual(JSON.parse(JSON.stringify(armedOne.removals.map((r) => r.filename))), ["worker.md"]);
+  assert.equal(armedOne.removals[0].target_hash, "target-worker.md");
+  assert.equal(armedOne.removals[0].owned_hash, "owned-worker.md");
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  assert.ok(html.includes("Se eliminarán los archivos seleccionados del destino."));
+  assert.ok(html.includes("Confirmar eliminación"));
+  assert.ok(html.includes("Eliminar todos"));
+  assert.ok(html.includes("armAllRemovals(agentResult)"));
+  assert.ok(html.includes("armRemoval(agentResult, removal)"));
+
+  // Second click sends exactly confirm_sync_removals with selection evidence.
+  let started = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    started = args.request;
+    return {
+      job_id: "job-remove-1",
+      view: view("2", snapshot({ id: "job-remove-1", request: args.request, phase: "running" })),
+    };
+  });
+  await component.confirmRemovalArmed();
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(started)), {
+    kind: "confirm_sync_removals",
+    destination: "Team",
+    destination_path: "/team",
+    removals: [
+      {
+        filename: "worker.md",
+        target_hash: "target-worker.md",
+        owned_hash: "owned-worker.md",
+      },
+    ],
+  });
+  assert.equal(component.removalConfirm(), null);
+
+  acceptTerminal(
+    component,
+    "3",
+    snapshot({
+      id: "job-remove-1",
+      request: started,
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "confirm_sync_removals",
+        outcomes: [syncOutcome("worker.md", "removed", "removed worker.md")],
+      },
+    }),
+  );
+  const afterRemove = component.syncResultFor(destination);
+  assert.deepEqual(afterRemove.removals.map((r) => r.filename), ["scout.md"]);
+  assert.equal(afterRemove.removeFinish, "completed");
+  assert.equal(afterRemove.removeOutcomes[0].action, "removed");
+
+  // Arm all remaining and simulate stale evidence refusal: failed/error
+  // evidence is excluded until a fresh Sync supplies new evidence.
+  component.armAllRemovals(afterRemove);
+  assert.equal(component.removalConfirm().scope, "all");
+  let staleRequest = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    staleRequest = args.request;
+    return {
+      job_id: "job-remove-2",
+      view: view("4", snapshot({ id: "job-remove-2", request: args.request, phase: "running" })),
+    };
+  });
+  await component.confirmRemovalArmed();
+  await tick();
+  assert.equal(staleRequest.removals.length, 1);
+  assert.equal(staleRequest.removals[0].filename, "scout.md");
+  acceptTerminal(
+    component,
+    "5",
+    snapshot({
+      id: "job-remove-2",
+      request: staleRequest,
+      phase: "finished",
+      finish: "failed",
+      error: "manifest failed",
+      report: {
+        kind: "confirm_sync_removals",
+        outcomes: [syncOutcome("scout.md", "error", "changed since confirmation", false)],
+      },
+    }),
+  );
+  const failedRemove = component.syncResultFor(destination);
+  assert.deepEqual(failedRemove.removals.map((r) => r.filename), []);
+  assert.equal(failedRemove.removeFinish, "failed");
+  assert.match(failedRemove.removeError, /manifest failed/);
+  assert.deepEqual(component.confirmableRemovalsFor(failedRemove), []);
+
+  // New Sync replaces evidence and makes the file confirmable again.
+  acceptTerminal(
+    component,
+    "6",
+    snapshot({
+      id: "job-sync-repeat",
+      request: syncRequest(),
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "sync_agents",
+        outcomes: [],
+        conflicts: [],
+        removals: [syncRemoval("scout.md", { target: "new-target", owned: "new-owned" })],
+      },
+    }),
+  );
+  const repeated = component.syncResultFor(destination);
+  assert.deepEqual(
+    component.confirmableRemovalsFor(repeated).map((r) => `${r.filename}:${r.target_hash}`),
+    ["scout.md:new-target"],
+  );
+
+  // Stale evidence cannot dispatch; reassignment/removal clears it.
+  component.armAllRemovals(repeated);
+  acceptTerminal(
+    component,
+    "7",
+    snapshot({
+      id: "job-sync-newer",
+      request: syncRequest(),
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "sync_agents",
+        outcomes: [],
+        conflicts: [],
+        removals: [syncRemoval("worker.md")],
+      },
+    }),
+  );
+  assert.equal(component.removalConfirm(), null);
+  const before = harness.invokeCtrl.recorder.filter((call) => call.command === "op_start").length;
+  await component.confirmRemovalArmed();
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "op_start").length,
+    before,
+  );
+  component["applyDestinations"]([{ name: "Team", path: "/team-moved" }]);
+  assert.equal(component.removalConfirm(), null);
+  assert.equal(component.syncResultFor({ name: "Team", path: "/team-moved" }), null);
+
+  for (const lock of ["mutations", "busy", "startPending", "editing", "activeJob"]) {
+    component["applyDestinations"]([destination]);
+    acceptTerminal(
+      component,
+      String(10 + Number(before)),
+      snapshot({
+        id: `job-lock-${lock}`,
+        request: syncRequest(),
+        phase: "finished",
+        finish: "completed",
+        report: {
+          kind: "sync_agents",
+          outcomes: [],
+          conflicts: [],
+          removals: [syncRemoval("scout.md")],
+        },
+      }),
+    );
+    component.mutationsEnabled.set(lock !== "mutations");
+    component.busy.set(lock === "busy");
+    component.startPending.set(lock === "startPending");
+    component.editing.set(lock === "editing" ? "scout" : null);
+    if (lock === "activeJob") {
+      component.currentView.set(view("999", snapshot({ id: "running", phase: "running" })));
+    }
+    assert.equal(component.removalActionsBlocked(), true, `${lock} must block removals`);
+    component.armRemoval(component.syncResultFor(destination), syncRemoval("scout.md"));
+    assert.equal(component.removalConfirm(), null, `${lock} must not arm removals`);
+    component.mutationsEnabled.set(true);
+    component.busy.set(false);
+    component.startPending.set(false);
+    component.editing.set(null);
+    component.currentView.set(view("1000", null));
+  }
+  component.ngOnDestroy();
+});
+
+test("sync queue aborts on SSE disconnect and releases state when a same-destination job is substituted", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component["applyDestinations"]([
+    { name: "Team", path: "/team" },
+    { name: "Other", path: "/other" },
+  ]);
+  const started = [];
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    started.push(args.request);
+    return {
+      job_id: "job-A",
+      view: view("1", snapshot({ id: "job-A", request: args.request, phase: "running" })),
+    };
+  });
+  const run = component.startSyncAll();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(started.length, 1);
+  assert.equal(component.syncQueue().current, "Team");
+
+  // SSE disconnect aborts the queue immediately, releases its active state
+  // and never launches the next destination.
+  const myGen = component["generation"];
+  const myConn = component["connectionGeneration"];
+  component["handleStreamDisconnected"](myGen, myConn);
+  assert.equal(component.syncAllActive(), false);
+  assert.equal(component.syncQueue().finish, "cancelled");
+  assert.equal(component.syncQueue().current, null);
+  assert.equal(component["syncQueueAttempt"], null);
+  await tick(8);
+  await run;
+  assert.equal(started.length, 1, "disconnect must not start the next destination");
+
+  // A reconnected/substituted job with the SAME destination must not resolve
+  // the aborted queue nor launch Other.
+  acceptTerminal(
+    component,
+    "2",
+    snapshot({
+      id: "job-B",
+      request: syncRequest("Team", "/team"),
+      phase: "finished",
+      finish: "completed",
+      report: { kind: "sync_agents", outcomes: [], conflicts: [], removals: [] },
+    }),
+  );
+  await tick(8);
+  assert.equal(started.length, 1);
+  assert.equal(component.syncAllActive(), false);
+  assert.equal(component.syncQueue().finish, "cancelled");
+  assert.equal(component["syncQueueAttempt"], null);
+
+  // The released state allows a fresh sequential run later.
+  component.mutationsEnabled.set(true);
+  component["applyDestinations"]([{ name: "Team", path: "/team" }]);
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    started.push(args.request);
+    return {
+      job_id: "job-C",
+      view: view("3", snapshot({ id: "job-C", request: args.request, phase: "running" })),
+    };
+  });
+  const rerun = component.startSyncAll();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(started.length, 2);
+  assert.equal(component.syncAllActive(), true);
+  acceptTerminal(
+    component,
+    "4",
+    snapshot({
+      id: "job-C",
+      request: started[1],
+      phase: "finished",
+      finish: "completed",
+      report: { kind: "sync_agents", outcomes: [], conflicts: [], removals: [] },
+    }),
+  );
+  await tick(8);
+  await rerun;
+  assert.equal(component.syncAllActive(), false);
+  assert.equal(component.syncQueue().finish, "completed");
+  component.ngOnDestroy();
+});
+
+test("sync queue correlates terminal by returned job_id and aborts on same-destination job substitution", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component["applyDestinations"]([
+    { name: "Team", path: "/team" },
+    { name: "Other", path: "/other" },
+  ]);
+  const started = [];
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    started.push(args.request);
+    return {
+      job_id: "job-A",
+      view: view("1", snapshot({ id: "job-A", request: args.request, phase: "running" })),
+    };
+  });
+  const run = component.startSyncAll();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(started.length, 1);
+  assert.equal(component["syncQueueAttempt"].jobId, "job-A");
+
+  // Another job replaces the current one for the very same destination.
+  component["applyCurrentView"](
+    view(
+      "2",
+      snapshot({
+        id: "job-B",
+        request: syncRequest("Team", "/team"),
+        phase: "running",
+      }),
+    ),
+  );
+  assert.equal(component.syncAllActive(), false);
+  assert.equal(component.syncQueue().finish, "failed");
+  assert.match(component.syncQueue().error, /reemplaz/i);
+  assert.equal(component["syncQueueAttempt"], null);
+  await tick(8);
+  await run;
+  assert.equal(started.length, 1, "substitution must not launch Other");
+
+  // The substituted job's terminal (same destination) also must not wake
+  // the aborted queue or start the next destination.
+  acceptTerminal(
+    component,
+    "3",
+    snapshot({
+      id: "job-B",
+      request: syncRequest("Team", "/team"),
+      phase: "finished",
+      finish: "completed",
+      report: { kind: "sync_agents", outcomes: [], conflicts: [], removals: [] },
+    }),
+  );
+  await tick(8);
+  assert.equal(started.length, 1);
+  assert.equal(component.syncAllActive(), false);
+  assert.equal(component["syncQueueAttempt"], null);
+  component.ngOnDestroy();
+});
+
+test("sync queue resolves an early terminal only after the op_start reply matches its job_id, and aborts on a different id", async () => {
+  // Matching early terminal: terminal arrives before op_start reply; once the
+  // reply returns the same job_id the queue advances without getting stuck.
+  {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(true);
+    component["applyDestinations"]([
+      { name: "Alpha", path: "/alpha" },
+      { name: "Beta", path: "/beta" },
+    ]);
+    const started = [];
+    let resolveFirstReply = null;
+    harness.invokeCtrl.enqueue("op_start", (args) => {
+      started.push(args.request);
+      return new Promise((resolve) => {
+        resolveFirstReply = () =>
+          resolve({
+            job_id: "job-A",
+            view: view("1", snapshot({ id: "job-A", request: args.request, phase: "running" })),
+          });
+      });
+    });
+    const run = component.startSyncAll();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(started.length, 1);
+    assert.equal(component["syncQueueAttempt"].jobId, null);
+
+    // Early terminal for the real job before op_start response.
+    component["applyCurrentView"](
+      view(
+        "2",
+        snapshot({
+          id: "job-A",
+          request: started[0],
+          phase: "finished",
+          finish: "completed",
+          report: { kind: "sync_agents", outcomes: [], conflicts: [], removals: [] },
+        }),
+      ),
+    );
+    assert.equal(started.length, 1, "early terminal must wait for the returned job_id");
+    assert.equal(component["syncQueueAttempt"].earlyTerminal.id, "job-A");
+
+    harness.invokeCtrl.enqueue("op_start", (args) => {
+      started.push(args.request);
+      return {
+        job_id: "job-B",
+        view: view("3", snapshot({ id: "job-B", request: args.request, phase: "running" })),
+      };
+    });
+    resolveFirstReply();
+    await new Promise((r) => setImmediate(r));
+    await tick(8);
+    assert.equal(started.length, 2, "matched early terminal advances the queue");
+    assert.equal(started[1].destination, "Beta");
+    acceptTerminal(
+      component,
+      "4",
+      snapshot({
+        id: "job-B",
+        request: started[1],
+        phase: "finished",
+        finish: "completed",
+        report: { kind: "sync_agents", outcomes: [], conflicts: [], removals: [] },
+      }),
+    );
+    await tick(8);
+    await run;
+    assert.equal(component.syncQueue().finish, "completed");
+    component.ngOnDestroy();
+  }
+  // Mismatched early terminal: a terminal for another job id before the reply
+  // aborts the queue and never launches the next destination.
+  {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(true);
+    component["applyDestinations"]([
+      { name: "Alpha", path: "/alpha" },
+      { name: "Beta", path: "/beta" },
+    ]);
+    const started = [];
+    let resolveReply = null;
+    harness.invokeCtrl.enqueue("op_start", (args) => {
+      started.push(args.request);
+      return new Promise((resolve) => {
+        resolveReply = () =>
+          resolve({
+            job_id: "job-A",
+            view: view("1", snapshot({ id: "job-A", request: args.request, phase: "running" })),
+          });
+      });
+    });
+    const run = component.startSyncAll();
+    await new Promise((r) => setImmediate(r));
+    component["applyCurrentView"](
+      view(
+        "2",
+        snapshot({
+          id: "job-OTHER",
+          request: started[0],
+          phase: "finished",
+          finish: "completed",
+          report: { kind: "sync_agents", outcomes: [], conflicts: [], removals: [] },
+        }),
+      ),
+    );
+    resolveReply();
+    await new Promise((r) => setImmediate(r));
+    await tick(8);
+    await run;
+    assert.equal(started.length, 1);
+    assert.equal(component.syncAllActive(), false);
+    assert.equal(component.syncQueue().finish, "failed");
+    assert.match(component.syncQueue().error, /otro trabajo/i);
+    assert.equal(component["syncQueueAttempt"], null);
+    component.ngOnDestroy();
+  }
+});
+
+// ===========================================================================
+// Agents unit: Spanish compact list, canonical model/fallbacks, per-destination
+// Sync state, filters, duplicate/rename/delete, individual sync and notices.
+// ===========================================================================
+test("agents list: canonical model/fallbacks drive display, search and model filter; filters combine and clear", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.agents.set([
+    {
+      name: "scout",
+      mode: "subagent",
+      model: "fast/scout#high",
+      fallback_models: ["backup/a", "backup/b"],
+      description: "Explora el repositorio",
+    },
+    {
+      name: "worker",
+      mode: "primary",
+      model: null,
+      fallback_models: [],
+      description: "Implementa parches",
+    },
+    {
+      name: "reviewer",
+      mode: "all",
+      model: "fast/scout#high",
+      fallback_models: [],
+      description: "Revisa diffs",
+    },
+  ]);
+
+  assert.equal(component.agents()[0].model, "fast/scout#high");
+  assert.deepEqual(JSON.parse(JSON.stringify(component.agentFallbacks(component.agents()[0]))), ["backup/a", "backup/b"]);
+  assert.equal(component.agentFallbacksLabel(component.agents()[0]), "backup/a → backup/b");
+  assert.deepEqual(JSON.parse(JSON.stringify(component.agentModelOptions())), ["fast/scout#high"]);
+
+  // Search matches description and fallbacks, not only name/model/mode.
+  component.onAgentSearchInput("Explora el repositorio");
+  assert.deepEqual(component.filteredAgents().map((a) => a.name), ["scout"]);
+  component.onAgentSearchInput("backup/b");
+  assert.deepEqual(component.filteredAgents().map((a) => a.name), ["scout"]);
+  component.clearAgentSearch();
+
+  component.onAgentModelFilterChange("fast/scout#high");
+  assert.deepEqual(component.filteredAgents().map((a) => a.name), ["scout", "reviewer"]);
+  component.onAgentModeFilterChange("all");
+  assert.deepEqual(component.filteredAgents().map((a) => a.name), ["reviewer"]);
+  assert.equal(component.agentSearchCountLabel(), "1 de 3 agentes");
+  component.onAgentModelFilterChange("__none__");
+  assert.deepEqual(component.filteredAgents().map((a) => a.name), []);
+
+  component.clearAgentFilters();
+  assert.equal(component.agentFiltersActive(), false);
+  assert.equal(component.filteredAgents().length, 3);
+  assert.equal(component.agentSearchCountLabel(), "3 agentes");
+  assert.equal(harness.invokeCtrl.recorder.length, 0, "filters are local UI state only");
+  component.ngOnDestroy();
+});
+
+test("agents sync state: derived per destination plan, conflict/pending filters and Sync link", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component["applyDestinations"]([
+    { name: "Team", path: "/team" },
+    { name: "Beta", path: "/beta" },
+  ]);
+  component.agents.set([
+    { name: "scout", mode: "subagent", model: "p/scout", fallback_models: [], description: "Scout" },
+    { name: "worker", mode: "subagent", model: "p/worker", fallback_models: [], description: "Worker" },
+    { name: "other", mode: "primary", model: "p/other", fallback_models: [], description: "Other" },
+    { name: "orphan", mode: "all", model: "p/orphan", fallback_models: [], description: "Orphan" },
+  ]);
+  harness.invokeCtrl.planDefault = ({ request }) => {
+    if (request.kind !== "sync_agents") return emptyPlan({ request });
+    if (request.destination === "Team") {
+      return syncPlanResponse({ name: "Team" }, "/team", [
+        planRow("scout.md", "update available"),
+        planRow("worker.md", "conflict"),
+        planRow("other.md", "up to date"),
+      ]);
+    }
+    return syncPlanResponse({ name: "Beta" }, "/beta", [
+      planRow("scout.md", "up to date"),
+      planRow("worker.md", "not installed"),
+      planRow("other.md", "up to date"),
+    ]);
+  };
+  await component.refreshPlans();
+
+  const scout = component.agentSyncState(component.agents()[0]);
+  assert.equal(scout.tone, "pending");
+  assert.equal(scout.label, "Pendiente en Team");
+  assert.equal(scout.pendingCount, 1);
+  assert.equal(scout.conflictCount, 0);
+  assert.deepEqual(
+    scout.destinations.map((entry) => `${entry.destination.name}:${entry.label}`),
+    ["Team:Actualizable", "Beta:Synced"],
+  );
+
+  const worker = component.agentSyncState(component.agents()[1]);
+  assert.equal(worker.tone, "conflict");
+  assert.equal(worker.label, "Conflicto en Team");
+  assert.equal(worker.conflictCount, 1);
+  assert.equal(worker.pendingCount, 1);
+  assert.equal(component.agentSyncTitle(component.agents()[1]), "Team: Conflicto · Beta: Nuevo");
+
+  const other = component.agentSyncState(component.agents()[2]);
+  assert.equal(other.tone, "synced");
+  assert.equal(other.label, "Synced");
+
+  const orphan = component.agentSyncState(component.agents()[3]);
+  assert.equal(orphan.tone, "unplanned");
+  assert.equal(orphan.label, "Sin plan");
+
+  component.onAgentSyncFilterChange("conflict");
+  assert.deepEqual(component.filteredAgents().map((a) => a.name), ["worker"]);
+  component.onAgentSyncFilterChange("pending");
+  assert.deepEqual(component.filteredAgents().map((a) => a.name), ["scout", "worker"]);
+  component.onAgentSyncFilterChange("synced");
+  assert.deepEqual(component.filteredAgents().map((a) => a.name), ["other"]);
+  component.onAgentSyncFilterChange("unplanned");
+  assert.deepEqual(component.filteredAgents().map((a) => a.name), ["orphan"]);
+  component.onAgentSyncFilterChange("");
+
+  component.openSyncForAgent("worker");
+  assert.equal(component.activeView(), "sync");
+  assert.equal(component.syncTab(), "agents");
+  assert.equal(component.selectedPlanTarget(), "destination:Team");
+  await tick(8);
+  component.ngOnDestroy();
+
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  assert.ok(html.includes("agentSyncState(a)"));
+  assert.ok(html.includes("openSyncForAgent(a.name)"));
+  assert.ok(html.includes("Ver en Sincronización"));
+  assert.ok(html.includes("aria-label=\"Filtrar por modelo\""));
+  assert.ok(html.includes("aria-label=\"Filtrar por modo\""));
+  assert.ok(html.includes("aria-label=\"Filtrar por estado de sincronización\""));
+  assert.ok(html.includes("duplicateAgent(a.name)"));
+  assert.ok(html.includes("renameAgent(a.name)"));
+  assert.ok(html.includes("deleteAgent(a.name)"));
+  assert.ok(html.includes("class=\"agent-menu\""));
+});
+
+test("individual sync sends agent filename, requires explicit destination with several, and preserves other Sync results/confirmations", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component["applyDestinations"]([
+    { name: "Alpha", path: "/alpha" },
+    { name: "Beta", path: "/beta" },
+  ]);
+  // Seed a full Alpha result and a Beta result to prove the scoped run leaves
+  // unrelated rows, conflicts, removals, confirmations and destinations intact.
+  acceptTerminal(
+    component,
+    "1",
+    snapshot({
+      id: "job-full",
+      request: syncRequest("Alpha", "/alpha"),
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "sync_agents",
+        outcomes: [
+          syncOutcome("scout.md", "updated", "updated scout"),
+          syncOutcome("worker.md", "updated", "updated worker"),
+        ],
+        conflicts: [syncConflict("worker.md", { destination: "Alpha", destinationPath: "/alpha" })],
+        removals: [syncRemoval("old.md", { destination: "Alpha", destinationPath: "/alpha" })],
+      },
+    }),
+  );
+  acceptTerminal(
+    component,
+    "2",
+    snapshot({
+      id: "job-beta",
+      request: syncRequest("Beta", "/beta"),
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "sync_agents",
+        outcomes: [syncOutcome("scout.md", "kept", "already in sync")],
+        conflicts: [],
+        removals: [],
+      },
+    }),
+  );
+  const alpha = { name: "Alpha", path: "/alpha" };
+  const alphaResult = component.syncResultFor(alpha);
+  component.armOverwriteConflict(alphaResult, alphaResult.conflicts[0]);
+  assert.equal(component.overwriteConfirm().destination, "Alpha");
+
+  // Several destinations: omitting the destination refuses without dispatch.
+  await component.startSyncAgent("scout");
+  assert.equal(harness.invokeCtrl.recorder.filter((call) => call.command === "op_start").length, 0);
+
+  let request = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    request = args.request;
+    return {
+      job_id: "job-scout",
+      view: view("3", snapshot({ id: "job-scout", request: args.request, phase: "running" })),
+    };
+  });
+  await component.startSyncAgent("scout", "Alpha");
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(request)), {
+    kind: "sync_agents",
+    destination: "Alpha",
+    destination_path: "/alpha",
+    agent: "scout.md",
+  });
+
+  acceptTerminal(
+    component,
+    "4",
+    snapshot({
+      id: "job-scout",
+      request,
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "sync_agents",
+        outcomes: [syncOutcome("scout.md", "updated", "updated scout again")],
+        conflicts: [],
+        removals: [],
+      },
+    }),
+  );
+  const merged = component.syncResultFor(alpha);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(merged.syncOutcomes.map((outcome) => `${outcome.name}:${outcome.detail}`))),
+    ["scout.md:updated scout again", "worker.md:updated worker"],
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(merged.conflicts.map((conflict) => conflict.filename))), ["worker.md"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(merged.removals.map((removal) => removal.filename))), ["old.md"]);
+  assert.equal(
+    component.overwriteConfirm()?.conflicts[0]?.filename,
+    "worker.md",
+    "scoped sync for scout must not clear another agent's confirmation",
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.syncResultFor({ name: "Beta", path: "/beta" }).syncOutcomes.map((o) => o.name))),
+    ["scout.md"],
+  );
+
+  // A scoped worker conflict refreshes only worker evidence and clears only
+  // confirmations that include worker.md; scout outcome/removal stay intact.
+  let workerRequest = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    workerRequest = args.request;
+    return {
+      job_id: "job-worker",
+      view: view("5", snapshot({ id: "job-worker", request: args.request, phase: "running" })),
+    };
+  });
+  await component.startSyncAgent("worker", alpha);
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(workerRequest)), {
+    kind: "sync_agents",
+    destination: "Alpha",
+    destination_path: "/alpha",
+    agent: "worker.md",
+  });
+  acceptTerminal(
+    component,
+    "6",
+    snapshot({
+      id: "job-worker",
+      request: workerRequest,
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "sync_agents",
+        outcomes: [syncOutcome("worker.md", "skipped", "status: conflict", true, true)],
+        conflicts: [syncConflict("worker.md", { destination: "Alpha", destinationPath: "/alpha", target: "new-target" })],
+        removals: [],
+      },
+    }),
+  );
+  const afterWorker = component.syncResultFor(alpha);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(afterWorker.syncOutcomes.map((outcome) => `${outcome.name}:${outcome.action}`))),
+    ["scout.md:updated", "worker.md:skipped"],
+  );
+  assert.equal(afterWorker.conflicts.length, 1);
+  assert.equal(afterWorker.conflicts[0].target_hash, "new-target");
+  assert.deepEqual(JSON.parse(JSON.stringify(afterWorker.removals.map((removal) => removal.filename))), ["old.md"]);
+  assert.equal(component.overwriteConfirm(), null);
+  component.ngOnDestroy();
+});
+
+test("post-save notice lists pending/conflict destinations and dispatches the exact agent sync", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const destinations = [
+    { name: "Alpha", path: "/alpha" },
+    { name: "Beta", path: "/beta" },
+  ];
+  component["applyDestinations"](destinations);
+  harness.invokeCtrl.planDefault = ({ request }) => {
+    if (request.kind !== "sync_agents") return emptyPlan({ request });
+    if (request.destination === "Alpha") {
+      return { ...syncPlanResponse({ name: "Alpha" }, "/alpha", [
+        planRow("scout.md", "update available"),
+      ]), checkout_path: "/configured" };
+    }
+    return { ...syncPlanResponse({ name: "Beta" }, "/beta", [
+      planRow("scout.md", "conflict"),
+    ]), checkout_path: "/configured" };
+  };
+  harness.invokeCtrl.enqueue("load_agent_for_edit", () => editorResponse(false));
+  await component.openEditor("scout");
+  component.onEditDescription("changed");
+  harness.invokeCtrl.enqueue("save_agent_edit", () => "scout");
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/settings",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations,
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({
+    agents: [{
+      name: "scout",
+      mode: "subagent",
+      model: "base/scout",
+      description: "changed",
+      fallback_models: ["backup/a"],
+    }],
+    error: null,
+  }));
+  await component.saveEditor();
+  await tick(8);
+
+  const notice = component.postSaveSyncNotice();
+  assert.ok(notice);
+  assert.equal(notice.agent, "scout");
+  assert.deepEqual(
+    notice.destinations.map((entry) => `${entry.destination.name}:${entry.label}`),
+    ["Alpha:Actualizable", "Beta:Conflicto"],
+  );
+  assert.equal(component.agents()[0].model, "base/scout");
+  assert.deepEqual(JSON.parse(JSON.stringify(component.agentFallbacks(component.agents()[0]))), ["backup/a"]);
+
+  let request = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    request = args.request;
+    return {
+      job_id: "job-notice",
+      view: view("7", snapshot({ id: "job-notice", request: args.request, phase: "running" })),
+    };
+  });
+  await component.startSyncAgent(notice.agent, notice.destinations[0].destination);
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(request)), {
+    kind: "sync_agents",
+    destination: "Alpha",
+    destination_path: "/alpha",
+    agent: "scout.md",
+  });
+  assert.equal(component.postSaveSyncNotice(), null, "starting the sync dismisses the notice");
+  component.ngOnDestroy();
+
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  assert.ok(html.includes("postSaveSyncNotice()"));
+  assert.ok(html.includes("startSyncAgent(notice.agent, entry.destination)"));
+  assert.ok(html.includes("dismissPostSaveSyncNotice()"));
+  assert.ok(html.includes("Ver en Sincronización"));
+});
+
+test("duplicateAgent copies content into fresh creation context and chooses a free name", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.agents.set([
+    { name: "scout", mode: "subagent", model: "p/scout", fallback_models: [], description: "Scout" },
+    { name: "scout-copy", mode: "subagent", model: "p/x", fallback_models: [], description: "Taken" },
+  ]);
+  const sourceResponse = {
+    agent: {
+      name: "scout",
+      description: "Original",
+      mode: "primary",
+      model: "p/one#high",
+      fallback_models: ["p/two", "p/two"],
+      prompt: "Original prompt",
+      permissions: { bash: "allow", edit: "ask" },
+    },
+    context: { checkout_path: "/checkout", original_name: "scout", prior_hash: "a".repeat(64) },
+  };
+  const freshContext = { checkout_path: "/checkout", original_name: null, prior_hash: null };
+  harness.invokeCtrl.enqueue("load_agent_for_edit", () => sourceResponse);
+  harness.invokeCtrl.enqueue("load_new_agent_for_edit", (args) => {
+    assert.equal(args.name, "scout-copy-2");
+    return {
+      agent: {
+        name: "scout-copy-2",
+        description: "",
+        mode: "subagent",
+        model: null,
+        fallback_models: [],
+        prompt: "",
+        permissions: {},
+      },
+      context: freshContext,
+    };
+  });
+  await component.duplicateAgent("scout");
+
+  assert.equal(component.editing(), "scout-copy-2");
+  assert.deepEqual(JSON.parse(JSON.stringify(component.editDraft())), { ...sourceResponse.agent, name: "scout-copy-2" });
+  assert.deepEqual(JSON.parse(JSON.stringify(component.editContext())), freshContext);
+  assert.equal(component.editContext().original_name, null);
+  assert.equal(component.editContext().prior_hash, null);
+  assert.equal(component.isEditDirty(), false);
+  assert.deepEqual(
+    harness.invokeCtrl.recorder.map((call) => call.command),
+    ["load_agent_for_edit", "load_new_agent_for_edit"],
+  );
+
+  harness.invokeCtrl.enqueue("save_agent_edit", (args) => {
+    assert.deepEqual(args.context, freshContext);
+    assert.equal(args.agent.name, "scout-copy-2");
+    return "scout-copy-2";
+  });
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/settings",
+    status: { kind: "ready", checkout_path: "/checkout" },
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+  await component.saveEditor();
+  await tick(6);
+  assert.equal(component.editing(), null);
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "save_agent_edit").length,
+    1,
+  );
+  component.ngOnDestroy();
+});
+
+test("editor contexts round-trip checkout_path/original_name/prior_hash on edit, create and duplicate", async () => {
+  {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(true);
+    const context = {
+      checkout_path: "/checkout",
+      original_name: "scout",
+      prior_hash: "b".repeat(64),
+    };
+    harness.invokeCtrl.enqueue("load_agent_for_edit", () => ({
+      agent: editorResponse(false).agent,
+      context,
+    }));
+    await component.openEditor("scout");
+    assert.deepEqual(JSON.parse(JSON.stringify(component.editContext())), context);
+    let saved = null;
+    harness.invokeCtrl.enqueue("save_agent_edit", (args) => {
+      saved = args;
+      return "scout";
+    });
+    harness.invokeCtrl.enqueue("settings_status", () => ({
+      settings_file: "/settings",
+      status: { kind: "ready", checkout_path: "/checkout" },
+    }));
+    harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+    await component.saveEditor();
+    assert.deepEqual(JSON.parse(JSON.stringify(saved.context)), context);
+    component.ngOnDestroy();
+  }
+
+  {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(true);
+    const context = {
+      checkout_path: "/checkout",
+      original_name: null,
+      prior_hash: null,
+    };
+    harness.invokeCtrl.enqueue("load_new_agent_for_edit", () => ({
+      agent: editorResponse(true).agent,
+      context,
+    }));
+    component.newAgentName.set("fresh");
+    await component.newAgent();
+    assert.deepEqual(JSON.parse(JSON.stringify(component.editContext())), context);
+    let saved = null;
+    harness.invokeCtrl.enqueue("save_agent_edit", (args) => {
+      saved = args;
+      return "fresh";
+    });
+    harness.invokeCtrl.enqueue("settings_status", () => ({
+      settings_file: "/settings",
+      status: { kind: "ready", checkout_path: "/checkout" },
+    }));
+    harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+    await component.saveEditor();
+    assert.deepEqual(JSON.parse(JSON.stringify(saved.context)), context);
+    component.ngOnDestroy();
+  }
+
+  {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(true);
+    const sourceContext = {
+      checkout_path: "/checkout",
+      original_name: "scout",
+      prior_hash: "c".repeat(64),
+    };
+    const freshContext = {
+      checkout_path: "/checkout",
+      original_name: null,
+      prior_hash: null,
+    };
+    harness.invokeCtrl.enqueue("load_agent_for_edit", () => ({
+      agent: editorResponse(false).agent,
+      context: sourceContext,
+    }));
+    harness.invokeCtrl.enqueue("load_new_agent_for_edit", () => ({
+      agent: editorResponse(true).agent,
+      context: freshContext,
+    }));
+    await component.duplicateAgent("scout");
+    assert.deepEqual(JSON.parse(JSON.stringify(component.editContext())), freshContext);
+    let saved = null;
+    harness.invokeCtrl.enqueue("save_agent_edit", (args) => {
+      saved = args;
+      return "fresh";
+    });
+    harness.invokeCtrl.enqueue("settings_status", () => ({
+      settings_file: "/settings",
+      status: { kind: "ready", checkout_path: "/checkout" },
+    }));
+    harness.invokeCtrl.enqueue("list_agents", () => ({ agents: [], error: null }));
+    await component.saveEditor();
+    assert.deepEqual(JSON.parse(JSON.stringify(saved.context)), freshContext);
+    component.ngOnDestroy();
+  }
+});
+
+test("duplicate and stale late editor replies do not inherit context or reopen after destroy", async () => {
+  for (const action of ["duplicate", "open"]) {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(true);
+    component.agents.set([
+      { name: "scout", mode: "subagent", model: null, fallback_models: [], description: "" },
+    ]);
+    harness.invokeCtrl.enqueue("load_agent_for_edit", () => new Promise(() => {}));
+    const pending =
+      action === "duplicate"
+        ? component.duplicateAgent("scout")
+        : component.openEditor("scout");
+    await tick();
+    component.ngOnDestroy();
+    assert.ok(
+      harness.invokeCtrl.resolvePending(
+        (call) => call.command === "load_agent_for_edit",
+        {
+          agent: editorResponse(false).agent,
+          context: editorResponse(false).context,
+        },
+      ),
+    );
+    await pending;
+    assert.equal(component.editing(), null, `${action}: stale reply must not open editor`);
+    assert.equal(component.editDraft(), null, `${action}: stale reply must not seed draft`);
+    assert.equal(component.editContext(), null, `${action}: stale reply must not seed context`);
+    if (action === "duplicate") {
+      assert.equal(
+        harness.invokeCtrl.recorder.filter((call) => call.command === "load_new_agent_for_edit").length,
+        0,
+        "destroyed duplicate must not request a creation context",
+      );
+    }
+  }
+});
+
+test("list rename/delete reuse the editor guards and stale-hash failures keep the draft", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+
+  // Rename opens the editor; changing name + Save requires the existing confirmation.
+  harness.invokeCtrl.enqueue("load_agent_for_edit", () => editorResponse(false));
+  await component.renameAgent("scout");
+  assert.equal(component.editing(), "scout");
+  component.onEditName("renamed");
+  await component.saveEditor();
+  assert.match(component.editActionConfirm().message, /no es atómico.*Pulsa Guardar de nuevo/);
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "save_agent_edit").length,
+    0,
+  );
+  harness.invokeCtrl.enqueue("save_agent_edit", (args) => {
+    assert.equal(args.agent.name, "renamed");
+    assert.equal(args.context.original_name, "scout");
+    return "renamed";
+  });
+  crudRefresh(harness, component);
+  await component.saveEditor();
+  assert.equal(component.editing(), null);
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "save_agent_edit").length,
+    1,
+  );
+
+  // Delete from the list loads context and arms the existing two-step guard.
+  const secondHarness = await setup();
+  const second = newComponent(secondHarness);
+  second.mutationsEnabled.set(true);
+  const response = editorResponse(false);
+  secondHarness.invokeCtrl.enqueue("load_agent_for_edit", () => response);
+  await second.deleteAgent("scout");
+  assert.equal(second.editing(), "scout");
+  assert.match(second.editActionConfirm().message, /Pulsa Eliminar de nuevo para confirmar/);
+  assert.equal(
+    secondHarness.invokeCtrl.recorder.filter((call) => call.command === "delete_agent_edit").length,
+    0,
+  );
+  const draft = second.editDraft();
+  secondHarness.invokeCtrl.enqueue("delete_agent_edit", (args) => {
+    assert.deepEqual(JSON.parse(JSON.stringify(args.context)), JSON.parse(JSON.stringify(response.context)));
+    throw new Error("changed on disk since this edit started");
+  });
+  await second.deleteAgent("scout");
+  assert.equal(second.editing(), "scout");
+  assert.deepEqual(JSON.parse(JSON.stringify(second.editDraft())), JSON.parse(JSON.stringify(draft)));
+  assert.deepEqual(JSON.parse(JSON.stringify(second.editContext())), JSON.parse(JSON.stringify(response.context)));
+  assert.match(second.editError(), /changed on disk/);
+  assert.equal(
+    secondHarness.invokeCtrl.recorder.filter((call) => call.command === "delete_agent_edit").length,
+    1,
+  );
+  // Re-arm then confirm deletion; success closes the editor before refresh.
+  await second.deleteAgent("scout");
+  assert.equal(second.editActionConfirm().draft.prompt, "body");
+  secondHarness.invokeCtrl.enqueue("delete_agent_edit", () => null);
+  crudRefresh(secondHarness, second);
+  await second.deleteAgent("scout");
+  assert.equal(second.editing(), null);
+  assert.equal(second.editContext(), null);
+  second.ngOnDestroy();
+  component.ngOnDestroy();
+});
+
+test("refreshAgents reloads canonical agents and destination plan state", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component["applyDestinations"]([{ name: "Team", path: "/team" }]);
+  harness.invokeCtrl.planDefault = ({ request }) =>
+    request.kind === "sync_agents"
+      ? syncPlanResponse({ name: "Team" }, "/team", [planRow("scout.md", "update available")])
+      : emptyPlan({ request });
+  harness.invokeCtrl.enqueue("list_agents", () => ({
+    agents: [{
+      name: "scout",
+      mode: "subagent",
+      model: "base/scout#high",
+      fallback_models: ["backup/a"],
+      description: "Scout",
+    }],
+    error: null,
+  }));
+  await component.refreshAgents();
+  assert.equal(component.agents()[0].model, "base/scout#high");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.agentFallbacks(component.agents()[0]))),
+    ["backup/a"],
+  );
+  assert.equal(component.agentSyncState(component.agents()[0]).tone, "pending");
+  assert.equal(component.agentSyncState(component.agents()[0]).label, "Actualizable · Team");
+  assert.ok(
+    harness.invokeCtrl.recorder.some(
+      (call) =>
+        call.command === "operation_plan" &&
+        call.args.request.kind === "sync_agents" &&
+        call.args.request.destination === "Team",
+    ),
+  );
+  component.ngOnDestroy();
+});
+
+// ===========================================================================
+// Regression fixes: duplicate checkout mismatch, post-save notice checkout
+// invalidation/recalculation, and plan errors over stale snapshots.
+// ===========================================================================
+test("duplicateAgent rejects checkout_path mismatch and late load_new reply cannot open editor", async () => {
+  {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(true);
+    component.agents.set([
+      { name: "scout", mode: "subagent", model: null, fallback_models: [], description: "" },
+    ]);
+    harness.invokeCtrl.enqueue("load_agent_for_edit", () => ({
+      agent: {
+        name: "scout",
+        description: "Original",
+        mode: "subagent",
+        model: null,
+        fallback_models: [],
+        prompt: "body",
+        permissions: {},
+      },
+      context: { checkout_path: "/checkout-a", original_name: "scout", prior_hash: "a".repeat(64) },
+    }));
+    harness.invokeCtrl.enqueue("load_new_agent_for_edit", () => ({
+      agent: {
+        name: "scout-copy",
+        description: "",
+        mode: "subagent",
+        model: null,
+        fallback_models: [],
+        prompt: "",
+        permissions: {},
+      },
+      context: { checkout_path: "/checkout-b", original_name: null, prior_hash: null },
+    }));
+    await component.duplicateAgent("scout");
+    assert.equal(component.editing(), null);
+    assert.equal(component.editDraft(), null);
+    assert.equal(component.editContext(), null);
+    assert.match(component.editError(), /configured checkout changed from `\/checkout-a` to `\/checkout-b`/);
+    assert.deepEqual(
+      harness.invokeCtrl.recorder.map((call) => call.command),
+      ["load_agent_for_edit", "load_new_agent_for_edit"],
+    );
+    component.ngOnDestroy();
+  }
+
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.agents.set([
+    { name: "scout", mode: "subagent", model: null, fallback_models: [], description: "" },
+  ]);
+  harness.invokeCtrl.enqueue("load_agent_for_edit", () => ({
+    agent: editorResponse(false).agent,
+    context: { checkout_path: "/checkout", original_name: "scout", prior_hash: "a".repeat(64) },
+  }));
+  harness.invokeCtrl.enqueue("load_new_agent_for_edit", () => new Promise(() => {}));
+  const pending = component.duplicateAgent("scout");
+  await tick(8);
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "load_new_agent_for_edit").length,
+    1,
+  );
+  component.ngOnDestroy();
+  assert.ok(
+    harness.invokeCtrl.resolvePending(
+      (call) => call.command === "load_new_agent_for_edit",
+      {
+        agent: editorResponse(true).agent,
+        context: { checkout_path: "/checkout", original_name: null, prior_hash: null },
+      },
+    ),
+  );
+  await pending;
+  assert.equal(component.editing(), null, "late load_new reply must not open editor");
+  assert.equal(component.editDraft(), null);
+  assert.equal(component.editContext(), null);
+});
+
+test("post-save notice invalidates on checkout change for same destination/agent and recalculates on plan refresh", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const destinations = [{ name: "Team", path: "/team" }];
+  const roster = [{
+    name: "scout",
+    mode: "subagent",
+    model: "base/scout",
+    description: "Scout",
+    fallback_models: [],
+  }];
+  const settingsFor = (checkoutPath) => ({
+    settings_file: "/settings",
+    status: { kind: "ready", checkout_path: checkoutPath },
+    destinations,
+  });
+  const editorFor = (checkoutPath) => ({
+    agent: {
+      name: "scout",
+      description: "Original",
+      mode: "subagent",
+      model: null,
+      fallback_models: [],
+      prompt: "body",
+      permissions: {},
+    },
+    context: {
+      checkout_path: checkoutPath,
+      original_name: "scout",
+      prior_hash: "a".repeat(64),
+    },
+  });
+  const planWith = (checkoutPath, status) => ({ request }) =>
+    request.kind === "sync_agents"
+      ? { ...syncPlanResponse({ name: "Team" }, "/team", [planRow("scout.md", status)]), checkout_path: checkoutPath }
+      : emptyPlan({ request });
+  const saveAndNotice = async (checkoutPath, status) => {
+    harness.invokeCtrl.planDefault = planWith(checkoutPath, status);
+    harness.invokeCtrl.enqueue("load_agent_for_edit", () => editorFor(checkoutPath));
+    await component.openEditor("scout");
+    component.onEditDescription("changed");
+    harness.invokeCtrl.enqueue("save_agent_edit", () => "scout");
+    harness.invokeCtrl.enqueue("settings_status", () => settingsFor(checkoutPath));
+    harness.invokeCtrl.enqueue("list_agents", () => ({ agents: roster, error: null }));
+    await component.saveEditor();
+    await tick(8);
+    return component.postSaveSyncNotice();
+  };
+
+  component["applyDestinations"](destinations);
+  let notice = await saveAndNotice("/checkout-a", "update available");
+  assert.ok(notice);
+  assert.equal(notice.checkoutPath, "/checkout-a");
+  assert.equal(notice.destinations[0].destination.name, "Team");
+
+  // Checkout changes, but destination name/path and agent stay identical.
+  harness.invokeCtrl.enqueue("settings_status", () => settingsFor("/checkout-b"));
+  await component.refreshSettings();
+  assert.equal(component.postSaveSyncNotice(), null);
+  assert.deepEqual(JSON.parse(JSON.stringify(component.destinations())), destinations);
+
+  notice = await saveAndNotice("/checkout-b", "update available");
+  assert.ok(notice);
+  assert.equal(notice.checkoutPath, "/checkout-b");
+
+  // Refresh plans recalcs notice destinations; conflict keeps it, up-to-date clears it.
+  harness.invokeCtrl.planDefault = planWith("/checkout-b", "conflict");
+  await component.refreshPlans();
+  assert.ok(component.postSaveSyncNotice());
+  assert.equal(component.postSaveSyncNotice().destinations[0].label, "Conflicto");
+  assert.equal(component.agentSyncState(roster[0]).tone, "conflict");
+
+  harness.invokeCtrl.planDefault = planWith("/checkout-b", "up to date");
+  await component.refreshPlans();
+  assert.equal(component.postSaveSyncNotice(), null);
+  assert.equal(component.agentSyncState(roster[0]).tone, "synced");
+  component.ngOnDestroy();
+});
+
+test("late plan response after checkout change cannot restore an invalidated post-save notice", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const destinations = [{ name: "Team", path: "/team" }];
+  const roster = [{
+    name: "scout",
+    mode: "subagent",
+    model: "base/scout",
+    description: "Scout",
+    fallback_models: [],
+  }];
+  const settingsFor = (checkoutPath) => ({
+    settings_file: "/settings",
+    status: { kind: "ready", checkout_path: checkoutPath },
+    destinations,
+  });
+  component["applyDestinations"](destinations);
+  harness.invokeCtrl.planDefault = ({ request }) =>
+    request.kind === "sync_agents"
+      ? {
+          ...syncPlanResponse({ name: "Team" }, "/team", [planRow("scout.md", "update available")]),
+          checkout_path: "/checkout-a",
+        }
+      : emptyPlan({ request });
+  harness.invokeCtrl.enqueue("load_agent_for_edit", () => ({
+    agent: editorResponse(false).agent,
+    context: { checkout_path: "/checkout-a", original_name: "scout", prior_hash: "a".repeat(64) },
+  }));
+  await component.openEditor("scout");
+  component.onEditDescription("changed");
+  harness.invokeCtrl.enqueue("save_agent_edit", () => "scout");
+  harness.invokeCtrl.enqueue("settings_status", () => settingsFor("/checkout-a"));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: roster, error: null }));
+  await component.saveEditor();
+  await tick(8);
+  assert.ok(component.postSaveSyncNotice());
+  assert.equal(component.agentSyncState(roster[0]).tone, "pending");
+
+  // Start a read-only plan request at checkout A, then change checkout while
+  // it is late. The settings refresh resets plans and invalidates generation.
+  harness.invokeCtrl.enqueue("operation_plan", () => new Promise(() => {}));
+  const latePlan = component["loadPlans"]("destinations");
+  await tick(4);
+  harness.invokeCtrl.enqueue("settings_status", () => settingsFor("/checkout-b"));
+  await component.refreshSettings();
+  assert.equal(component.postSaveSyncNotice(), null);
+  assert.equal(component.destinationPlanView(destinations[0]).plan, null);
+  assert.ok(
+    harness.invokeCtrl.resolvePending(
+      (call) =>
+        call.command === "operation_plan" &&
+        call.args.request.kind === "sync_agents",
+      {
+        ...syncPlanResponse({ name: "Team" }, "/team", [planRow("scout.md", "update available")]),
+        checkout_path: "/checkout-a",
+      },
+    ),
+  );
+  await latePlan;
+  await tick(4);
+  assert.equal(
+    component.postSaveSyncNotice(),
+    null,
+    "late plan reply must not restore a notice invalidated by checkout change",
+  );
+  assert.equal(
+    component.destinationPlanView(destinations[0]).plan,
+    null,
+    "late plan from checkout A must be discarded under checkout B",
+  );
+  assert.equal(component.destinationPlanView(destinations[0]).loading, false);
+  component.ngOnDestroy();
+});
+
+test("plan error wins over a stale plan snapshot and does not omit the post-save notice", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const destinations = [{ name: "Team", path: "/team" }];
+  const roster = [{
+    name: "scout",
+    mode: "subagent",
+    model: "base/scout",
+    description: "Scout",
+    fallback_models: [],
+  }];
+  component["applyDestinations"](destinations);
+  component.agents.set(roster);
+  harness.invokeCtrl.planDefault = ({ request }) =>
+    request.kind === "sync_agents"
+      ? syncPlanResponse({ name: "Team" }, "/team", [planRow("scout.md", "up to date")])
+      : emptyPlan({ request });
+  await component.refreshPlans();
+  assert.equal(component.agentSyncState(roster[0]).tone, "synced");
+
+  // Refresh fails while the old up-to-date snapshot remains in the plan view.
+  const failingPlan = ({ request }) => {
+    if (request.kind === "sync_agents") throw new Error("plan failed");
+    return emptyPlan({ request });
+  };
+  harness.invokeCtrl.planDefault = failingPlan;
+  await component.refreshPlans();
+  const failedView = component.destinationPlanView(destinations[0]);
+  assert.ok(failedView.plan, "old snapshot is retained alongside the error");
+  assert.equal(failedView.error, "plan failed");
+  let state = component.agentSyncState(roster[0]);
+  assert.equal(state.tone, "unplanned");
+  assert.equal(state.label, "Error de plan · Team");
+  assert.equal(state.destinations[0].status, "error");
+
+  // Save refreshes plans while the error persists: stale up-to-date snapshot
+  // must not hide the notice.
+  harness.invokeCtrl.enqueue("load_agent_for_edit", () => ({
+    agent: editorResponse(false).agent,
+    context: { checkout_path: "/checkout", original_name: "scout", prior_hash: "a".repeat(64) },
+  }));
+  await component.openEditor("scout");
+  component.onEditDescription("changed");
+  harness.invokeCtrl.enqueue("save_agent_edit", () => "scout");
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/settings",
+    status: { kind: "ready", checkout_path: "/checkout" },
+    destinations,
+  }));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: roster, error: null }));
+  await component.saveEditor();
+  await tick(8);
+  const notice = component.postSaveSyncNotice();
+  assert.ok(notice, "plan error must keep the post-save notice visible");
+  assert.equal(notice.destinations.length, 1);
+  assert.equal(notice.destinations[0].destination.name, "Team");
+  assert.equal(notice.destinations[0].label, "Error de plan");
+  state = component.agentSyncState(roster[0]);
+  assert.notEqual(state.tone, "synced");
+  assert.equal(state.label, "Error de plan · Team");
+
+  // Recalculating on another failed plan refresh keeps the notice; a healthy
+  // up-to-date refresh clears it.
+  await component.refreshPlans();
+  assert.ok(component.postSaveSyncNotice());
+  harness.invokeCtrl.planDefault = ({ request }) =>
+    request.kind === "sync_agents"
+      ? syncPlanResponse({ name: "Team" }, "/team", [planRow("scout.md", "up to date")])
+      : emptyPlan({ request });
+  await component.refreshPlans();
+  assert.equal(component.postSaveSyncNotice(), null);
+  assert.equal(component.agentSyncState(roster[0]).tone, "synced");
+  component.ngOnDestroy();
+});
+
+
+test("checkout change during save cannot pair an old-checkout notice with new-checkout plans", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const destinations = [{ name: "Team", path: "/team" }];
+  const roster = [{
+    name: "scout",
+    mode: "subagent",
+    model: "base/scout",
+    description: "Scout",
+    fallback_models: [],
+  }];
+  const settingsFor = (checkoutPath) => ({
+    settings_file: "/settings",
+    status: { kind: "ready", checkout_path: checkoutPath },
+    destinations,
+  });
+  component["applyDestinations"](destinations);
+  harness.invokeCtrl.planDefault = ({ request }) =>
+    request.kind === "sync_agents"
+      ? {
+          ...syncPlanResponse({ name: "Team" }, "/team", [planRow("scout.md", "update available")]),
+          checkout_path: "/checkout-b",
+        }
+      : emptyPlan({ request });
+
+  // Save started under checkout A, but settings + plans refresh under B.
+  harness.invokeCtrl.enqueue("load_agent_for_edit", () => ({
+    agent: editorResponse(false).agent,
+    context: { checkout_path: "/checkout-a", original_name: "scout", prior_hash: "a".repeat(64) },
+  }));
+  await component.openEditor("scout");
+  component.onEditDescription("changed");
+  harness.invokeCtrl.enqueue("save_agent_edit", () => "scout");
+  harness.invokeCtrl.enqueue("settings_status", () => settingsFor("/checkout-b"));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: roster, error: null }));
+  await component.saveEditor();
+  await tick(8);
+  assert.equal(component.settings().status.checkout_path, "/checkout-b");
+  assert.equal(component.postSaveSyncNotice(), null, "notice A must not use B plans");
+  assert.equal(component.destinationPlanView(destinations[0]).plan.rows[0].status, "update available");
+
+  // After saving under B, a plan response carrying checkout A is discarded
+  // (the previous B-checkout snapshot stays, flagged with the error).
+  harness.invokeCtrl.enqueue("operation_plan", () => ({
+    ...syncPlanResponse({ name: "Team" }, "/team", [planRow("scout.md", "up to date")]),
+    checkout_path: "/checkout-a",
+  }));
+  await component.refreshPlans();
+  const view = component.destinationPlanView(destinations[0]);
+  assert.equal(view.plan.rows[0].status, "update available");
+  assert.equal(view.loading, false);
+  assert.match(view.error, /repositorio vigente/);
+  assert.equal(component.postSaveSyncNotice(), null);
+  component.ngOnDestroy();
+});
+
+test("settings A with plan B during save shows error, suppresses actionable notice, blocks sync until valid refresh", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  const destinations = [{ name: "Team", path: "/team" }];
+  const roster = [{
+    name: "scout",
+    mode: "subagent",
+    model: "base/scout",
+    description: "Scout",
+    fallback_models: [],
+  }];
+  const settingsFor = (checkoutPath) => ({
+    settings_file: "/settings",
+    status: { kind: "ready", checkout_path: checkoutPath },
+    destinations,
+  });
+  component["applyDestinations"](destinations);
+  // Settings stays on A; the plan returned during the save refresh is from B.
+  harness.invokeCtrl.planDefault = ({ request }) =>
+    request.kind === "sync_agents"
+      ? {
+          ...syncPlanResponse({ name: "Team" }, "/team", [planRow("scout.md", "update available")]),
+          checkout_path: "/checkout-b",
+        }
+      : emptyPlan({ request });
+  harness.invokeCtrl.enqueue("load_agent_for_edit", () => ({
+    agent: editorResponse(false).agent,
+    context: { checkout_path: "/checkout-a", original_name: "scout", prior_hash: "a".repeat(64) },
+  }));
+  await component.openEditor("scout");
+  component.onEditDescription("changed");
+  harness.invokeCtrl.enqueue("save_agent_edit", () => "scout");
+  harness.invokeCtrl.enqueue("settings_status", () => settingsFor("/checkout-a"));
+  harness.invokeCtrl.enqueue("list_agents", () => ({ agents: roster, error: null }));
+  await component.saveEditor();
+  await tick(8);
+
+  const mismatchView = component.destinationPlanView(destinations[0]);
+  assert.equal(mismatchView.checkoutMismatch, true);
+  assert.match(mismatchView.error, /repositorio vigente/);
+  assert.equal(mismatchView.loading, false);
+  const state = component.agentSyncState(roster[0]);
+  assert.equal(state.tone, "unplanned");
+  assert.equal(state.label, "Error de plan · Team");
+  assert.equal(state.destinations[0].status, "error");
+  assert.equal(state.destinations[0].checkoutMismatch, true);
+  assert.equal(component.postSaveSyncNotice(), null, "checkout mismatch must not enable an actionable notice");
+  assert.equal(component.destinationSyncBlocked(destinations[0]), true);
+  const blockedStartsBefore = harness.invokeCtrl.recorder.filter((call) => call.command === "op_start").length;
+  await component.startSyncAgent("scout", destinations[0]);
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "op_start").length,
+    blockedStartsBefore,
+    "individual sync must stay blocked until a valid plan refresh",
+  );
+
+  // Recovery: a plan that matches the current checkout clears the mismatch.
+  harness.invokeCtrl.planDefault = ({ request }) =>
+    request.kind === "sync_agents"
+      ? {
+          ...syncPlanResponse({ name: "Team" }, "/team", [planRow("scout.md", "update available")]),
+          checkout_path: "/checkout-a",
+        }
+      : emptyPlan({ request });
+  await component.refreshPlans();
+  const recoveredView = component.destinationPlanView(destinations[0]);
+  assert.equal(recoveredView.checkoutMismatch, false);
+  assert.equal(recoveredView.error, null);
+  assert.equal(recoveredView.plan.rows[0].status, "update available");
+  const recoveredState = component.agentSyncState(roster[0]);
+  assert.equal(recoveredState.tone, "pending");
+  assert.equal(recoveredState.destinations[0].checkoutMismatch, false);
+  assert.equal(component.destinationSyncBlocked(destinations[0]), false);
+
+  let request = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    request = args.request;
+    return {
+      job_id: "job-recovered",
+      view: view("8", snapshot({ id: "job-recovered", request: args.request, phase: "running" })),
+    };
+  });
+  await component.startSyncAgent("scout", destinations[0]);
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(request)), {
+    kind: "sync_agents",
+    destination: "Team",
+    destination_path: "/team",
+    agent: "scout.md",
+  });
+  assert.equal(component.activeJob(), true, "started sync must be the active job");
+  assert.equal(component.activeJobId(), "job-recovered");
+  assert.equal(component.jobError(), null, "started sync must not report a job error");
+  assert.equal(component.jobFailureError(), null);
+  component.ngOnDestroy();
+});
+
+// ===========================================================================
+// Unified Sync tabs, Skills catalog/shortcuts, skill removal confirmations.
+// ===========================================================================
+
+function skillRemovalEvidence(name, overrides = {}) {
+  return {
+    checkout_path: overrides.checkout_path ?? "/configured",
+    destination: overrides.destination ?? SKILL_DEST_A.name,
+    destination_path: overrides.destinationPath ?? SKILL_DEST_A.path,
+    name,
+    target_hash: overrides.target ?? `target-${name}`,
+    owned_hash: overrides.owned ?? `owned-${name}`,
+  };
+}
+
+function skillOutcome(destination, name, action, detail = "", ok = true) {
+  return {
+    destination: destination.name,
+    destination_path: destination.path,
+    name,
+    action,
+    detail,
+    ok,
+  };
+}
+
+test("sync tabs auto-load only the active tab, are idempotent and skip in-flight duplicates", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+  });
+  component["applyDestinations"]([
+    { name: "Team", path: "/team" },
+    { name: "Beta", path: "/beta" },
+  ]);
+  setSkillDestinations(component, [SKILL_DEST_A, SKILL_DEST_B]);
+  harness.invokeCtrl.planDefault = null;
+
+  component.setView("sync");
+  await tick();
+  let planCalls = harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan");
+  assert.equal(planCalls.length, 2);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(planCalls.map((c) => c.args.request))),
+    [
+      { kind: "sync_agents", destination: "Team", destination_path: "/team" },
+      { kind: "sync_agents", destination: "Beta", destination_path: "/beta" },
+    ],
+    "entering Sync loads only the active Agents tab",
+  );
+  assert.equal(component.syncTab(), "agents");
+
+  // Re-clicking the active view or tab does not duplicate requests.
+  component.setView("sync");
+  component.setSyncTab("agents");
+  await tick();
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan").length,
+    2,
+    "active view/tab re-click is a no-op",
+  );
+
+  // Leaving and re-entering while the load is in flight does not duplicate.
+  component.setView("tools");
+  component.setView("sync");
+  await tick();
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan").length,
+    2,
+    "in-flight auto-load is not duplicated",
+  );
+  assert.equal(component.plansLoadingFor("agents"), true);
+  for (const [name, path] of [["Team", "/team"], ["Beta", "/beta"]]) {
+    assert.ok(harness.invokeCtrl.resolvePending(
+      (c) =>
+        c.command === "operation_plan" &&
+        c.args.request.destination === name &&
+        c.args.request.destination_path === path,
+      inventoryPlan({
+        request: { kind: "sync_agents", destination: name, destination_path: path },
+      }),
+    ));
+  }
+  await tick(8);
+  assert.equal(component.plansLoadingFor("agents"), false);
+  assert.equal(component.destinationPlanView({ name: "Team", path: "/team" }).plan.rows.length, 1);
+
+  harness.invokeCtrl.planDefault = inventoryPlan;
+  component.setSyncTab("skills");
+  await tick();
+  planCalls = harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan");
+  assert.equal(planCalls.length, 4);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(planCalls.slice(2).map((c) => c.args.request))),
+    [
+      { kind: "install_skills", destination: SKILL_DEST_A.name, destination_path: SKILL_DEST_A.path },
+      { kind: "install_skills", destination: SKILL_DEST_B.name, destination_path: SKILL_DEST_B.path },
+    ],
+    "switching to Skills loads only Skills plans",
+  );
+  component.setSyncTab("skills");
+  await tick();
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan").length,
+    4,
+    "active Skills tab re-click is a no-op",
+  );
+
+  // Entering the Agents view auto-loads only Agents plans.
+  component.setView("agents");
+  await tick();
+  planCalls = harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan");
+  assert.equal(planCalls.length, 6);
+  assert.ok(planCalls.slice(4).every((c) => c.args.request.kind === "sync_agents"));
+  component.setView("agents");
+  await tick();
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan").length,
+    6,
+    "active Agents view re-click is a no-op",
+  );
+
+  // Entering the Skills view auto-loads only the Skills resource.
+  component.setView("skills");
+  await tick();
+  planCalls = harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan");
+  assert.equal(planCalls.length, 8);
+  assert.ok(planCalls.slice(6).every((c) => c.args.request.kind === "install_skills"));
+  component.setView("skills");
+  await tick();
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan").length,
+    8,
+    "active Skills view re-click is a no-op",
+  );
+
+  // Manual refresh on the Skills view refreshes only Skills plans.
+  await component.refreshPlans();
+  planCalls = harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan");
+  assert.equal(planCalls.length, 10);
+  assert.ok(planCalls.slice(8).every((c) => c.args.request.kind === "install_skills"));
+  component.ngOnDestroy();
+});
+
+test("sync all on Skills tab is sequential, scoped to the active tab and stops on failures", async () => {
+  // Success path: only Skills destinations dispatch install_skills (no skill).
+  {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(true);
+    component.settings.set({
+      settings_file: "/s",
+      status: { kind: "ready", checkout_path: "/configured" },
+    });
+    component["applyDestinations"]([{ name: "AgentsDest", path: "/agents-dest" }]);
+    setSkillDestinations(component, [SKILL_DEST_A, SKILL_DEST_B, { name: "SkillsGamma", path: "/skills/gamma" }]);
+    component.setSyncTab("skills");
+    const started = [];
+    for (let i = 0; i < 3; i += 1) {
+      harness.invokeCtrl.enqueue("op_start", (args) => {
+        started.push(JSON.parse(JSON.stringify(args.request)));
+        const seq = String(started.length);
+        return {
+          job_id: `job-skill-${args.request.destination}`,
+          view: view(seq, snapshot({
+            id: `job-skill-${args.request.destination}`,
+            request: args.request,
+            phase: "running",
+          })),
+        };
+      });
+    }
+    const terminal = (seq, request, finish = "completed", report = {
+      kind: "install_skills",
+      destination: request.destination,
+      destination_path: request.destination_path,
+      outcomes: [],
+    }) => snapshot({ id: `job-skill-${request.destination}`, request, phase: "finished", finish, report });
+
+    const run = component.startSyncAll();
+    await tick();
+    assert.equal(component.syncAllActive(), true);
+    assert.equal(component.syncQueue().resource, "skills");
+    assert.equal(component.syncQueue().total, 3);
+    assert.equal(started.length, 1);
+    assert.deepEqual(started[0], {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+    });
+    assert.equal(Object.hasOwn(started[0], "skill"), false);
+    await component.startSyncAll();
+    await component.startSyncDestination({ name: "AgentsDest", path: "/agents-dest" });
+    assert.equal(started.length, 1, "queue and destination clicks cannot overlap");
+
+    acceptTerminal(component, "10", terminal("10", started[0]));
+    await tick(8);
+    assert.equal(started.length, 2, "next Skills destination starts only after terminal");
+    assert.equal(started[1].destination, SKILL_DEST_B.name);
+    acceptTerminal(component, "11", terminal("11", started[1]));
+    await tick(8);
+    assert.equal(started.length, 3);
+    assert.equal(started[2].destination, "SkillsGamma");
+    acceptTerminal(component, "12", terminal("12", started[2]));
+    await tick(8);
+    await run;
+    assert.equal(component.syncAllActive(), false);
+    assert.equal(component.syncQueue().finish, "completed");
+    assert.equal(component.syncQueue().completed, 3);
+    assert.ok(started.every((request) => request.kind === "install_skills"));
+    assert.equal(component.syncResultFor({ name: "AgentsDest", path: "/agents-dest" }), null);
+    for (const destination of component.skillDestinations()) {
+      assert.ok(typeof component.skillResultFor(destination).finishedAt === "number");
+    }
+    component.ngOnDestroy();
+  }
+
+  // Failed job stops the queue before the next Skills destination.
+  {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(true);
+    component.settings.set({
+      settings_file: "/s",
+      status: { kind: "ready", checkout_path: "/configured" },
+    });
+    setSkillDestinations(component, [SKILL_DEST_A, SKILL_DEST_B]);
+    component.setSyncTab("skills");
+    const started = [];
+    harness.invokeCtrl.enqueue("op_start", (args) => {
+      started.push(JSON.parse(JSON.stringify(args.request)));
+      return {
+        job_id: "job-skill-a",
+        view: view("1", snapshot({ id: "job-skill-a", request: args.request, phase: "running" })),
+      };
+    });
+    const run = component.startSyncAll();
+    await tick();
+    acceptTerminal(component, "2", snapshot({
+      id: "job-skill-a",
+      request: started[0],
+      phase: "finished",
+      finish: "failed",
+      error: "install failed",
+      report: {
+        kind: "install_skills",
+        destination: SKILL_DEST_A.name,
+        destination_path: SKILL_DEST_A.path,
+        outcomes: [],
+      },
+    }));
+    await tick(8);
+    await run;
+    assert.equal(started.length, 1);
+    assert.equal(component.syncQueue().finish, "failed");
+    assert.match(component.syncQueue().error, /install failed/);
+    assert.equal(component.skillResultFor(SKILL_DEST_B), null);
+    component.ngOnDestroy();
+  }
+
+  // A row error in a completed Skills job also stops the queue.
+  {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(true);
+    component.settings.set({
+      settings_file: "/s",
+      status: { kind: "ready", checkout_path: "/configured" },
+    });
+    setSkillDestinations(component, [SKILL_DEST_A, SKILL_DEST_B]);
+    component.setSyncTab("skills");
+    const started = [];
+    harness.invokeCtrl.enqueue("op_start", (args) => {
+      started.push(JSON.parse(JSON.stringify(args.request)));
+      return {
+        job_id: "job-skill-a",
+        view: view("1", snapshot({ id: "job-skill-a", request: args.request, phase: "running" })),
+      };
+    });
+    const run = component.startSyncAll();
+    await tick();
+    acceptTerminal(component, "2", snapshot({
+      id: "job-skill-a",
+      request: started[0],
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "install_skills",
+        destination: SKILL_DEST_A.name,
+        destination_path: SKILL_DEST_A.path,
+        outcomes: [skillOutcome(SKILL_DEST_A, "alpha", "error", "write failed", false)],
+      },
+    }));
+    await tick(8);
+    await run;
+    assert.equal(started.length, 1);
+    assert.equal(component.syncQueue().finish, "failed");
+    assert.match(component.syncQueue().error, /SkillsTeam/);
+    component.ngOnDestroy();
+  }
+});
+
+test("skill removal confirmations bind exact evidence and go stale on context/result changes", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+  });
+  setSkillDestinations(component, [SKILL_DEST_A, SKILL_DEST_B]);
+  const reqA = { kind: "install_skills", destination: SKILL_DEST_A.name, destination_path: SKILL_DEST_A.path };
+  acceptTerminal(component, "1", snapshot({
+    id: "job-install-a",
+    request: reqA,
+    phase: "finished",
+    finish: "completed",
+    report: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+      outcomes: [skillOutcome(SKILL_DEST_A, "alpha", "installed", "ok")],
+      removals: [
+        skillRemovalEvidence("old-a"),
+        skillRemovalEvidence("old-b"),
+        skillRemovalEvidence("old-c"),
+        skillRemovalEvidence("stale-checkout", { checkout_path: "/old-checkout" }),
+        skillRemovalEvidence("wrong-dest", {
+          destination: SKILL_DEST_B.name,
+          destinationPath: SKILL_DEST_B.path,
+        }),
+        skillRemovalEvidence("../escape"),
+      ],
+    },
+  }));
+  const result = component.skillResultFor(SKILL_DEST_A);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(result.removals.map((removal) => removal.name))),
+    ["old-a", "old-b", "old-c"],
+    "stale checkout, wrong destination and escaped names are dropped",
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.confirmableSkillRemovalsFor(result).map((removal) => removal.name))),
+    ["old-a", "old-b", "old-c"],
+  );
+  assert.equal(component.skillResultFor(SKILL_DEST_B), null);
+
+  component.armSkillRemoval(result, result.removals[0]);
+  const armedOne = component.skillRemovalConfirm();
+  assert.equal(armedOne.scope, "one");
+  assert.equal(armedOne.checkout_path, "/configured");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(armedOne.removals.map((entry) => entry.name))),
+    ["old-a"],
+  );
+  component.armAllSkillRemovals(result);
+  assert.equal(component.skillRemovalConfirm().scope, "all");
+  assert.equal(component.skillRemovalConfirm().removals.length, 3);
+  assert.equal(harness.invokeCtrl.recorder.filter((c) => c.command === "op_start").length, 0);
+
+  // Checkout change invalidates the armed confirmation and retained result.
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/other-checkout" },
+    destinations: [],
+    skill_destinations: [SKILL_DEST_A],
+  }));
+  await component.refreshSettings();
+  assert.equal(component.skillRemovalConfirm(), null);
+  assert.equal(component.skillResultFor(SKILL_DEST_A), null);
+  await component.confirmSkillRemovalArmed();
+  assert.equal(harness.invokeCtrl.recorder.filter((c) => c.command === "op_start").length, 0);
+
+  // Back under /configured: re-create evidence, arm all, then mutate the
+  // retained evidence so the confirmation is stale and refuses to dispatch.
+  harness.invokeCtrl.enqueue("settings_status", () => ({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+    destinations: [],
+    skill_destinations: [SKILL_DEST_A],
+  }));
+  await component.refreshSettings();
+  acceptTerminal(component, "2", snapshot({
+    id: "job-install-a2",
+    request: reqA,
+    phase: "finished",
+    finish: "completed",
+    report: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+      outcomes: [skillOutcome(SKILL_DEST_A, "alpha", "installed", "ok")],
+      removals: [
+        skillRemovalEvidence("old-a"),
+        skillRemovalEvidence("old-b"),
+        skillRemovalEvidence("old-c"),
+      ],
+    },
+  }));
+  const current = component.skillResultFor(SKILL_DEST_A);
+  component.armAllSkillRemovals(current);
+  const key = JSON.stringify([SKILL_DEST_A.name, SKILL_DEST_A.path]);
+  component.skillResults.update((results) => ({
+    ...results,
+    [key]: { ...results[key], removals: results[key].removals.slice(1) },
+  }));
+  await component.confirmSkillRemovalArmed();
+  assert.equal(component.skillRemovalConfirm(), null);
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((c) => c.command === "op_start").length,
+    0,
+    "stale evidence never dispatches confirm_skill_removals",
+  );
+
+  // A fresh install result also clears an older armed confirmation.
+  component.armSkillRemoval(component.skillResultFor(SKILL_DEST_A), component.skillResultFor(SKILL_DEST_A).removals[0]);
+  assert.ok(component.skillRemovalConfirm());
+  acceptTerminal(component, "3", snapshot({
+    id: "job-install-a3",
+    request: reqA,
+    phase: "finished",
+    finish: "completed",
+    report: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+      outcomes: [skillOutcome(SKILL_DEST_A, "alpha", "updated", "ok")],
+      removals: [],
+    },
+  }));
+  assert.equal(component.skillRemovalConfirm(), null);
+
+  // Arm one fresh evidence row and dispatch the exact wire request.
+  acceptTerminal(component, "4", snapshot({
+    id: "job-install-a4",
+    request: reqA,
+    phase: "finished",
+    finish: "completed",
+    report: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+      outcomes: [skillOutcome(SKILL_DEST_A, "alpha", "kept", "ok")],
+      removals: [skillRemovalEvidence("old-z")],
+    },
+  }));
+  const fresh = component.skillResultFor(SKILL_DEST_A);
+  component.armSkillRemoval(fresh, fresh.removals[0]);
+  let confirmRequest = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    confirmRequest = args.request;
+    return {
+      job_id: "job-remove-one",
+      view: view("5", snapshot({
+        id: "job-remove-one",
+        request: args.request,
+        phase: "running",
+      })),
+    };
+  });
+  await component.confirmSkillRemovalArmed();
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(confirmRequest)), {
+    kind: "confirm_skill_removals",
+    checkout_path: "/configured",
+    destination: SKILL_DEST_A.name,
+    destination_path: SKILL_DEST_A.path,
+    removals: [{ name: "old-z", target_hash: "target-old-z", owned_hash: "owned-old-z" }],
+  });
+  assert.equal(component.skillRemovalConfirm(), null);
+  component.ngOnDestroy();
+});
+
+test("skill removal confirmation keeps partial results and unattempted evidence", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+  });
+  setSkillDestinations(component, [SKILL_DEST_A]);
+  const reqA = { kind: "install_skills", destination: SKILL_DEST_A.name, destination_path: SKILL_DEST_A.path };
+  acceptTerminal(component, "1", snapshot({
+    id: "job-install-a",
+    request: reqA,
+    phase: "finished",
+    finish: "completed",
+    report: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+      outcomes: [skillOutcome(SKILL_DEST_A, "alpha", "installed", "ok")],
+      removals: [
+        skillRemovalEvidence("old-a"),
+        skillRemovalEvidence("old-b"),
+        skillRemovalEvidence("old-c"),
+      ],
+    },
+  }));
+  const result = component.skillResultFor(SKILL_DEST_A);
+  component.armAllSkillRemovals(result);
+  let confirmRequest = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    confirmRequest = args.request;
+    return {
+      job_id: "job-remove-all",
+      view: view("2", snapshot({
+        id: "job-remove-all",
+        request: args.request,
+        phase: "running",
+      })),
+    };
+  });
+  await component.confirmSkillRemovalArmed();
+  await tick();
+  assert.equal(confirmRequest.kind, "confirm_skill_removals");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(confirmRequest.removals.map((entry) => entry.name))),
+    ["old-a", "old-b", "old-c"],
+    "armAll captured every confirmable row as an explicit list",
+  );
+  // A partial terminal reports only two rows; old-c is unattempted and stays
+  // actionable, while removed/error rows are dropped from confirmations.
+  acceptTerminal(component, "3", snapshot({
+    id: "job-remove-all",
+    request: confirmRequest,
+    phase: "finished",
+    finish: "failed",
+    error: "partial removal",
+    report: {
+      kind: "confirm_skill_removals",
+      outcomes: [
+        skillOutcome(SKILL_DEST_A, "old-a", "removed", "removed old-a"),
+        skillOutcome(SKILL_DEST_A, "old-b", "error", "stale evidence", false),
+      ],
+    },
+  }));
+  const after = component.skillResultFor(SKILL_DEST_A);
+  assert.deepEqual(JSON.parse(JSON.stringify(after.removals.map((removal) => removal.name))), ["old-c"]);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(after.removeOutcomes.map((outcome) => `${outcome.name}:${outcome.action}:${outcome.ok}`))),
+    ["old-a:removed:true", "old-b:error:false"],
+  );
+  assert.equal(after.removeFinish, "failed");
+  assert.equal(after.removeError, "partial removal");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(component.confirmableSkillRemovalsFor(after).map((removal) => removal.name))),
+    ["old-c"],
+    "unattempted removal evidence remains actionable; removed/error rows are dropped",
+  );
+  component.ngOnDestroy();
+});
+
+test("terminal refresh refreshes only the corresponding Skills or Tools resource", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+  });
+  component["applyDestinations"]([{ name: "Team", path: "/team" }]);
+  setSkillDestinations(component, [SKILL_DEST_A, SKILL_DEST_B]);
+  harness.invokeCtrl.planDefault = inventoryPlan;
+
+  assert.equal(
+    component["applyCurrentView"](view("1", snapshot({
+      id: "job-skill-a",
+      request: { kind: "install_skills", destination: SKILL_DEST_A.name, destination_path: SKILL_DEST_A.path },
+      phase: "finished",
+      finish: "completed",
+      report: {
+        kind: "install_skills",
+        destination: SKILL_DEST_A.name,
+        destination_path: SKILL_DEST_A.path,
+        outcomes: [],
+      },
+    }))),
+    "accepted",
+  );
+  await component["drainTerminalRefresh"]();
+  await tick(4);
+  assert.deepEqual(
+    harness.invokeCtrl.recorder.map((call) => call.command),
+    ["operation_plan"],
+    "Skills terminal refreshes only its bound plan",
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(harness.invokeCtrl.recorder[0].args.request)),
+    { kind: "install_skills", destination: SKILL_DEST_A.name, destination_path: SKILL_DEST_A.path },
+  );
+
+  assert.equal(
+    component["applyCurrentView"](view("2", snapshot({
+      id: "job-tool",
+      request: { kind: "install_tool", tool_id: "tool-x" },
+      phase: "finished",
+      finish: "completed",
+    }))),
+    "accepted",
+  );
+  await component["drainTerminalRefresh"]();
+  await tick(4);
+  assert.deepEqual(
+    harness.invokeCtrl.recorder.map((call) => call.command),
+    ["operation_plan", "tool_catalog_status"],
+    "tool terminal refreshes only the tool catalog",
+  );
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "permission_keys").length,
+    0,
+  );
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "settings_status").length,
+    0,
+  );
+  assert.equal(
+    harness.invokeCtrl.recorder.filter((call) => call.command === "list_agents").length,
+    0,
+  );
+  component.ngOnDestroy();
+});
+
+test("skills plan add destination during in-flight load clears loading and allows reload rejecting obsolete replies", async () => {
+  // Part 1: add B while A is loading (deferred A) -> A loading clears, old A
+  // reply is ignored, and a fresh refresh loads A and B.
+  {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(true);
+    component.settings.set({
+      settings_file: "/s",
+      status: { kind: "ready", checkout_path: "/configured" },
+    });
+    setSkillDestinations(component, [SKILL_DEST_A]);
+    harness.invokeCtrl.planDefault = null;
+    component.setView("skills");
+    await tick();
+    const initialCalls = harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan");
+    assert.equal(initialCalls.length, 1);
+    assert.equal(initialCalls[0].args.request.destination, SKILL_DEST_A.name);
+    assert.equal(component.plansLoadingFor("skills"), true);
+    assert.equal(component.plans()[skillPlanKey(SKILL_DEST_A)].loading, true);
+
+    component.onSkillDestinationNameInput(SKILL_DEST_B.name);
+    component.onSkillDestinationPathInput(SKILL_DEST_B.path);
+    harness.invokeCtrl.enqueue("add_skill_destination", () => [
+      SKILL_DEST_A,
+      SKILL_DEST_B,
+    ]);
+    await component.addSkillDestination();
+    assert.equal(component.skillDestinations().length, 2);
+    assert.equal(
+      component.plans()[skillPlanKey(SKILL_DEST_A)].loading,
+      false,
+      "adding B clears A loading instead of leaving it permanent",
+    );
+    assert.equal(
+      component.plansLoadingFor("skills"),
+      false,
+      "no skill plan remains marked loading after destination invalidation",
+    );
+
+    // The obsolete A response must not populate the plan or revive loading.
+    const obsoleteA = skillsPlanFixture([
+      planRow("obsolete-skill", "install", { sourcePath: "/configured/skills/obsolete-skill", sourceHash: "obsolete" }),
+    ])[skillPlanKey(SKILL_DEST_A)].plan;
+    assert.ok(harness.invokeCtrl.resolvePending(
+      (c) => c.command === "operation_plan" && c.args.request.destination === SKILL_DEST_A.name,
+      obsoleteA,
+    ));
+    await tick(4);
+    assert.equal(component.plans()[skillPlanKey(SKILL_DEST_A)].plan, null);
+    assert.equal(component.plans()[skillPlanKey(SKILL_DEST_A)].loading, false);
+
+    // Reload works and issues fresh A + B requests; old token cannot overwrite.
+    const reload = component.refreshPlans("skills");
+    await tick();
+    const reloadCalls = harness.invokeCtrl.recorder
+      .filter((c) => c.command === "operation_plan")
+      .slice(1);
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(reloadCalls.map((c) => c.args.request.destination))),
+      [SKILL_DEST_A.name, SKILL_DEST_B.name],
+    );
+    assert.ok(harness.invokeCtrl.resolvePending(
+      (c) => c.command === "operation_plan" && c.args.request.destination === SKILL_DEST_A.name,
+      skillsPlanFixture([
+        planRow("fresh-a", "install", { sourcePath: "/configured/skills/fresh-a", sourceHash: "fresh-a" }),
+      ], {}, SKILL_DEST_A)[skillPlanKey(SKILL_DEST_A)].plan,
+    ));
+    assert.ok(harness.invokeCtrl.resolvePending(
+      (c) => c.command === "operation_plan" && c.args.request.destination === SKILL_DEST_B.name,
+      skillsPlanFixture([
+        planRow("fresh-b", "install", { sourcePath: "/configured/skills/fresh-b", sourceHash: "fresh-b" }),
+      ], {}, SKILL_DEST_B)[skillPlanKey(SKILL_DEST_B)].plan,
+    ));
+    await reload;
+    assert.equal(component.plansLoadingFor("skills"), false);
+    assert.equal(component.plans()[skillPlanKey(SKILL_DEST_A)].plan.rows[0].name, "fresh-a");
+    assert.equal(component.plans()[skillPlanKey(SKILL_DEST_B)].plan.rows[0].name, "fresh-b");
+    component.ngOnDestroy();
+  }
+
+  // Part 2: manual refresh deduplicates an active per-plan request (one
+  // request only); after it settles, a later refresh issues a fresh request
+  // with a new token and accepts the new reply.
+  {
+    const harness = await setup();
+    const component = newComponent(harness);
+    component.mutationsEnabled.set(true);
+    component.settings.set({
+      settings_file: "/s",
+      status: { kind: "ready", checkout_path: "/configured" },
+    });
+    setSkillDestinations(component, [SKILL_DEST_A]);
+    harness.invokeCtrl.planDefault = null;
+    const first = component["loadPlans"]("skills");
+    await tick();
+    assert.equal(
+      harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan").length,
+      1,
+    );
+    assert.equal(component.plansLoadingFor("skills"), true);
+
+    const deduped = component.refreshPlans("skills");
+    await tick();
+    assert.equal(
+      harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan").length,
+      1,
+      "manual refresh does not duplicate the active plan request",
+    );
+    await deduped;
+
+    const firstPlan = skillsPlanFixture([
+      planRow("first-skill", "install", { sourcePath: "/configured/skills/first-skill", sourceHash: "first" }),
+    ])[skillPlanKey(SKILL_DEST_A)].plan;
+    assert.ok(harness.invokeCtrl.resolvePending(
+      (c) => c.command === "operation_plan",
+      firstPlan,
+    ));
+    await first;
+    assert.equal(component.plansLoadingFor("skills"), false);
+    assert.equal(component.plans()[skillPlanKey(SKILL_DEST_A)].plan.rows[0].name, "first-skill");
+
+    const reload = component.refreshPlans("skills");
+    await tick();
+    assert.equal(
+      harness.invokeCtrl.recorder.filter((c) => c.command === "operation_plan").length,
+      2,
+      "refresh after the active request settles issues a fresh request",
+    );
+    const freshPlan = skillsPlanFixture([
+      planRow("new-skill", "install", { sourcePath: "/configured/skills/new-skill", sourceHash: "new" }),
+    ])[skillPlanKey(SKILL_DEST_A)].plan;
+    assert.ok(harness.invokeCtrl.resolvePending(
+      (c) => c.command === "operation_plan",
+      freshPlan,
+    ));
+    await reload;
+    assert.equal(component.plansLoadingFor("skills"), false);
+    assert.equal(component.plans()[skillPlanKey(SKILL_DEST_A)].plan.rows[0].name, "new-skill");
+    component.ngOnDestroy();
+  }
+});
+
+test("outcome summary uses structured conflict flag and never counts removals as conflicts", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+  });
+  setSkillDestinations(component, [SKILL_DEST_A]);
+  acceptTerminal(component, "1", snapshot({
+    id: "job-summary-skills",
+    request: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+    },
+    phase: "finished",
+    finish: "completed",
+    report: {
+      kind: "install_skills",
+      destination: SKILL_DEST_A.name,
+      destination_path: SKILL_DEST_A.path,
+      outcomes: [
+        {
+          ...skillOutcome(
+            SKILL_DEST_A,
+            "foreign",
+            "skipped",
+            "/tmp/x already exists with different bytes (hash); refusing to overwrite",
+          ),
+          conflict: true,
+        },
+        skillOutcome(
+          SKILL_DEST_A,
+          "legacy-text",
+          "skipped",
+          "status: conflict",
+        ),
+        skillOutcome(
+          SKILL_DEST_A,
+          "pending-removal",
+          "skipped",
+          "removal requires explicit confirmation",
+        ),
+        skillOutcome(SKILL_DEST_A, "old", "removed", "removed old"),
+      ],
+    },
+  }));
+  const result = component.skillResultFor(SKILL_DEST_A);
+  const summary = component.outcomeSummary(result.outcomes);
+  assert.deepEqual(JSON.parse(JSON.stringify(summary)), {
+    installed: 0,
+    updated: 0,
+    skipped: 2,
+    conflicts: 1,
+    errors: 0,
+    unchanged: 0,
+    resolved: 0,
+    removed: 1,
+    released: 0,
+    other: 0,
+  });
+  component.ngOnDestroy();
+});
+
+test("queue banner filters by active Sync tab and switching tabs hides/shows it", async () => {
+  const harness = await setup();
+  const component = newComponent(harness);
+  component.mutationsEnabled.set(true);
+  component.settings.set({
+    settings_file: "/s",
+    status: { kind: "ready", checkout_path: "/configured" },
+  });
+  component["applyDestinations"]([{ name: "AgentsTeam", path: "/team" }]);
+  setSkillDestinations(component, [SKILL_DEST_A]);
+  let started = null;
+  harness.invokeCtrl.enqueue("op_start", (args) => {
+    started = args.request;
+    return {
+      job_id: "job-queue-agents",
+      view: view("1", snapshot({
+        id: "job-queue-agents",
+        request: args.request,
+        phase: "running",
+      })),
+    };
+  });
+  const run = component.startSyncAll();
+  await tick();
+  assert.equal(component.syncQueue().resource, "agents");
+  assert.ok(component.activeSyncQueue());
+  assert.equal(component.syncTab(), "agents");
+
+  component.setSyncTab("skills");
+  assert.equal(component.syncQueue().resource, "agents", "queue still runs for its original tab");
+  assert.equal(component.activeSyncQueue(), null, "queue banner is filtered to the active tab");
+  component.setSyncTab("agents");
+  assert.ok(component.activeSyncQueue());
+
+  acceptTerminal(component, "2", snapshot({
+    id: "job-queue-agents",
+    request: started,
+    phase: "finished",
+    finish: "completed",
+    report: { kind: "sync_agents", outcomes: [], conflicts: [], removals: [] },
+  }));
+  await tick(8);
+  await run;
+  assert.equal(component.syncQueue().finish, "completed");
+  assert.ok(component.activeSyncQueue());
+
+  const html = readFileSync(resolvePath(__dirname, "src/app/app.component.html"), "utf8");
+  assert.ok(html.includes("@if (activeSyncQueue(); as queue)"));
+  assert.ok(html.includes("queue.resource === syncTab()") === false);
+  component.ngOnDestroy();
 });

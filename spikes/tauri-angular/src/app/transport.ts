@@ -85,13 +85,32 @@ interface EventSourceLike {
 
 type EventSourceConstructor = new (url: string) => EventSourceLike;
 
-function parseBody(text: string): unknown {
-  if (text.length === 0) return null;
+interface ParsedBody {
+  parsed: boolean;
+  value: unknown;
+}
+
+function parseBody(text: string): ParsedBody {
+  if (text.length === 0) return { parsed: true, value: null };
   try {
-    return JSON.parse(text);
+    return { parsed: true, value: JSON.parse(text) };
   } catch {
-    return text;
+    return { parsed: false, value: text };
   }
+}
+
+function unexpectedApiReplyMessage(
+  command: string,
+  status: number,
+  text: string,
+  contentType: string,
+): string {
+  const looksHtml =
+    contentType.toLowerCase().includes("text/html") || text.trimStart().startsWith("<");
+  if (looksHtml) {
+    return `El backend web respondió con HTML en vez de JSON para «${command}» (HTTP ${status}). Es probable que agenthd-web sea una versión anterior que no incluye este comando: actualiza y reinicia el backend web, y recarga la página.`;
+  }
+  return `El backend web respondió algo que no es JSON para «${command}» (HTTP ${status}). Comprueba que agenthd-web esté actualizado y recarga la página.`;
 }
 
 function httpError(body: unknown, fallback: string): unknown {
@@ -136,19 +155,32 @@ async function webInvoke<T>(
   // 400 carries `{ error: string }`; surface the string verbatim
   // so callers see the same rejection payload as Tauri.
   if (response.status === 400) {
-    throw httpError(body, text || "HTTP 400");
+    throw httpError(body.parsed ? body.value : text, text || "HTTP 400");
   }
   // 409 carries the serialized OperationError object unchanged.
   if (response.status === 409) {
-    throw body;
+    throw body.parsed ? body.value : httpError(null, text || "HTTP 409");
   }
   if (!response.ok) {
-    throw httpError(body, text || `HTTP ${response.status}`);
+    throw httpError(body.parsed ? body.value : text, text || `HTTP ${response.status}`);
+  }
+  if (!body.parsed) {
+    // Older agenthd-web builds miss newer `/api/<command>` routes and
+    // the SPA fallback answers `200 text/html` (index.html). Never
+    // hand HTML/plain text to callers as if it were a JSON result.
+    throw new Error(
+      unexpectedApiReplyMessage(
+        command,
+        response.status,
+        text,
+        response.headers?.get?.("content-type") ?? "",
+      ),
+    );
   }
   if (webInstanceMismatch !== null) {
     throw new WebInstanceChangedError(webInstanceMismatch);
   }
-  return body as T;
+  return body.value as T;
 }
 
 export function invoke<T>(

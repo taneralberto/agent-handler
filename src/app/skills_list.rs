@@ -178,17 +178,22 @@ impl App {
     }
 
     fn pop_skills_to_selector(&mut self) {
-        // Return to the Install/Update harness selector with no
-        // target binding. Mirrors the agent list's `PopToSelector`
+        // Return to the Install/Update destination selector with no
+        // destination binding. Mirrors the agent list's `PopToSelector`
         // path: items and outcomes are cleared because the user
         // explicitly backed out of the list.
+        let destinations = match &self.screen {
+            Screen::InstallUpdate { destinations, .. } => destinations.clone(),
+            _ => crate::store::load_destinations(&self.paths).unwrap_or_default(),
+        };
         self.screen = Screen::InstallUpdate {
             items: Vec::new(),
             selected: 0,
             last_outcomes: Vec::new(),
             status: None,
             confirm_overwrite: None,
-            target: None,
+            destination: None,
+            destinations,
         };
         self.status_bar = None;
     }

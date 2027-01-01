@@ -215,6 +215,56 @@ test("web invoke rejects HTTP 409 with the OperationError object", async () => {
   );
 });
 
+test("web invoke rejects an HTML SPA fallback on a 200 API reply instead of returning HTML", async () => {
+  const transport = await freshTransport();
+  await withGlobals(
+    {
+      isTauri: undefined,
+      fetch: async () =>
+        new Response("<!doctype html><html><body>Angular SPA</body></html>", {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        }),
+    },
+    async () => {
+      let caught;
+      try {
+        await transport.invoke("add_skill_destination", {
+          name: "Team",
+          path: "/skills/team",
+        });
+      } catch (error) {
+        caught = error;
+      }
+      assert.ok(caught instanceof Error, "HTML must reject, not resolve as a string");
+      assert.match(caught.message, /HTML/);
+      assert.match(caught.message, /add_skill_destination/);
+      assert.match(caught.message, /backend|agenthd-web/);
+      assert.match(caught.message, /actualiza|reinic/i);
+    },
+  );
+});
+
+test("web invoke rejects a non-JSON 200 API reply without guessing a string result", async () => {
+  const transport = await freshTransport();
+  await withGlobals(
+    {
+      isTauri: undefined,
+      fetch: async () =>
+        new Response("not json at all", {
+          status: 200,
+          headers: { "content-type": "text/plain" },
+        }),
+    },
+    async () => {
+      await assert.rejects(
+        transport.invoke("add_skill_destination", { name: "Team", path: "/skills/team" }),
+        /no es JSON|respuesta.*JSON/i,
+      );
+    },
+  );
+});
+
 test("web listen resolves only after the SSE instance handshake and cleans up on unlisten", async () => {
   const transport = await freshTransport();
   const { FakeEventSource, sources } = fakeEventSource();

@@ -25,6 +25,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 mod canonical;
 mod settings;
@@ -34,6 +35,7 @@ mod sync;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use canonical::write_new_canonical;
 pub use canonical::{
     delete_canonical, load_agent_for_edit, load_canonical, rename_canonical, save_canonical,
 };
@@ -44,18 +46,36 @@ pub use canonical::{
 // infer a checkout; the helper is used only to suggest a starting
 // point in the editor buffer.
 pub use settings::{
-    canonical_dir_from, find_checkout_root_from, load_settings, save_settings, settings_file_path,
-    validate_checkout_path, Settings,
+    canonical_dir_from, default_skill_destination, detect_destination_suggestions,
+    directory_state, ensure_destination_registered, ensure_skill_destination_registered,
+    find_checkout_root_from, load_destination_records, load_destinations,
+    load_skill_destination_records, load_skill_destinations, load_settings,
+    register_destination, register_skill_destination, save_destinations,
+    save_skill_destinations, save_settings, settings_file_path, unregister_destination,
+    unregister_destination_if_matches, unregister_skill_destination,
+    unregister_skill_destination_if_matches, update_destination, update_skill_destination,
+    validate_checkout_path, validate_destination, validate_destinations,
+    validate_skill_destination, validate_skill_destination_with_agents,
+    validate_skill_destinations, validate_skill_destinations_with_agents, Destination,
+    DestinationSuggestion, DirectoryState, Settings, SkillDestination,
+    DEFAULT_SKILL_DESTINATION_NAME,
 };
 #[allow(unused_imports)]
 pub use skills::{
-    apply as apply_skills, apply_controlled as apply_skills_controlled, plan as plan_skills,
-    OwnedSkill, SkillAction, SkillOutcome, SkillPlanItem,
+    apply as apply_skills, apply_configured as apply_skills_configured,
+    apply_configured_controlled as apply_skills_configured_controlled,
+    apply_controlled as apply_skills_controlled,
+    apply_skill_removals_controlled, plan as plan_skills,
+    plan_all_destinations, plan_for_destination, plan_for_destination_skill,
+    plan_for_skill, OwnedSkill, SkillAction, SkillDestinationOutcome, SkillOutcome,
+    SkillPlanItem, SkillRemovalSelection,
 };
 #[allow(unused_imports)]
 pub use sync::{
-    apply_safe, apply_safe_controlled, compute_plan, force_install, plan_for, ApplyOutcome,
-    SyncItem, SyncStatus, SyncTarget,
+    apply_conflict_resolutions_controlled, apply_removals_controlled, apply_safe,
+    apply_safe_controlled, apply_safe_controlled_scoped, compare_for_destination, compute_plan,
+    force_install, plan_for, plan_for_agent, ApplyOutcome, ConflictSelection, RemovalSelection,
+    SyncComparison, SyncItem, SyncStatus,
 };
 
 /// Validate the configured canonical source before any read, write,
@@ -90,9 +110,10 @@ pub(in crate::store) fn require_canonical_source(paths: &Paths) -> Result<()> {
 ///
 /// `agenthd_root` is always `$HOME/.agenthd` regardless of
 /// `XDG_CONFIG_HOME`, because agenthd-owned state lives outside the
-/// XDG config tree. The OpenCode target directory, however, still
-/// honors `XDG_CONFIG_HOME` with the usual `$HOME/.config` fallback
-/// because OpenCode itself uses that location.
+/// XDG config tree. The OpenCode skills root still honors
+/// `XDG_CONFIG_HOME` with the usual `$HOME/.config` fallback because
+/// OpenCode itself uses that location; active agent destinations are
+/// the user-registered list persisted in `Settings::destinations`.
 ///
 /// `canonical_dir` is the directory the rest of the application
 /// treats as the source of truth for agent definitions. It is
@@ -106,12 +127,15 @@ pub struct Paths {
     pub agenthd_root: PathBuf,
     pub canonical_dir: PathBuf,
     pub state_file: PathBuf,
+    /// Historical fixed OpenCode agents directory path. Retained for
+    /// backward-compatible path resolution/diagnostics; it is not
+    /// auto-created, synced, or used to authorize legacy ownership.
     pub target_dir: PathBuf,
+    /// Historical fixed Pi agents directory path, retained for
+    /// backward-compatible path resolution/diagnostics.
     pub pi_target_dir: PathBuf,
-    /// Parent of the OpenCode global skills directory. Sibling of
-    /// `target_dir`
-    /// (`<xdg|home>/.config/opencode/agents` ->
-    /// `<xdg|home>/.config/opencode/skills`) so the no-replace
+    /// Parent of the OpenCode global skills directory
+    /// (`<xdg|home>/.config/opencode/skills`) so the no-replace
     /// publish primitive stays on the same filesystem volume.
     pub skills_dir: PathBuf,
     /// Per-machine settings (currently: the configured checkout
@@ -186,10 +210,6 @@ impl Paths {
     pub fn ensure_dirs(&self) -> Result<()> {
         fs::create_dir_all(&self.agenthd_root)
             .with_context(|| format!("create {}", self.agenthd_root.display()))?;
-        fs::create_dir_all(&self.target_dir)
-            .with_context(|| format!("create {}", self.target_dir.display()))?;
-        fs::create_dir_all(&self.pi_target_dir)
-            .with_context(|| format!("create {}", self.pi_target_dir.display()))?;
         fs::create_dir_all(&self.skills_dir)
             .with_context(|| format!("create {}", self.skills_dir.display()))?;
         Ok(())
@@ -199,10 +219,20 @@ impl Paths {
 /// On-disk ownership manifest.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
+    /// Legacy unbound fixed-target ownership history. These records
+    /// carry no directory binding, so they are never used to authorize
+    /// ownership and are preserved verbatim on disk for compatibility.
     #[serde(default)]
     pub installed: BTreeMap<String, String>,
+    /// Legacy unbound Pi-target ownership history; inert and preserved
+    /// like `installed`.
     #[serde(default)]
     pub pi_installed: BTreeMap<String, String>,
+    /// Per-directory ownership keyed by normalized destination
+    /// directory path. Values map canonical agent filename ->
+    /// installed content hash.
+    #[serde(default)]
+    pub installed_by_destination: BTreeMap<String, BTreeMap<String, String>>,
     /// Per-skill ownership for the configured-checkout `skills/`
     /// directory into `Paths.skills_dir`. Keyed by skill directory
     /// name (== `SKILL.md` `name:` value by construction). The
@@ -217,27 +247,197 @@ pub struct State {
     /// save rebuilds the JSON without losing existing entries.
     #[serde(default)]
     pub installed_skills: BTreeMap<String, skills::OwnedSkill>,
+    /// Per-skills-destination ownership keyed by normalized destination
+    /// directory path. The built-in OpenCode path keeps using the
+    /// legacy `installed_skills` map (path-bound by comparing against
+    /// `Paths.skills_dir`), so existing history remains valid and older
+    /// state files require no migration. Custom destinations never
+    /// read or mutate `installed_skills`.
+    #[serde(default)]
+    pub installed_skills_by_destination: BTreeMap<String, BTreeMap<String, skills::OwnedSkill>>,
+}
+
+fn skill_ownership_key(path: &Path) -> String {
+    // Stable lexical identity: remove `.`/redundant separators but do
+    // NOT canonicalize through the filesystem. Resolving symlinks here
+    // would let a symlink-redirected legacy OpenCode path alias another
+    // destination and inherit `installed_skills`, and would change a
+    // destination's map key whenever a symlink ancestor appeared later.
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => normalized.push(component.as_os_str()),
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                normalized.push(component.as_os_str())
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        path.to_string_lossy().into_owned()
+    } else {
+        normalized.to_string_lossy().into_owned()
+    }
 }
 
 impl State {
-    /// Per-target owned hash map. Exposed to the `sync` submodule so
-    /// the planner can read both `installed` and `pi_installed`
-    /// uniformly.
-    pub(in crate::store) fn installed(&self, target: SyncTarget) -> &BTreeMap<String, String> {
-        match target {
-            SyncTarget::OpenCode => &self.installed,
-            SyncTarget::Pi => &self.pi_installed,
+    /// Owned filename->hash map for one destination directory from
+    /// the bound per-directory map. Legacy `installed`/`pi_installed`
+    /// fields have no directory binding and are therefore never used
+    /// to authorize ownership; they remain inert and preserved on
+    /// disk for backward-compatible state files.
+    pub fn installed_for_destination(
+        &self,
+        _paths: &Paths,
+        destination_path: &Path,
+    ) -> BTreeMap<String, String> {
+        let key = settings::normalize_absolute_path(destination_path)
+            .to_string_lossy()
+            .into_owned();
+        self.installed_by_destination
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(in crate::store) fn owned_hash(
+        &self,
+        paths: &Paths,
+        destination_path: &Path,
+        filename: &str,
+    ) -> Option<String> {
+        self.installed_for_destination(paths, destination_path)
+            .get(filename)
+            .cloned()
+    }
+
+    pub(in crate::store) fn record_owned(
+        &mut self,
+        _paths: &Paths,
+        destination_path: &Path,
+        filename: &str,
+        hash: &str,
+    ) {
+        let key = settings::normalize_absolute_path(destination_path)
+            .to_string_lossy()
+            .into_owned();
+        self.installed_by_destination
+            .entry(key)
+            .or_default()
+            .insert(filename.to_string(), hash.to_string());
+    }
+
+    pub(in crate::store) fn remove_owned(
+        &mut self,
+        _paths: &Paths,
+        destination_path: &Path,
+        filename: &str,
+    ) {
+        let key = settings::normalize_absolute_path(destination_path)
+            .to_string_lossy()
+            .into_owned();
+        if let Some(current) = self.installed_by_destination.get_mut(&key) {
+            current.remove(filename);
+            if current.is_empty() {
+                self.installed_by_destination.remove(&key);
+            }
         }
     }
 
-    /// Mutable counterpart of `installed`; exposed to `sync` only.
-    pub(in crate::store) fn installed_mut(
+    pub(in crate::store) fn retain_owned<F>(
         &mut self,
-        target: SyncTarget,
-    ) -> &mut BTreeMap<String, String> {
-        match target {
-            SyncTarget::OpenCode => &mut self.installed,
-            SyncTarget::Pi => &mut self.pi_installed,
+        _paths: &Paths,
+        destination_path: &Path,
+        mut keep: F,
+    ) where
+        F: FnMut(&String, &String) -> bool,
+    {
+        let key = settings::normalize_absolute_path(destination_path)
+            .to_string_lossy()
+            .into_owned();
+        let mut remove_key = false;
+        if let Some(current) = self.installed_by_destination.get_mut(&key) {
+            current.retain(|name, hash| keep(name, hash));
+            remove_key = current.is_empty();
+        }
+        if remove_key {
+            self.installed_by_destination.remove(&key);
+        }
+    }
+
+    /// Owned skill map for one skills destination directory. The
+    /// built-in OpenCode path resolves to the legacy `installed_skills`
+    /// history; any other path reads only its bound per-destination
+    /// map. Ownership is keyed by stable lexical absolute path, never by
+    /// destination name or resolved symlink target, so renaming/editing
+    /// a destination or a symlink redirect cannot transfer ownership.
+    pub fn installed_skills_for_destination(
+        &self,
+        paths: &Paths,
+        destination_path: &Path,
+    ) -> BTreeMap<String, skills::OwnedSkill> {
+        if skill_ownership_key(destination_path) == skill_ownership_key(&paths.skills_dir) {
+            self.installed_skills.clone()
+        } else {
+            self.installed_skills_by_destination
+                .get(&skill_ownership_key(destination_path))
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
+
+    pub(in crate::store) fn owned_skill(
+        &self,
+        paths: &Paths,
+        destination_path: &Path,
+        name: &str,
+    ) -> Option<skills::OwnedSkill> {
+        if skill_ownership_key(destination_path) == skill_ownership_key(&paths.skills_dir) {
+            self.installed_skills.get(name).cloned()
+        } else {
+            self.installed_skills_by_destination
+                .get(&skill_ownership_key(destination_path))
+                .and_then(|owned| owned.get(name))
+                .cloned()
+        }
+    }
+
+    pub(in crate::store) fn record_owned_skill(
+        &mut self,
+        paths: &Paths,
+        destination_path: &Path,
+        name: &str,
+        owned: skills::OwnedSkill,
+    ) {
+        if skill_ownership_key(destination_path) == skill_ownership_key(&paths.skills_dir) {
+            self.installed_skills.insert(name.to_string(), owned);
+        } else {
+            self.installed_skills_by_destination
+                .entry(skill_ownership_key(destination_path))
+                .or_default()
+                .insert(name.to_string(), owned);
+        }
+    }
+
+    pub(in crate::store) fn remove_owned_skill(
+        &mut self,
+        paths: &Paths,
+        destination_path: &Path,
+        name: &str,
+    ) {
+        if skill_ownership_key(destination_path) == skill_ownership_key(&paths.skills_dir) {
+            self.installed_skills.remove(name);
+        } else {
+            let key = skill_ownership_key(destination_path);
+            let mut remove_key = false;
+            if let Some(owned) = self.installed_skills_by_destination.get_mut(&key) {
+                owned.remove(name);
+                remove_key = owned.is_empty();
+            }
+            if remove_key {
+                self.installed_skills_by_destination.remove(&key);
+            }
         }
     }
 
@@ -271,7 +471,7 @@ pub fn hash_file(path: &Path) -> Result<Option<String>> {
 
 /// Lowercase-hex SHA-256 of an in-memory byte slice. Shared with the
 /// `sync` submodule so the planner and installer hash identically.
-pub(in crate::store) fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     let digest = hasher.finalize();
@@ -312,7 +512,7 @@ pub fn write_target(target: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn unique_temp(parent: &Path) -> PathBuf {
+pub(in crate::store) fn unique_temp(parent: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let pid = process::id();
     for _ in 0..1000 {
@@ -337,7 +537,27 @@ fn rand_suffix() -> u64 {
     hasher.finish()
 }
 
-pub(in crate::store) fn write_state(path: &Path, state: &State) -> Result<()> {
+/// Process-local serialization point for `state.json` mutations.
+/// `write_state` takes it for every standalone write; callers that
+/// need to revalidate the persisted manifest and write a mutation as
+/// one critical section take it via `lock_state_manifest` and call
+/// `write_state_locked` while holding the guard. Limits: this is an
+/// in-process `Mutex` only; it does not exclude another agenthd
+/// process writing the same state file.
+static STATE_MANIFEST_LOCK: Mutex<()> = Mutex::new(());
+
+pub(in crate::store) fn lock_state_manifest() -> std::sync::MutexGuard<'static, ()> {
+    STATE_MANIFEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(in crate::store) fn write_state_locked(path: &Path, state: &State) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(state)?;
     write_target(path, &bytes)
+}
+
+pub(in crate::store) fn write_state(path: &Path, state: &State) -> Result<()> {
+    let _guard = lock_state_manifest();
+    write_state_locked(path, state)
 }

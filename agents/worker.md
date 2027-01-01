@@ -1,8 +1,8 @@
 ---
 description: "Single-writer implementation agent; direct for small tasks, plan-aware for approved units."
 mode: subagent
-model: "minimax/DeepSeek-Flash"
-fallbackModels: ["openrouter/deepseek/deepseek-v4.1-flash-1214#high"]
+model: "openrouter/deepseek/deepseek-v4.1-flash-1214#high"
+fallbackModels: ["minimax/DeepSeek-Flash"]
 permission:
   bash: allow
   doom_loop: deny

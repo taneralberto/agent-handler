@@ -22,16 +22,21 @@
 //! - `load_new_agent_for_edit` → root default material + new context (read-only).
 //! - `delete_agent_edit` → guarded canonical-only deletion with captured hash.
 //!
-//! The editor supports canonical-only create, edit, rename and delete.
-//! Rename preserves the root workflow's non-atomic partial failures,
-//! without compensating rollback. `load_agent_for_edit` captures the
-//! on-disk SHA-256 of the bytes the parser consumed and hands
-//! it back to the frontend as `prior_hash`; `save_agent_edit`
-//! re-validates the persisted checkout, the file's existence,
-//! and the captured context before delegating to
-//! `workflows::save_agent` so an external writer that slipped
-//! in between open and save still surfaces the standard
-//! "changed on disk" error.
+//! The editor supports canonical-only create, edit, rename and delete
+//! over the canonical `agents/` base. Agent profiles are retired; legacy
+//! `activeProfile` settings and `profiles/` files are left untouched and
+//! ignored, and obsolete clients that send a custom profile context are
+//! rejected before writing so profile-selected values cannot contaminate
+//! the canonical base. Rename is validate-then-commit: material, source
+//! hash, and destination collision are validated before any write.
+//! Name-only renames preserve canonical bytes verbatim, and any failure
+//! rolls back the new file without losing the original.
+//! `load_agent_for_edit` captures the on-disk SHA-256 of the bytes the
+//! parser consumed and hands it back to the frontend as `prior_hash`;
+//! `save_agent_edit` re-validates the persisted checkout, the file's
+//! existence, and the captured context before delegating to
+//! `workflows::save_agent` so an external writer that slipped in between
+//! open and save still surfaces the standard "changed on disk" error.
 //!
 //! The helpers take `&Paths` so tests can build them from a
 //! `tempfile::TempDir` without mutating `HOME` /
@@ -52,11 +57,13 @@
 //!   forwarded to the frontend unchanged so the TUI's error
 //!   strings stay canonical.
 //! - **Read-only list projection stays narrow.** `AgentSummary`
-//!   has exactly four fields; the existing test pins the JSON
-//!   payload carries only those. The editor DTO `AgentEditDto`
-//!   is a separate type that carries every editable field
-//!   (description, mode, model, prompt, permissions); the list
-//!   summary never widens.
+//!   carries only canonical base list metadata (`model` and
+//!   `fallback_models`, preserving `#variant` selectors and the
+//!   ordered fallback list); the tests pin the JSON payload. The
+//!   editor DTO `AgentEditDto` is a separate type that carries
+//!   every editable field (description, mode, model, fallbacks,
+//!   prompt, permissions); the list summary never exposes prompt
+//!   or permissions.
 //! - **No `ensure_dirs`, no canonical/target/skills writes
 //!   beyond what the workflow owns.** `apply_checkout` writes
 //!   `settings.json` only (via `save_settings` →
@@ -70,7 +77,20 @@
 //!   reaches into CLI args.
 
 use agenthd::agent::Mode as AgentMode;
-use agenthd::store::Paths;
+use agenthd::store::{
+    default_skill_destination, detect_destination_suggestions, directory_state,
+    load_destination_records, load_destinations, load_settings, load_skill_destination_records,
+    load_skill_destinations, plan_for_destination as plan_skill_for_destination,
+    plan_for_destination_skill as plan_skill_for_destination_skill,
+    register_destination as register_destination_in_store,
+    register_skill_destination as register_skill_destination_in_store,
+    unregister_destination_if_matches as unregister_destination_if_matches_in_store,
+    unregister_skill_destination_if_matches as unregister_skill_destination_if_matches_in_store,
+    update_destination as update_destination_in_store,
+    update_skill_destination as update_skill_destination_in_store, validate_destination,
+    validate_skill_destination_with_agents, Destination, DestinationSuggestion, DirectoryState,
+    Paths, Settings, SkillDestination,
+};
 use agenthd::workflows::{
     apply_checkout as apply_checkout_workflow, list_canonical_agents, read_checkout, save_agent,
     CheckoutStatus,
@@ -86,16 +106,17 @@ use std::sync::Arc;
 /// helpers; the registry owns all of the bookkeeping.
 pub mod jobs;
 
+#[cfg(not(feature = "desktop"))]
+use jobs::OperationRequest;
 #[cfg(feature = "desktop")]
 use jobs::{
     cancel_operation as registry_cancel, current_operation as registry_current,
-    guarded_short as registry_guarded_short, operation_status as registry_status,
-    permission_keys as registry_permission_keys, production_emit_fn as registry_emit_fn,
-    start_operation as registry_start, tool_catalog_status as registry_tool_status, CurrentView,
-    LongOutcome, OperationError, OperationRegistry, OperationRequest,
+    guarded_short as registry_guarded_short, guarded_short_result as registry_guarded_short_result,
+    operation_status as registry_status, permission_keys as registry_permission_keys,
+    production_emit_fn as registry_emit_fn, start_operation as registry_start,
+    tool_catalog_status as registry_tool_status, CurrentView, LongOutcome, OperationError,
+    OperationRegistry, OperationRequest,
 };
-#[cfg(not(feature = "desktop"))]
-use jobs::OperationRequest;
 
 /// Web (Axum + SSE) server for the same command surface. Only
 /// compiled with `--features web`; the desktop build is
@@ -109,13 +130,19 @@ pub mod web;
 pub struct OperationPlan {
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<jobs::SyncAgentTarget>,
+    pub destination: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_path: Option<String>,
     pub checkout_path: String,
     pub rows: Vec<PlanRow>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PlanRow {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_path: Option<String>,
     pub name: String,
     pub status: String,
     pub source_path: String,
@@ -126,10 +153,78 @@ pub struct PlanRow {
     pub reason: Option<String>,
 }
 
+/// On-demand readable comparison of the rendered source for one agent
+/// against its destination file. Only files that already belong to the
+/// registered destination's sync plan can be compared.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncDiffResponse {
+    pub destination: String,
+    pub destination_path: String,
+    pub filename: String,
+    pub status: String,
+    pub source_hash: Option<String>,
+    pub target_hash: Option<String>,
+    pub source_text: Option<String>,
+    pub target_text: Option<String>,
+    pub diff: String,
+}
+
 pub fn require_plan_request(request: &OperationRequest) -> Result<(), String> {
     match request {
-        OperationRequest::SyncAgents { .. } | OperationRequest::InstallSkills => Ok(()),
+        OperationRequest::SyncAgents { .. } | OperationRequest::InstallSkills { .. } => Ok(()),
         _ => Err("read-only plans support only sync_agents and install_skills".into()),
+    }
+}
+
+/// Resolve the exact skills destination a GUI skills request is bound to.
+/// New requests carry both `destination` and `destination_path` and must
+/// match a currently registered skills destination by name and exact
+/// persisted path. Legacy requests omit both fields and are accepted only
+/// when the OpenCode destination is explicitly registered with its exact
+/// default name and path; a missing, removed, or reassigned default is
+/// refused rather than inferred or redirected.
+pub(crate) fn resolve_skill_install_destination(
+    paths: &Paths,
+    destination: Option<&str>,
+    destination_path: Option<&str>,
+) -> Result<SkillDestination, String> {
+    match (destination, destination_path) {
+        (Some(name), Some(expected_path)) => {
+            let destinations = load_skill_destinations(paths)
+                .map_err(|e| format!("read skill destinations: {e}"))?;
+            let bound = destinations
+                .into_iter()
+                .find(|entry| entry.name == name)
+                .ok_or_else(|| {
+                    format!(
+                        "skill destination `{name}` is not registered; configure it in Settings before installing"
+                    )
+                })?;
+            if expected_path.trim().is_empty() || bound.path.as_str() != expected_path {
+                return Err(format!(
+                    "skill destination `{name}` path changed from `{expected_path}` to `{}`; refresh skill destinations before installing",
+                    bound.path
+                ));
+            }
+            Ok(bound)
+        }
+        (None, None) => {
+            let destinations = load_skill_destinations(paths)
+                .map_err(|e| format!("read skill destinations: {e}"))?;
+            let default = default_skill_destination(paths);
+            destinations
+                .into_iter()
+                .find(|entry| entry.name == default.name && entry.path == default.path)
+                .ok_or_else(|| {
+                    format!(
+                        "skill destination `{}` at `{}` is not currently registered; refresh skill destinations or select a registered destination",
+                        default.name, default.path
+                    )
+                })
+        }
+        _ => Err(
+            "install_skills requires both destination and destination_path, or neither".to_string(),
+        ),
     }
 }
 
@@ -154,12 +249,47 @@ pub fn compose_operation_plan(
         .with_settings(&agenthd::store::Settings::new(checkout_path.clone()))
         .map_err(|e| format!("resolve configured checkout: {e}"))?;
     let state = agenthd::store::State::load(&scoped.state_file).map_err(|e| e.to_string())?;
-    let (kind, target, rows) = match request {
-        OperationRequest::SyncAgents { target } => {
-            let rows = agenthd::store::plan_for(&scoped, &state, target.as_lib_target())
-                .map_err(|e| e.to_string())?
+    let (kind, destination, destination_path, rows) = match request {
+        OperationRequest::SyncAgents {
+            destination,
+            destination_path,
+            agent,
+        } => {
+            let destinations = load_destinations(&scoped).map_err(|e| e.to_string())?;
+            let bound = destinations
+                .into_iter()
+                .find(|entry| entry.name == destination)
+                .ok_or_else(|| {
+                    format!(
+                        "destination `{destination}` is not registered; configure it in Settings before planning"
+                    )
+                })?;
+            if destination_path.trim().is_empty()
+                || bound.path.as_str() != destination_path.as_str()
+            {
+                return Err(format!(
+                    "destination `{destination}` path changed from `{destination_path}` to `{}`; refresh destinations before planning",
+                    bound.path
+                ));
+            }
+            let bound_name = bound.name.clone();
+            let bound_path = bound.path.clone();
+            let items = match agent {
+                Some(filename) => {
+                    agenthd::store::plan_for_agent(&scoped, &state, &bound, &filename)
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                }
+                None => {
+                    agenthd::store::plan_for(&scoped, &state, &bound).map_err(|e| e.to_string())?
+                }
+            };
+            let rows = items
                 .into_iter()
                 .map(|item| PlanRow {
+                    destination: None,
+                    destination_path: None,
                     reason: Some(item.reason()),
                     name: item.filename,
                     status: item.status.label().into(),
@@ -170,13 +300,35 @@ pub fn compose_operation_plan(
                     owned_hash: item.last_installed_hash,
                 })
                 .collect();
-            ("sync_agents", Some(target), rows)
+            ("sync_agents", Some(bound_name), None, rows)
         }
-        OperationRequest::InstallSkills => {
-            let rows = agenthd::store::plan_skills(&scoped, &state)
-                .map_err(|e| e.to_string())?
+        OperationRequest::InstallSkills {
+            destination,
+            destination_path,
+            skill,
+        } => {
+            let bound = resolve_skill_install_destination(
+                &scoped,
+                destination.as_deref(),
+                destination_path.as_deref(),
+            )?;
+            let bound_name = bound.name.clone();
+            let bound_path = bound.path.clone();
+            let items = match skill {
+                Some(name) => {
+                    vec![
+                        plan_skill_for_destination_skill(&scoped, &state, &bound, &name)
+                            .map_err(|e| e.to_string())?,
+                    ]
+                }
+                None => plan_skill_for_destination(&scoped, &state, &bound)
+                    .map_err(|e| e.to_string())?,
+            };
+            let rows = items
                 .into_iter()
                 .map(|item| PlanRow {
+                    destination: Some(bound_name.clone()),
+                    destination_path: Some(bound_path.clone()),
                     name: item.name,
                     status: item.action.label().into(),
                     source_path: item.source_path.to_string_lossy().into_owned(),
@@ -187,15 +339,71 @@ pub fn compose_operation_plan(
                     reason: None,
                 })
                 .collect();
-            ("install_skills", None, rows)
+            ("install_skills", Some(bound_name), Some(bound_path), rows)
         }
         _ => unreachable!("request validated before reading paths"),
     };
     Ok(OperationPlan {
         kind: kind.into(),
-        target,
+        destination,
+        destination_path,
         checkout_path,
         rows,
+    })
+}
+
+/// Compare one plain `.md` file that belongs to the current sync plan
+/// of an exact registered destination. Read-only; only that agent's
+/// rendered canonical source and destination target are read.
+pub fn compose_sync_diff(
+    paths: &Paths,
+    destination: &str,
+    destination_path: &str,
+    filename: &str,
+) -> Result<SyncDiffResponse, String> {
+    let ready =
+        match read_checkout(&paths.settings_file).map_err(|e| format!("read settings: {e}"))? {
+            CheckoutStatus::Ready(path) => path,
+            other => {
+                return Err(format!(
+                    "cannot compare: configured checkout is {} (configure a checkout first)",
+                    checkout_status_label(&other)
+                ))
+            }
+        };
+    let checkout_path = ready.to_string_lossy().into_owned();
+    let scoped = paths
+        .clone()
+        .with_settings(&Settings::new(checkout_path))
+        .map_err(|e| format!("resolve configured checkout: {e}"))?;
+    let state = agenthd::store::State::load(&scoped.state_file).map_err(|e| e.to_string())?;
+    let destinations = load_destinations(&scoped).map_err(|e| e.to_string())?;
+    let bound = destinations
+        .into_iter()
+        .find(|entry| entry.name == destination)
+        .ok_or_else(|| {
+            format!(
+                "destination `{destination}` is not registered; configure it in Settings before comparing"
+            )
+        })?;
+    if destination_path.trim().is_empty() || bound.path.as_str() != destination_path {
+        return Err(format!(
+            "destination `{destination}` path changed from `{destination_path}` to `{}`; refresh destinations before comparing",
+            bound.path
+        ));
+    }
+    let comparison = agenthd::store::compare_for_destination(&scoped, &state, &bound, filename)
+        .map_err(|e| e.to_string())?;
+    Ok(SyncDiffResponse {
+        destination: bound.name,
+        destination_path: bound.path,
+        filename: comparison.filename,
+        status: comparison.status.label().into(),
+        source_hash: comparison.source_hash,
+        target_hash: comparison.target_hash,
+        source_text: comparison.source_text,
+        target_text: comparison.target_text,
+        diff: comparison.diff,
     })
 }
 
@@ -206,6 +414,17 @@ fn operation_plan(request: OperationRequest) -> Result<OperationPlan, String> {
     require_plan_request(&request)?;
     let paths = Paths::from_env().map_err(|e| e.to_string())?;
     compose_operation_plan(&paths, request)
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+fn sync_diff(
+    destination: String,
+    destination_path: String,
+    filename: String,
+) -> Result<SyncDiffResponse, String> {
+    let paths = Paths::from_env().map_err(|e| e.to_string())?;
+    compose_sync_diff(&paths, &destination, &destination_path, &filename)
 }
 
 /// Wire-friendly status returned to the frontend for the
@@ -229,7 +448,10 @@ pub enum SettingsStatus {
 pub struct AgentSummary {
     pub name: String,
     pub mode: String,
+    /// Canonical model selector, including any `#variant` suffix.
     pub model: Option<String>,
+    /// Canonical ordered fallback selectors (variants preserved).
+    pub fallback_models: Vec<String>,
     pub description: String,
 }
 
@@ -240,9 +462,90 @@ pub struct AgentsList {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DestinationView {
+    pub name: String,
+    pub path: String,
+    pub directory_state: DirectoryState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validation_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SkillDestinationView {
+    pub name: String,
+    pub path: String,
+    pub directory_state: DirectoryState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validation_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SettingsResponse {
     pub settings_file: String,
     pub status: SettingsStatus,
+    #[serde(default)]
+    pub destinations: Vec<DestinationView>,
+    #[serde(default)]
+    pub skill_destinations: Vec<SkillDestinationView>,
+    #[serde(default)]
+    pub checkout_directory: Option<DirectoryState>,
+    #[serde(default)]
+    pub suggestions: Vec<DestinationSuggestion>,
+}
+
+fn destination_views(paths: &Paths, destinations: &[Destination]) -> Vec<DestinationView> {
+    destinations
+        .iter()
+        .map(|destination| DestinationView {
+            name: destination.name.clone(),
+            path: destination.path.clone(),
+            directory_state: directory_state(&destination.path_buf()),
+            validation_error: validate_destination(paths, destination)
+                .err()
+                .map(|error| error.to_string()),
+        })
+        .collect()
+}
+
+fn skill_destination_views(
+    paths: &Paths,
+    destinations: &[SkillDestination],
+) -> Vec<SkillDestinationView> {
+    let individual_errors: Vec<Option<String>> = destinations
+        .iter()
+        .map(|destination| {
+            validate_skill_destination_with_agents(paths, destination)
+                .err()
+                .map(|error| error.to_string())
+        })
+        .collect();
+    let list_error = if individual_errors.iter().all(Option::is_none) {
+        load_skill_destinations(paths)
+            .err()
+            .map(|error| error.to_string())
+    } else {
+        None
+    };
+    destinations
+        .iter()
+        .zip(individual_errors)
+        .map(|(destination, individual_error)| SkillDestinationView {
+            name: destination.name.clone(),
+            path: destination.path.clone(),
+            directory_state: directory_state(&destination.path_buf()),
+            validation_error: individual_error.or_else(|| list_error.clone()),
+        })
+        .collect()
+}
+
+fn suggestion_already_registered(
+    destination: &DestinationSuggestion,
+    registered: &[Destination],
+) -> bool {
+    let suggestion_key = Destination::new("", &destination.path).normalized_path();
+    registered
+        .iter()
+        .any(|current| current.normalized_path() == suggestion_key)
 }
 
 /// Composition helper: classify the configured checkout
@@ -251,6 +554,26 @@ pub struct SettingsResponse {
 /// wire-friendly `SettingsResponse` directly — the command
 /// just forwards it.
 pub fn compose_settings_status(paths: &Paths) -> SettingsResponse {
+    compose_settings_status_with_codex_home(paths, None)
+}
+
+/// Same read-only Settings projection with an explicit optional
+/// `CODEX_HOME` override so commands can honor the environment without
+/// making the isolated composition helper depend on process env.
+pub fn compose_settings_status_with_codex_home(
+    paths: &Paths,
+    codex_home: Option<&std::path::Path>,
+) -> SettingsResponse {
+    compose_settings_status_with_environment(paths, codex_home, None)
+}
+
+/// Same projection with explicit optional `CODEX_HOME` and `PATH`
+/// inputs used only for read-only local installation suggestions.
+pub fn compose_settings_status_with_environment(
+    paths: &Paths,
+    codex_home: Option<&std::path::Path>,
+    path_env: Option<&str>,
+) -> SettingsResponse {
     let settings_file = paths.settings_file.to_string_lossy().into_owned();
     let status = match read_checkout(&paths.settings_file) {
         Ok(CheckoutStatus::Empty) => SettingsStatus::Empty,
@@ -265,9 +588,47 @@ pub fn compose_settings_status(paths: &Paths) -> SettingsResponse {
             message: format!("read settings: {e}"),
         },
     };
+    let checkout_directory = match &status {
+        SettingsStatus::Ready { checkout_path } => {
+            Some(directory_state(std::path::Path::new(checkout_path)))
+        }
+        SettingsStatus::Stale { raw_path, .. } => {
+            Some(directory_state(std::path::Path::new(raw_path)))
+        }
+        SettingsStatus::Empty | SettingsStatus::Error { .. } => None,
+    };
+    let mut validation_paths = paths.clone();
+    let mut raw_skill_destinations = Vec::new();
+    let raw_destinations = match &status {
+        SettingsStatus::Ready { checkout_path } => {
+            let scoped_settings = Settings::new(checkout_path.clone());
+            match paths.clone().with_settings(&scoped_settings) {
+                Ok(scoped) => {
+                    // Raw settings records: invalid entries stay visible
+                    // in Settings so the user can repair or remove them
+                    // without relaxing operational validation.
+                    let records = load_destination_records(&scoped).unwrap_or_default();
+                    raw_skill_destinations =
+                        load_skill_destination_records(&scoped).unwrap_or_default();
+                    validation_paths = scoped;
+                    records
+                }
+                Err(_) => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
+    let suggestions = detect_destination_suggestions(paths, codex_home, path_env)
+        .into_iter()
+        .filter(|suggestion| !suggestion_already_registered(suggestion, &raw_destinations))
+        .collect();
     SettingsResponse {
         settings_file,
         status,
+        destinations: destination_views(&validation_paths, &raw_destinations),
+        skill_destinations: skill_destination_views(&validation_paths, &raw_skill_destinations),
+        checkout_directory,
+        suggestions,
     }
 }
 
@@ -278,8 +639,8 @@ pub fn compose_settings_status(paths: &Paths) -> SettingsResponse {
 /// the agenthd default (pre-`with_settings`) or already
 /// re-pointed at the configured checkout.
 pub fn compose_agents_list(paths: &Paths) -> AgentsList {
-    let checkout_path = match read_checkout(&paths.settings_file) {
-        Ok(CheckoutStatus::Ready(path)) => path,
+    match read_checkout(&paths.settings_file) {
+        Ok(CheckoutStatus::Ready(_)) => {}
         Ok(CheckoutStatus::Empty) => {
             return AgentsList {
                 agents: vec![],
@@ -305,10 +666,28 @@ pub fn compose_agents_list(paths: &Paths) -> AgentsList {
                 error: Some(format!("read settings: {e}")),
             };
         }
-    };
+    }
 
-    let settings = agenthd::store::Settings::new(checkout_path.to_string_lossy().into_owned());
-    let paths = match paths.clone().with_settings(&settings) {
+    let loaded_settings = match load_settings(&paths.settings_file) {
+        Ok(Some(settings)) => settings,
+        Ok(None) => {
+            return AgentsList {
+                agents: vec![],
+                error: Some(
+                    "no checkout configured yet (settings.json is empty); \
+                     configure one in the agenthd TUI to see agents here"
+                        .to_string(),
+                ),
+            };
+        }
+        Err(e) => {
+            return AgentsList {
+                agents: vec![],
+                error: Some(format!("read settings: {e}")),
+            };
+        }
+    };
+    let paths = match paths.clone().with_settings(&loaded_settings) {
         Ok(p) => p,
         Err(e) => {
             return AgentsList {
@@ -318,15 +697,18 @@ pub fn compose_agents_list(paths: &Paths) -> AgentsList {
         }
     };
 
-    match list_canonical_agents(&paths) {
-        Ok(agents) => AgentsList {
-            agents: agents.into_iter().map(project_agent).collect(),
-            error: None,
-        },
-        Err(e) => AgentsList {
-            agents: vec![],
-            error: Some(e.to_string()),
-        },
+    let canonical = match list_canonical_agents(&paths) {
+        Ok(agents) => agents,
+        Err(e) => {
+            return AgentsList {
+                agents: vec![],
+                error: Some(e.to_string()),
+            };
+        }
+    };
+    AgentsList {
+        agents: canonical.into_iter().map(|agent| project_agent(&agent)).collect(),
+        error: None,
     }
 }
 
@@ -348,6 +730,414 @@ pub fn compose_apply_checkout(paths: &Paths, input: &str) -> Result<String, Stri
         Ok(path) => Ok(path.to_string_lossy().into_owned()),
         Err(err) => Err(err.message()),
     }
+}
+
+/// List configured named destinations for the ready checkout,
+/// including invalid persisted records so Settings can show and
+/// repair them. Operational readers keep using validated loading.
+pub fn compose_list_destinations(paths: &Paths) -> Result<Vec<DestinationView>, String> {
+    let scoped = ready_scoped_paths(paths)?;
+    let destinations = load_destination_records(&scoped).map_err(|e| e.to_string())?;
+    Ok(destination_views(&scoped, &destinations))
+}
+
+/// Register a destination by arbitrary name + absolute directory. This
+/// writes settings metadata only; it never creates/deletes destination
+/// files or ownership history.
+pub fn compose_add_destination(
+    paths: &Paths,
+    name: &str,
+    destination_path: &str,
+) -> Result<Vec<DestinationView>, String> {
+    let scoped = ready_scoped_paths(paths)?;
+    register_destination_in_store(
+        &scoped,
+        Destination::new(name.to_string(), destination_path.to_string()),
+    )
+    .map_err(|e| e.to_string())?;
+    let destinations = load_destination_records(&scoped).map_err(|e| e.to_string())?;
+    Ok(destination_views(&scoped, &destinations))
+}
+
+/// Edit an existing destination in place. Files and per-directory
+/// ownership history are never moved, deleted, or transferred.
+pub fn compose_update_destination(
+    paths: &Paths,
+    original_name: &str,
+    original_path: &str,
+    name: &str,
+    destination_path: &str,
+) -> Result<Vec<DestinationView>, String> {
+    let scoped = ready_scoped_paths(paths)?;
+    update_destination_in_store(
+        &scoped,
+        &Destination::new(original_name.to_string(), original_path.to_string()),
+        Destination::new(name.to_string(), destination_path.to_string()),
+    )
+    .map_err(|e| e.to_string())?;
+    let destinations = load_destination_records(&scoped).map_err(|e| e.to_string())?;
+    Ok(destination_views(&scoped, &destinations))
+}
+
+/// Unregister the destination matching both original name and path.
+/// Files and ownership history are intentionally preserved; only
+/// settings metadata changes, and the resulting list is validated.
+pub fn compose_remove_destination(
+    paths: &Paths,
+    name: &str,
+    original_path: &str,
+) -> Result<Vec<DestinationView>, String> {
+    let scoped = ready_scoped_paths(paths)?;
+    unregister_destination_if_matches_in_store(
+        &scoped,
+        &Destination::new(name.to_string(), original_path.to_string()),
+    )
+    .map_err(|e| e.to_string())?;
+    let destinations = load_destination_records(&scoped).map_err(|e| e.to_string())?;
+    Ok(destination_views(&scoped, &destinations))
+}
+
+/// List configured skills destinations for the ready checkout, including
+/// invalid persisted records so Settings can show and repair them. A
+/// missing field or settings file is reported as an empty list; there is
+/// no implicit default.
+pub fn compose_list_skill_destinations(paths: &Paths) -> Result<Vec<SkillDestinationView>, String> {
+    let scoped = ready_scoped_paths(paths)?;
+    let destinations = load_skill_destination_records(&scoped).map_err(|e| e.to_string())?;
+    Ok(skill_destination_views(&scoped, &destinations))
+}
+
+/// Register a skills destination by arbitrary name + absolute directory.
+/// This writes settings metadata only; it never creates/deletes target
+/// directories, files, or ownership history.
+pub fn compose_add_skill_destination(
+    paths: &Paths,
+    name: &str,
+    destination_path: &str,
+) -> Result<Vec<SkillDestinationView>, String> {
+    let scoped = ready_scoped_paths(paths)?;
+    register_skill_destination_in_store(
+        &scoped,
+        SkillDestination::new(name.to_string(), destination_path.to_string()),
+    )
+    .map_err(|e| e.to_string())?;
+    let destinations = load_skill_destination_records(&scoped).map_err(|e| e.to_string())?;
+    Ok(skill_destination_views(&scoped, &destinations))
+}
+
+/// Edit an existing skills destination in place. Files and per-directory
+/// ownership history are never moved, deleted, or transferred.
+pub fn compose_update_skill_destination(
+    paths: &Paths,
+    original_name: &str,
+    original_path: &str,
+    name: &str,
+    destination_path: &str,
+) -> Result<Vec<SkillDestinationView>, String> {
+    let scoped = ready_scoped_paths(paths)?;
+    update_skill_destination_in_store(
+        &scoped,
+        &SkillDestination::new(original_name.to_string(), original_path.to_string()),
+        SkillDestination::new(name.to_string(), destination_path.to_string()),
+    )
+    .map_err(|e| e.to_string())?;
+    let destinations = load_skill_destination_records(&scoped).map_err(|e| e.to_string())?;
+    Ok(skill_destination_views(&scoped, &destinations))
+}
+
+/// Unregister the skills destination matching both original name and
+/// exact persisted path. Files and ownership history are preserved; only
+/// settings metadata changes, and removing the last destination persists
+/// an explicit empty list so no implicit destination is revived.
+pub fn compose_remove_skill_destination(
+    paths: &Paths,
+    name: &str,
+    original_path: &str,
+) -> Result<Vec<SkillDestinationView>, String> {
+    let scoped = ready_scoped_paths(paths)?;
+    unregister_skill_destination_if_matches_in_store(
+        &scoped,
+        &SkillDestination::new(name.to_string(), original_path.to_string()),
+    )
+    .map_err(|e| e.to_string())?;
+    let destinations = load_skill_destination_records(&scoped).map_err(|e| e.to_string())?;
+    Ok(skill_destination_views(&scoped, &destinations))
+}
+
+/// Native folder dialog implementation used by the shared
+/// `pick_directory` contract below. Linux desktop only for now; the
+/// project ships on Linux, and the frontend keeps manual path entry
+/// as the fallback whenever no native dialog is available.
+const PICK_DIRECTORY_TITLE: &str = "Select destination folder";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeDirectoryDialog {
+    KDialog,
+    Zenity,
+}
+
+impl NativeDirectoryDialog {
+    fn executable(self) -> &'static str {
+        match self {
+            Self::KDialog => "kdialog",
+            Self::Zenity => "zenity",
+        }
+    }
+
+    fn args(self, start_dir: Option<&str>) -> Vec<String> {
+        match self {
+            Self::KDialog => {
+                let mut args = vec![
+                    "--title".to_string(),
+                    PICK_DIRECTORY_TITLE.to_string(),
+                    "--getexistingdirectory".to_string(),
+                ];
+                if let Some(start_dir) = start_dir {
+                    args.push(start_dir.to_string());
+                }
+                args
+            }
+            Self::Zenity => {
+                let mut args = vec![
+                    "--file-selection".to_string(),
+                    "--directory".to_string(),
+                    "--title".to_string(),
+                    PICK_DIRECTORY_TITLE.to_string(),
+                ];
+                if let Some(start_dir) = start_dir {
+                    let prefix = if start_dir.ends_with('/') {
+                        start_dir.to_string()
+                    } else {
+                        format!("{start_dir}/")
+                    };
+                    args.push(format!("--filename={prefix}"));
+                }
+                args
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DialogOutput {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DialogLaunchError {
+    NotFound,
+    Failed(String),
+}
+
+fn dialog_candidates(desktop: Option<&str>) -> [NativeDirectoryDialog; 2] {
+    let kde = desktop
+        .map(|value| value.to_ascii_lowercase().contains("kde"))
+        .unwrap_or(false);
+    if kde {
+        [
+            NativeDirectoryDialog::KDialog,
+            NativeDirectoryDialog::Zenity,
+        ]
+    } else {
+        [
+            NativeDirectoryDialog::Zenity,
+            NativeDirectoryDialog::KDialog,
+        ]
+    }
+}
+
+fn picker_start_dir(start_dir: Option<&str>, home: Option<&str>) -> Option<String> {
+    let usable = |value: &str| {
+        let path = std::path::Path::new(value);
+        path.is_absolute() && path.is_dir()
+    };
+    start_dir
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && usable(value))
+        .or_else(|| {
+            home.map(str::trim)
+                .filter(|value| !value.is_empty() && usable(value))
+        })
+        .map(ToOwned::to_owned)
+}
+
+/// Strip only the single line delimiter the native dialog appends to its
+/// stdout. Any newline that is part of the selected directory name stays
+/// intact.
+fn strip_dialog_delimiter(output: &str) -> &str {
+    if let Some(stripped) = output.strip_suffix("\r\n") {
+        stripped
+    } else if let Some(stripped) = output.strip_suffix('\n') {
+        stripped
+    } else {
+        output
+    }
+}
+
+fn normalize_picked_directory(output: &str) -> Result<String, String> {
+    let selected = strip_dialog_delimiter(output);
+    if selected.is_empty() {
+        return Err("native directory picker returned an empty path".to_string());
+    }
+    let path = std::path::Path::new(selected);
+    if !path.is_absolute() {
+        return Err(format!(
+            "native directory picker returned a non-absolute path: `{selected}`"
+        ));
+    }
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot use selected directory `{selected}`: {e}"))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "selected directory `{selected}` is a symlink; choose the real directory"
+        ));
+    }
+    if !metadata.is_dir() {
+        return Err(format!("selected path `{selected}` is not a directory"));
+    }
+    Ok(selected.to_string())
+}
+
+fn interpret_dialog_output(
+    dialog: NativeDirectoryDialog,
+    output: DialogOutput,
+) -> Result<Option<String>, String> {
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|e| format!("{} produced invalid UTF-8 output: {e}", dialog.executable()))?;
+    let stderr = String::from_utf8(output.stderr).map_err(|e| {
+        format!(
+            "{} produced invalid UTF-8 error output: {e}",
+            dialog.executable()
+        )
+    })?;
+    if output.code == Some(0) {
+        return normalize_picked_directory(&stdout).map(Some);
+    }
+    let stderr = stderr.trim();
+    if !stderr.is_empty() {
+        return Err(format!("{} failed: {stderr}", dialog.executable()));
+    }
+    if output.code == Some(1) {
+        return Ok(None);
+    }
+    match output.code {
+        Some(code) => Err(format!("{} exited with status {code}", dialog.executable())),
+        None => Err(format!(
+            "{} was terminated before returning a folder",
+            dialog.executable()
+        )),
+    }
+}
+
+fn run_native_dialog(
+    dialog: NativeDirectoryDialog,
+    start_dir: Option<&str>,
+) -> Result<DialogOutput, DialogLaunchError> {
+    let output = std::process::Command::new(dialog.executable())
+        .args(dialog.args(start_dir))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                DialogLaunchError::NotFound
+            } else {
+                DialogLaunchError::Failed(e.to_string())
+            }
+        })?;
+    Ok(DialogOutput {
+        code: output.status.code(),
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
+}
+
+fn pick_directory_with(
+    start_dir: Option<&str>,
+    display: Option<&str>,
+    wayland_display: Option<&str>,
+    desktop: Option<&str>,
+    home: Option<&str>,
+    run: &mut dyn FnMut(
+        NativeDirectoryDialog,
+        Option<&str>,
+    ) -> Result<DialogOutput, DialogLaunchError>,
+) -> Result<Option<String>, String> {
+    let has_display = !display.map(str::trim).unwrap_or("").is_empty()
+        || !wayland_display.map(str::trim).unwrap_or("").is_empty();
+    if !has_display {
+        return Err("native directory picker unavailable: no graphical display \
+             (DISPLAY or WAYLAND_DISPLAY is not set); enter the path manually"
+            .to_string());
+    }
+    let start = picker_start_dir(start_dir, home);
+    for dialog in dialog_candidates(desktop) {
+        match run(dialog, start.as_deref()) {
+            Ok(output) => return interpret_dialog_output(dialog, output),
+            Err(DialogLaunchError::NotFound) => continue,
+            Err(DialogLaunchError::Failed(message)) => {
+                return Err(format!(
+                    "could not launch {}: {message}",
+                    dialog.executable()
+                ))
+            }
+        }
+    }
+    Err(
+        "native directory picker unavailable: install zenity or kdialog, \
+         or enter the path manually"
+            .to_string(),
+    )
+}
+
+/// Shared native single-folder picker used by both the Tauri command
+/// and the protected local web transport. Returns `Ok(Some(path))`
+/// with an absolute existing (non-symlink) directory, `Ok(None)` when
+/// the user cancels, and an explicit error when no native dialog can
+/// run (headless server or missing zenity/kdialog). The caller sees
+/// the same result; nothing is saved. This function blocks while the
+/// dialog is open, so async callers MUST run it on a blocking worker.
+pub fn pick_directory(start_dir: Option<&str>) -> Result<Option<String>, String> {
+    if !cfg!(target_os = "linux") {
+        return Err(
+            "native directory picker is only supported on Linux; enter the path manually"
+                .to_string(),
+        );
+    }
+    let display = std::env::var("DISPLAY").ok();
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    let home = std::env::var("HOME").ok();
+    pick_directory_with(
+        start_dir,
+        display.as_deref(),
+        wayland_display.as_deref(),
+        desktop.as_deref(),
+        home.as_deref(),
+        &mut |dialog, start| run_native_dialog(dialog, start),
+    )
+}
+
+/// Resolve the persisted Ready checkout into a scoped `Paths` whose
+/// `canonical_dir` points at that checkout's `agents/`. Destination
+/// commands never trust the raw `Paths::from_env()` canonical default.
+fn ready_scoped_paths(paths: &Paths) -> Result<Paths, String> {
+    let ready_path =
+        match read_checkout(&paths.settings_file).map_err(|e| format!("read settings: {e}"))? {
+            CheckoutStatus::Ready(path) => path,
+            other => {
+                return Err(format!(
+                    "configured checkout is {} (configure a checkout first)",
+                    checkout_status_label(&other)
+                ));
+            }
+        };
+    let settings = agenthd::store::Settings::new(ready_path.to_string_lossy().into_owned());
+    paths
+        .clone()
+        .with_settings(&settings)
+        .map_err(|e| format!("resolve configured checkout: {e}"))
 }
 
 /// Editor envelope: the data the GUI editor must round-trip on
@@ -378,6 +1168,15 @@ pub struct AgentEditContext {
     pub checkout_path: String,
     pub original_name: Option<String>,
     pub prior_hash: Option<String>,
+    /// Retired profile selection accepted on input only so obsolete clients
+    /// that still carry a custom profile context can be rejected before any
+    /// write. New responses omit both retired fields; neither affects
+    /// behavior.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile_id: String,
+    /// Retired profile revision for the same obsolete-client rejection guard.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile_revision: String,
 }
 
 /// Editor DTO: every editable field of an `agenthd::agent::Agent`.
@@ -477,15 +1276,17 @@ pub fn compose_load_agent_for_edit(
         .with_settings(&settings)
         .map_err(|e| format!("resolve configured checkout: {e}"))?;
 
-    let (agent, prior_hash) =
+    let (canonical_agent, prior_hash) =
         agenthd::store::load_agent_for_edit(&scoped, name).map_err(|e| e.to_string())?;
 
     let context = AgentEditContext {
         checkout_path: ready_path.to_string_lossy().into_owned(),
-        original_name: Some(agent.name.clone()),
+        original_name: Some(canonical_agent.name.clone()),
         prior_hash: Some(prior_hash),
+        profile_id: String::new(),
+        profile_revision: String::new(),
     };
-    let dto = project_agent_to_dto(agent);
+    let dto = project_agent_to_dto(canonical_agent);
     Ok((dto, context))
 }
 
@@ -522,12 +1323,12 @@ fn checkout_status_label(status: &CheckoutStatus) -> &'static str {
 /// if it does not match the persisted Ready path), never
 /// a directory driver — the scoped `Paths` owns that.
 ///
-/// Rename uses the root workflow's non-atomic behavior without rollback.
-/// On success: returns the saved `name`. On
-/// failure: returns the lib's error text verbatim. The GUI
-/// preserves its draft + context on failure (the frontend
-/// owns that policy); this helper does not retry, refresh,
-/// or mutate state on either branch.
+/// Rename validates material, source hash, and destination collision
+/// before writing; later failures roll back without losing the original
+/// file. On success: returns the saved `name`. On failure: returns the
+/// lib's error text verbatim. The GUI preserves its draft + context on
+/// failure (the frontend owns that policy); this helper does not retry,
+/// refresh, or mutate state on either branch.
 pub fn compose_save_agent_edit(
     paths: &Paths,
     context: AgentEditContext,
@@ -552,10 +1353,9 @@ pub fn compose_save_agent_edit(
         .map_err(|e| e.to_string())
 }
 
-/// Validate the resolved fallback list before `save_agent` can rename the
-/// source file. The workflow's remaining validation still runs afterwards;
-/// this only prevents the newly added fallback field from triggering its
-/// non-atomic rename-then-save error path.
+/// Validate the resolved fallback list before `save_agent` validates and
+/// renames the source file. The workflow's remaining validation still runs
+/// afterwards; this rejects an invalid fallback before any write.
 fn validate_fallback_models(fallback_models: &[String]) -> Result<(), String> {
     for selector in fallback_models {
         agenthd::agent::Agent::validate_fallback_model(selector).map_err(|e| e.to_string())?;
@@ -595,6 +1395,37 @@ fn resolve_fallback_models(
     }
 }
 
+/// Reject obsolete profile-scoped edit contexts before any write. Agent
+/// profiles are retired, so the only accepted legacy context is the old
+/// Default profile (id and revision `default`); a custom profile id or
+/// foreign revision would risk copying profile-resolved values into the
+/// canonical base and is refused. Omitted fields remain accepted for
+/// clients that predate profiles entirely.
+fn validate_retired_profile_context(context: &AgentEditContext) -> Result<(), String> {
+    let profile_id = context.profile_id.trim();
+    let profile_revision = context.profile_revision.trim();
+    if profile_id.is_empty() && profile_revision.is_empty() {
+        return Ok(());
+    }
+    if profile_id.is_empty() || profile_revision.is_empty() {
+        return Err(
+            "edit context is incomplete (checkout_path is required; original_name and prior_hash must both be null or nonempty; profile_id and profile_revision must both be present or omitted by a legacy client)"
+                .to_string(),
+        );
+    }
+    if profile_id != "default" {
+        return Err(format!(
+            "refusing to save: agent profiles are retired; custom profile context `{profile_id}` cannot write into the canonical base; reload the editor"
+        ));
+    }
+    if profile_revision != "default" {
+        return Err(format!(
+            "refusing to save: stale profile revision for `{profile_id}`; agent profiles are retired; reload the editor"
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve the persisted checkout, never a directory supplied by the editor.
 fn scoped_edit_paths(paths: &Paths, context: &AgentEditContext) -> Result<Paths, String> {
     // Empty-context check: the frontend should never call save
@@ -616,12 +1447,14 @@ fn scoped_edit_paths(paths: &Paths, context: &AgentEditContext) -> Result<Paths,
             .prior_hash
             .as_ref()
             .is_some_and(|s| s.trim().is_empty())
+        || (context.profile_id.trim().is_empty() != context.profile_revision.trim().is_empty())
     {
         return Err(
-            "edit context is incomplete (checkout_path is required; original_name and prior_hash must both be null or nonempty)"
+            "edit context is incomplete (checkout_path is required; original_name and prior_hash must both be null or nonempty; profile_id and profile_revision must both be present or omitted by a legacy client)"
                 .to_string(),
         );
     }
+    validate_retired_profile_context(context)?;
 
     // Re-read the persisted checkout. The save MUST target the
     // same checkout the editor opened against — otherwise a
@@ -646,7 +1479,11 @@ fn scoped_edit_paths(paths: &Paths, context: &AgentEditContext) -> Result<Paths,
         }
     };
     let current_checkout = ready_path.to_string_lossy().into_owned();
-    if current_checkout != context.checkout_path {
+    // Compare lexically so a trailing separator is equivalent without
+    // canonicalizing symlinks or accepting another checkout.
+    if std::path::Path::new(&current_checkout)
+        != std::path::Path::new(&context.checkout_path)
+    {
         return Err(format!(
             "refusing to save: configured checkout changed from `{}` to `{}`; reload the editor",
             context.checkout_path, current_checkout
@@ -682,6 +1519,8 @@ pub fn compose_load_new_agent_for_edit(
         checkout_path: ready_path.to_string_lossy().into_owned(),
         original_name: None,
         prior_hash: None,
+        profile_id: String::new(),
+        profile_revision: String::new(),
     };
     scoped_edit_paths(paths, &context)?;
     let agent = agenthd::agent::Agent::new_default(name.to_string()).map_err(|e| e.to_string())?;
@@ -781,17 +1620,18 @@ fn project_agent_to_dto(a: agenthd::agent::Agent) -> AgentEditDto {
 /// `Agent` → `AgentSummary`. Pulled out so the projection is
 /// testable in isolation (see `projection_drops_prompt_and_
 /// permissions`) and so the helper stays readable.
-fn project_agent(a: agenthd::agent::Agent) -> AgentSummary {
+fn project_agent(a: &agenthd::agent::Agent) -> AgentSummary {
     AgentSummary {
-        name: a.name,
+        name: a.name.clone(),
         mode: match a.mode {
             AgentMode::subagent => "subagent",
             AgentMode::primary => "primary",
             AgentMode::all => "all",
         }
         .to_string(),
-        model: a.model,
-        description: a.description,
+        model: a.model.clone(),
+        fallback_models: a.fallback_models.clone(),
+        description: a.description.clone(),
     }
 }
 
@@ -806,10 +1646,16 @@ fn settings_status() -> SettingsResponse {
                 status: SettingsStatus::Error {
                     message: format!("resolve config paths: {e}"),
                 },
+                destinations: Vec::new(),
+                skill_destinations: Vec::new(),
+                checkout_directory: None,
+                suggestions: Vec::new(),
             };
         }
     };
-    compose_settings_status(&paths)
+    let codex_home = std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from);
+    let path_env = std::env::var("PATH").ok();
+    compose_settings_status_with_environment(&paths, codex_home.as_deref(), path_env.as_deref())
 }
 
 #[cfg(feature = "desktop")]
@@ -866,6 +1712,124 @@ fn apply_checkout(
         compose_apply_checkout(&paths, &input)
     })
     .map_err(|e| format!("{e}"))
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+fn list_destinations() -> Result<Vec<DestinationView>, String> {
+    let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
+    compose_list_destinations(&paths)
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+fn add_destination(
+    name: String,
+    path: String,
+    state: tauri::State<'_, Arc<OperationRegistry>>,
+) -> Result<Vec<DestinationView>, String> {
+    registry_guarded_short_result(state.inner(), (name, path), |(name, path)| {
+        let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
+        compose_add_destination(&paths, &name, &path)
+    })
+    .map_err(|e| format!("{e}"))
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+fn update_destination(
+    original_name: String,
+    original_path: String,
+    name: String,
+    path: String,
+    state: tauri::State<'_, Arc<OperationRegistry>>,
+) -> Result<Vec<DestinationView>, String> {
+    registry_guarded_short_result(
+        state.inner(),
+        (original_name, original_path, name, path),
+        |(original_name, original_path, name, path)| {
+            let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
+            compose_update_destination(&paths, &original_name, &original_path, &name, &path)
+        },
+    )
+    .map_err(|e| format!("{e}"))
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+fn remove_destination(
+    name: String,
+    path: String,
+    state: tauri::State<'_, Arc<OperationRegistry>>,
+) -> Result<Vec<DestinationView>, String> {
+    registry_guarded_short_result(state.inner(), (name, path), |(name, path)| {
+        let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
+        compose_remove_destination(&paths, &name, &path)
+    })
+    .map_err(|e| format!("{e}"))
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+fn list_skill_destinations() -> Result<Vec<SkillDestinationView>, String> {
+    let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
+    compose_list_skill_destinations(&paths)
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+fn add_skill_destination(
+    name: String,
+    path: String,
+    state: tauri::State<'_, Arc<OperationRegistry>>,
+) -> Result<Vec<SkillDestinationView>, String> {
+    registry_guarded_short_result(state.inner(), (name, path), |(name, path)| {
+        let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
+        compose_add_skill_destination(&paths, &name, &path)
+    })
+    .map_err(|e| format!("{e}"))
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+fn update_skill_destination(
+    original_name: String,
+    original_path: String,
+    name: String,
+    path: String,
+    state: tauri::State<'_, Arc<OperationRegistry>>,
+) -> Result<Vec<SkillDestinationView>, String> {
+    registry_guarded_short_result(
+        state.inner(),
+        (original_name, original_path, name, path),
+        |(original_name, original_path, name, path)| {
+            let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
+            compose_update_skill_destination(&paths, &original_name, &original_path, &name, &path)
+        },
+    )
+    .map_err(|e| format!("{e}"))
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+fn remove_skill_destination(
+    name: String,
+    path: String,
+    state: tauri::State<'_, Arc<OperationRegistry>>,
+) -> Result<Vec<SkillDestinationView>, String> {
+    registry_guarded_short_result(state.inner(), (name, path), |(name, path)| {
+        let paths = Paths::from_env().map_err(|e| format!("resolve config paths: {e}"))?;
+        compose_remove_skill_destination(&paths, &name, &path)
+    })
+    .map_err(|e| format!("{e}"))
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command(rename = "pick_directory")]
+async fn pick_directory_command(start_dir: Option<String>) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || pick_directory(start_dir.as_deref()))
+        .await
+        .map_err(|e| format!("directory picker task failed: {e}"))?
 }
 
 /// Open an existing canonical agent for the GUI editor. See
@@ -1163,12 +2127,22 @@ pub fn run() {
             settings_status,
             list_agents,
             apply_checkout,
+            list_destinations,
+            add_destination,
+            update_destination,
+            remove_destination,
+            list_skill_destinations,
+            add_skill_destination,
+            update_skill_destination,
+            remove_skill_destination,
+            pick_directory_command,
             load_agent_for_edit,
             load_new_agent_for_edit,
             delete_agent_edit,
             save_agent_edit,
             op_start,
             operation_plan,
+            sync_diff,
             op_current,
             op_status,
             op_cancel,
@@ -1242,11 +2216,16 @@ mod tests {
             "---\nname: example\ndescription: Example skill\n---\nbody\n",
         )
         .unwrap();
-        save_settings(
-            &paths.settings_file,
-            &Settings::new(checkout.to_string_lossy().into_owned()),
-        )
-        .unwrap();
+        let mut settings = Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = vec![
+            Destination::new("OpenCode", paths.target_dir.to_string_lossy().into_owned()),
+            Destination::new("Pi", paths.pi_target_dir.to_string_lossy().into_owned()),
+        ];
+        settings.skill_destinations = vec![SkillDestination::new(
+            "OpenCode",
+            paths.skills_dir.to_string_lossy().into_owned(),
+        )];
+        save_settings(&paths.settings_file, &settings).unwrap();
         fs::create_dir_all(&paths.canonical_dir).unwrap();
         write_md(
             &paths.canonical_dir,
@@ -1275,9 +2254,20 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (paths, checkout) = plan_fixture(&dir);
         let before = plan_tree(dir.path());
-        for target in [jobs::SyncAgentTarget::Opencode, jobs::SyncAgentTarget::Pi] {
-            let plan =
-                compose_operation_plan(&paths, OperationRequest::SyncAgents { target }).unwrap();
+        for target in ["OpenCode", "Pi"] {
+            let plan = compose_operation_plan(
+                &paths,
+                OperationRequest::SyncAgents {
+                    destination: target.to_string(),
+                    destination_path: match target {
+                        "OpenCode" => paths.target_dir.to_string_lossy().into_owned(),
+                        "Pi" => paths.pi_target_dir.to_string_lossy().into_owned(),
+                        _ => unreachable!(),
+                    },
+                    agent: None,
+                },
+            )
+            .unwrap();
             assert_eq!(plan.checkout_path, checkout.to_string_lossy());
             assert_eq!(plan.rows.len(), 1);
             let row = &plan.rows[0];
@@ -1288,14 +2278,23 @@ mod tests {
                 checkout.join("agents/scout.md").to_string_lossy()
             );
             let dest = match target {
-                jobs::SyncAgentTarget::Opencode => &paths.target_dir,
-                jobs::SyncAgentTarget::Pi => &paths.pi_target_dir,
+                "OpenCode" => &paths.target_dir,
+                "Pi" => &paths.pi_target_dir,
+                _ => unreachable!(),
             };
             assert_eq!(row.target_path, dest.join("scout.md").to_string_lossy());
             assert!(row.source_hash.is_some());
             assert!(row.reason.is_some());
         }
-        let skills = compose_operation_plan(&paths, OperationRequest::InstallSkills).unwrap();
+        let skills = compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: None,
+            },
+        )
+        .unwrap();
         assert_eq!(skills.rows.len(), 1);
         assert_eq!(skills.rows[0].name, "example");
         assert_eq!(skills.rows[0].status, "install");
@@ -1323,17 +2322,33 @@ mod tests {
         write_md(&paths.pi_target_dir, "pi-only", "unowned");
         write_md(&paths.pi_target_dir, "removed", "owned removed");
         let mut state = agenthd::store::State::default();
-        state.pi_installed.insert(
-            "removed.md".into(),
-            agenthd::store::hash_file(&paths.pi_target_dir.join("removed.md"))
-                .unwrap()
-                .unwrap(),
+        let pi_destination =
+            Destination::new("Pi", paths.pi_target_dir.to_string_lossy().into_owned());
+        state.installed_by_destination.insert(
+            pi_destination.key(),
+            BTreeMap::from([(
+                "removed.md".to_string(),
+                agenthd::store::hash_file(&paths.pi_target_dir.join("removed.md"))
+                    .unwrap()
+                    .unwrap(),
+            )]),
         );
         fs::write(&paths.state_file, serde_json::to_vec(&state).unwrap()).unwrap();
         let before = plan_tree(dir.path());
-        for target in [jobs::SyncAgentTarget::Opencode, jobs::SyncAgentTarget::Pi] {
-            let plan =
-                compose_operation_plan(&paths, OperationRequest::SyncAgents { target }).unwrap();
+        for target in ["OpenCode", "Pi"] {
+            let plan = compose_operation_plan(
+                &paths,
+                OperationRequest::SyncAgents {
+                    destination: target.to_string(),
+                    destination_path: match target {
+                        "OpenCode" => paths.target_dir.to_string_lossy().into_owned(),
+                        "Pi" => paths.pi_target_dir.to_string_lossy().into_owned(),
+                        _ => unreachable!(),
+                    },
+                    agent: None,
+                },
+            )
+            .unwrap();
             let scoped = paths
                 .clone()
                 .with_settings(
@@ -1342,20 +2357,24 @@ mod tests {
                         .unwrap(),
                 )
                 .unwrap();
-            let expected =
-                agenthd::store::plan_for(&scoped, &state, target.as_lib_target()).unwrap();
+            let bound = agenthd::store::load_destinations(&scoped)
+                .unwrap()
+                .into_iter()
+                .find(|destination| destination.name == target)
+                .unwrap();
+            let expected = agenthd::store::plan_for(&scoped, &state, &bound).unwrap();
             assert_eq!(plan.rows.len(), expected.len());
             for (row, item) in plan.rows.iter().zip(expected) {
                 assert_eq!(row.name, item.filename);
                 assert_eq!(row.status, item.status.label());
                 assert_eq!(row.reason, Some(item.reason()));
             }
-            let own = if target == jobs::SyncAgentTarget::Pi {
+            let own = if target == "Pi" {
                 "pi-only.md"
             } else {
                 "opencode-only.md"
             };
-            let other = if target == jobs::SyncAgentTarget::Pi {
+            let other = if target == "Pi" {
                 "opencode-only.md"
             } else {
                 "pi-only.md"
@@ -1365,7 +2384,7 @@ mod tests {
                 .iter()
                 .any(|r| r.name == own && r.status == "unowned"));
             assert!(!plan.rows.iter().any(|r| r.name == other));
-            if target == jobs::SyncAgentTarget::Pi {
+            if target == "Pi" {
                 assert!(plan
                     .rows
                     .iter()
@@ -1381,22 +2400,67 @@ mod tests {
     }
 
     #[test]
+    fn operation_plan_rejects_same_name_destination_path_reassignment() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _) = plan_fixture(&dir);
+        let reassigned = dir.path().join("reassigned-destination");
+        fs::create_dir_all(&reassigned).unwrap();
+        let mut settings = load_settings(&paths.settings_file).unwrap().unwrap();
+        settings.destinations = settings
+            .destinations
+            .into_iter()
+            .map(|destination| {
+                if destination.name == "OpenCode" {
+                    Destination::new(destination.name, reassigned.to_string_lossy().into_owned())
+                } else {
+                    destination
+                }
+            })
+            .collect();
+        save_settings(&paths.settings_file, &settings).unwrap();
+        let before = plan_tree(dir.path());
+        let err = compose_operation_plan(
+            &paths,
+            OperationRequest::SyncAgents {
+                destination: "OpenCode".to_string(),
+                destination_path: paths.target_dir.to_string_lossy().into_owned(),
+                agent: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("path changed"), "got: {err}");
+        assert_eq!(plan_tree(dir.path()), before);
+        assert!(!reassigned.join("scout.md").exists());
+    }
+
+    #[test]
     fn operation_plan_missing_ready_and_malformed_state_fail_closed() {
         let dir = TempDir::new().unwrap();
         let paths = paths_in(&dir);
-        assert!(
-            compose_operation_plan(&paths, OperationRequest::InstallSkills)
-                .unwrap_err()
-                .contains("configure a checkout first")
-        );
+        assert!(compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: None,
+            },
+        )
+        .unwrap_err()
+        .contains("configure a checkout first"));
         assert!(!paths.agenthd_root.exists());
         let (paths, checkout) = plan_fixture(&dir);
         fs::write(&paths.state_file, "malformed state").unwrap();
         let before = plan_tree(dir.path());
         for request in [
-            OperationRequest::InstallSkills,
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: None,
+            },
             OperationRequest::SyncAgents {
-                target: jobs::SyncAgentTarget::Pi,
+                destination: "Pi".to_string(),
+                destination_path: paths.pi_target_dir.to_string_lossy().into_owned(),
+                agent: None,
             },
         ] {
             assert!(compose_operation_plan(&paths, request)
@@ -1405,11 +2469,16 @@ mod tests {
         }
         assert_eq!(plan_tree(dir.path()), before);
         fs::remove_dir_all(checkout.join("agents")).unwrap();
-        assert!(
-            compose_operation_plan(&paths, OperationRequest::InstallSkills)
-                .unwrap_err()
-                .contains("configure a checkout first")
-        );
+        assert!(compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: None,
+            },
+        )
+        .unwrap_err()
+        .contains("configure a checkout first"));
     }
 
     #[cfg(feature = "desktop")]
@@ -1469,7 +2538,15 @@ mod tests {
         .unwrap();
         fs::write(&paths.state_file, serde_json::to_vec(&state).unwrap()).unwrap();
         let before = plan_tree(dir.path());
-        let inventory = compose_operation_plan(&paths, OperationRequest::InstallSkills).unwrap();
+        let inventory = compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: None,
+            },
+        )
+        .unwrap();
         for (name, label) in [
             ("example", "install"),
             ("removed", "remove"),
@@ -1494,9 +2571,15 @@ mod tests {
         fs::remove_file(checkout.join("agents/scout.md")).unwrap();
         fs::remove_dir_all(checkout.join("skills/example")).unwrap();
         for request in [
-            OperationRequest::InstallSkills,
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: None,
+            },
             OperationRequest::SyncAgents {
-                target: jobs::SyncAgentTarget::Opencode,
+                destination: "OpenCode".to_string(),
+                destination_path: paths.target_dir.to_string_lossy().into_owned(),
+                agent: None,
             },
         ] {
             assert!(compose_operation_plan(&paths, request)
@@ -1505,10 +2588,1061 @@ mod tests {
                 .is_empty());
         }
         fs::remove_dir(checkout.join("skills")).unwrap();
+        assert!(compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: None,
+            },
+        )
+        .unwrap_err()
+        .contains("does not exist"));
+    }
+
+    #[test]
+    fn destination_helpers_list_add_remove_without_deleting_files() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _) = plan_fixture(&dir);
+        assert_eq!(compose_list_destinations(&paths).unwrap().len(), 2);
+        let custom_dir = dir.path().join("custom-dest");
+        fs::create_dir_all(&custom_dir).unwrap();
+        let kept = custom_dir.join("keep.md");
+        fs::write(&kept, b"keep me").unwrap();
+
+        let updated =
+            compose_add_destination(&paths, "Team", custom_dir.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(updated.len(), 3);
+        assert!(updated.iter().any(|d| d.name == "Team"));
+        assert_eq!(
+            updated
+                .iter()
+                .find(|d| d.name == "Team")
+                .unwrap()
+                .directory_state,
+            DirectoryState::Available
+        );
+        assert_eq!(fs::read(&kept).unwrap(), b"keep me");
+
+        let removed =
+            compose_remove_destination(&paths, "Team", custom_dir.to_string_lossy().as_ref())
+                .unwrap();
+        assert_eq!(removed.len(), 2);
+        assert!(!removed.iter().any(|d| d.name == "Team"));
+        assert_eq!(
+            fs::read(&kept).unwrap(),
+            b"keep me",
+            "removing a destination must never delete its files"
+        );
+    }
+
+    #[test]
+    fn destination_update_edits_in_place_without_moving_files_or_ownership() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _) = plan_fixture(&dir);
+        let old_dir = dir.path().join("old-dest");
+        let new_dir = dir.path().join("new-dest");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(old_dir.join("scout.md"), b"old bytes").unwrap();
+        let state_bytes = format!(
+            r#"{{"installed_by_destination":{{"{}":{{"scout.md":"hash"}}}}}}"#,
+            old_dir.display()
+        );
+        fs::write(&paths.state_file, &state_bytes).unwrap();
+        compose_add_destination(&paths, "Team", old_dir.to_string_lossy().as_ref()).unwrap();
+        let before = compose_list_destinations(&paths).unwrap();
+
+        let updated = compose_update_destination(
+            &paths,
+            "Team",
+            old_dir.to_string_lossy().as_ref(),
+            "Team Renamed",
+            new_dir.to_string_lossy().as_ref(),
+        )
+        .unwrap();
+        assert_eq!(updated.len(), before.len());
+        assert_eq!(updated[2].name, "Team Renamed");
+        assert_eq!(updated[2].path, new_dir.to_string_lossy());
+        assert_eq!(updated[2].directory_state, DirectoryState::Missing);
+        assert_eq!(
+            fs::read(old_dir.join("scout.md")).unwrap(),
+            b"old bytes",
+            "editing must never move or delete files"
+        );
+        assert!(!new_dir.exists());
+        assert_eq!(
+            fs::read(&paths.state_file).unwrap(),
+            state_bytes.as_bytes(),
+            "editing must never transfer ownership to the new path"
+        );
+
+        let err = compose_update_destination(
+            &paths,
+            "Team Renamed",
+            new_dir.to_string_lossy().as_ref(),
+            "OpenCode",
+            new_dir.to_string_lossy().as_ref(),
+        )
+        .unwrap_err();
+        assert!(err.contains("duplicate destination name"), "got: {err}");
+        assert_eq!(
+            compose_list_destinations(&paths).unwrap()[2].name,
+            "Team Renamed",
+            "collision must not partially write"
+        );
+    }
+
+    #[test]
+    fn skill_destination_helpers_start_empty_and_explicit_crud_preserves_files_and_history() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths_in(&dir);
+        let checkout = dir.path().join("checkout");
+        fs::create_dir_all(checkout.join("agents")).unwrap();
+        save_settings(
+            &paths.settings_file,
+            &Settings::new(checkout.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        let state_bytes = br#"{"installed_skills":{"alpha":{"tree_hash":"h","skill_name":"alpha"}},"installed_skills_by_destination":{"/old":{"alpha":{"tree_hash":"h","skill_name":"alpha"}}}}"#;
+        fs::write(&paths.state_file, state_bytes).unwrap();
+
+        let default = default_skill_destination(&paths);
         assert!(
-            compose_operation_plan(&paths, OperationRequest::InstallSkills)
-                .unwrap_err()
-                .contains("does not exist")
+            compose_list_skill_destinations(&paths).unwrap().is_empty(),
+            "fresh settings must not expose an implicit OpenCode destination"
+        );
+        assert!(compose_settings_status(&paths)
+            .skill_destinations
+            .is_empty());
+
+        let registered_default =
+            compose_add_skill_destination(&paths, &default.name, &default.path).unwrap();
+        assert_eq!(registered_default.len(), 1);
+        assert_eq!(registered_default[0].name, default.name);
+        assert_eq!(registered_default[0].path, default.path);
+        assert!(registered_default[0].validation_error.is_none());
+        assert_eq!(
+            compose_settings_status(&paths).skill_destinations,
+            registered_default,
+            "settings_status exposes only the explicitly registered OpenCode destination"
+        );
+        let duplicate_default =
+            compose_add_skill_destination(&paths, &default.name, &default.path).unwrap_err();
+        assert!(
+            duplicate_default.contains("duplicate skill destination name"),
+            "duplicate explicit OpenCode registration must be rejected, got: {duplicate_default}"
+        );
+        assert_eq!(
+            compose_list_skill_destinations(&paths).unwrap(),
+            registered_default,
+            "rejected duplicate must not change persisted settings"
+        );
+
+        let custom_dir = dir.path().join("custom-skills");
+        fs::create_dir_all(&custom_dir).unwrap();
+        let kept = custom_dir.join("keep.txt");
+        fs::write(&kept, b"keep me").unwrap();
+        let added =
+            compose_add_skill_destination(&paths, "Team", custom_dir.to_string_lossy().as_ref())
+                .unwrap();
+        assert_eq!(added.len(), 2);
+        let team = added.iter().find(|entry| entry.name == "Team").unwrap();
+        assert_eq!(team.path, custom_dir.to_string_lossy());
+        assert_eq!(team.directory_state, DirectoryState::Available);
+        assert!(team.validation_error.is_none());
+        assert_eq!(fs::read(&kept).unwrap(), b"keep me");
+        assert_eq!(fs::read(&paths.state_file).unwrap(), state_bytes);
+        let duplicate_team =
+            compose_add_skill_destination(&paths, "Team", custom_dir.to_string_lossy().as_ref())
+                .unwrap_err();
+        assert!(
+            duplicate_team.contains("duplicate skill destination"),
+            "duplicate registration must be rejected, got: {duplicate_team}"
+        );
+        assert_eq!(
+            compose_list_skill_destinations(&paths).unwrap().len(),
+            2
+        );
+
+        let relative =
+            compose_add_skill_destination(&paths, "Relative", "relative/skills").unwrap_err();
+        assert!(relative.contains("absolute"), "got: {relative}");
+
+        let new_dir = dir.path().join("new-skills");
+        let settings_before = fs::read(&paths.settings_file).unwrap();
+        let stale = compose_update_skill_destination(
+            &paths,
+            "Team",
+            new_dir.to_string_lossy().as_ref(),
+            "Team",
+            new_dir.to_string_lossy().as_ref(),
+        )
+        .unwrap_err();
+        assert!(stale.contains("not currently registered"), "got: {stale}");
+        assert_eq!(fs::read(&paths.settings_file).unwrap(), settings_before);
+
+        let updated = compose_update_skill_destination(
+            &paths,
+            "Team",
+            custom_dir.to_string_lossy().as_ref(),
+            "Team Renamed",
+            new_dir.to_string_lossy().as_ref(),
+        )
+        .unwrap();
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[1].name, "Team Renamed");
+        assert_eq!(updated[1].path, new_dir.to_string_lossy());
+        assert_eq!(updated[1].directory_state, DirectoryState::Missing);
+        assert_eq!(fs::read(&kept).unwrap(), b"keep me");
+        assert!(!new_dir.exists());
+        assert_eq!(fs::read(&paths.state_file).unwrap(), state_bytes);
+
+        let before_remove = fs::read(&paths.settings_file).unwrap();
+        let wrong_identity = compose_remove_skill_destination(
+            &paths,
+            "Team Renamed",
+            custom_dir.to_string_lossy().as_ref(),
+        )
+        .unwrap_err();
+        assert!(
+            wrong_identity.contains("not currently registered"),
+            "got: {wrong_identity}"
+        );
+        assert_eq!(fs::read(&paths.settings_file).unwrap(), before_remove);
+
+        let removed_team = compose_remove_skill_destination(
+            &paths,
+            "Team Renamed",
+            new_dir.to_string_lossy().as_ref(),
+        )
+        .unwrap();
+        assert_eq!(removed_team.len(), 1);
+        assert_eq!(removed_team[0].name, "OpenCode");
+        assert_eq!(fs::read(&paths.state_file).unwrap(), state_bytes);
+
+        let removed_default =
+            compose_remove_skill_destination(&paths, &default.name, &default.path).unwrap();
+        assert!(
+            removed_default.is_empty(),
+            "explicit removal must persist []"
+        );
+        assert!(compose_list_skill_destinations(&paths).unwrap().is_empty());
+        assert!(fs::read_to_string(&paths.settings_file)
+            .unwrap()
+            .contains("\"skill_destinations\": []"));
+        let again =
+            compose_remove_skill_destination(&paths, &default.name, &default.path).unwrap_err();
+        assert!(again.contains("not currently registered"), "got: {again}");
+        assert!(compose_list_skill_destinations(&paths).unwrap().is_empty());
+        assert_eq!(fs::read(&kept).unwrap(), b"keep me");
+        assert_eq!(fs::read(&paths.state_file).unwrap(), state_bytes);
+    }
+
+    #[test]
+    fn settings_status_lists_repairable_skill_destination_errors_and_empty_list() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths_in(&dir);
+        let checkout = dir.path().join("checkout");
+        fs::create_dir_all(checkout.join("agents")).unwrap();
+        let good_dir = dir.path().join("good-skills");
+        fs::create_dir_all(&good_dir).unwrap();
+        let bad_path = dir.path().join("bad-skills-file");
+        fs::write(&bad_path, b"not a directory").unwrap();
+        let agents_dir = dir.path().join("agent-dest");
+        fs::create_dir_all(&agents_dir).unwrap();
+        let mut settings = Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = vec![Destination::new(
+            "Agents",
+            agents_dir.to_string_lossy().into_owned(),
+        )];
+        settings.skill_destinations = vec![
+            SkillDestination::new("Good", good_dir.to_string_lossy().into_owned()),
+            SkillDestination::new("Bad", bad_path.to_string_lossy().into_owned()),
+        ];
+        save_settings(&paths.settings_file, &settings).unwrap();
+
+        let resp = compose_settings_status(&paths);
+        assert_eq!(
+            resp.destinations.len(),
+            1,
+            "agent destinations stay separate"
+        );
+        assert_eq!(resp.destinations[0].name, "Agents");
+        assert_eq!(resp.skill_destinations.len(), 2);
+        assert_eq!(resp.skill_destinations[0].name, "Good");
+        assert!(resp.skill_destinations[0].validation_error.is_none());
+        assert_eq!(resp.skill_destinations[1].name, "Bad");
+        assert!(resp.skill_destinations[1]
+            .validation_error
+            .as_deref()
+            .unwrap()
+            .contains("not a directory"));
+        assert!(matches!(
+            resp.skill_destinations[1].directory_state,
+            DirectoryState::Inaccessible { .. }
+        ));
+        let scoped = paths
+            .clone()
+            .with_settings(&Settings::new(checkout.to_string_lossy().into_owned()))
+            .unwrap();
+        assert!(
+            load_skill_destinations(&scoped).is_err(),
+            "operational reader must reject invalid skill destinations"
+        );
+
+        let repaired_path = dir.path().join("repaired-skills");
+        let repaired = compose_update_skill_destination(
+            &paths,
+            "Bad",
+            bad_path.to_string_lossy().as_ref(),
+            "Bad",
+            repaired_path.to_string_lossy().as_ref(),
+        )
+        .unwrap();
+        assert_eq!(repaired.len(), 2);
+        assert!(repaired
+            .iter()
+            .all(|entry| entry.validation_error.is_none()));
+        assert_eq!(repaired[1].path, repaired_path.to_string_lossy());
+
+        let before = fs::read(&paths.settings_file).unwrap();
+        let err = compose_remove_skill_destination(
+            &paths,
+            "Good",
+            repaired_path.to_string_lossy().as_ref(),
+        )
+        .unwrap_err();
+        assert!(err.contains("not currently registered"), "got: {err}");
+        assert_eq!(fs::read(&paths.settings_file).unwrap(), before);
+
+        let removed =
+            compose_remove_skill_destination(&paths, "Good", good_dir.to_string_lossy().as_ref())
+                .unwrap();
+        assert_eq!(removed.len(), 1);
+        let removed = compose_remove_skill_destination(
+            &paths,
+            "Bad",
+            repaired_path.to_string_lossy().as_ref(),
+        )
+        .unwrap();
+        assert!(removed.is_empty());
+        assert!(compose_settings_status(&paths)
+            .skill_destinations
+            .is_empty());
+    }
+
+    #[test]
+    fn operation_plan_install_skills_binds_exact_destination_and_rejects_partial_stale_removed() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths_in(&dir);
+        let checkout = dir.path().join("checkout");
+        fs::create_dir_all(checkout.join("agents")).unwrap();
+        fs::create_dir_all(checkout.join("skills/alpha")).unwrap();
+        fs::write(
+            checkout.join("skills/alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: Alpha\n---\nbody\n",
+        )
+        .unwrap();
+        fs::create_dir_all(checkout.join("skills/example")).unwrap();
+        fs::write(
+            checkout.join("skills/example/SKILL.md"),
+            "---\nname: example\ndescription: Example\n---\nbody\n",
+        )
+        .unwrap();
+        let dest_a = dir.path().join("dest-a/skills");
+        let dest_b = dir.path().join("dest-b/skills");
+        let raw_a = dest_a.to_string_lossy().into_owned();
+        let raw_b = dest_b.to_string_lossy().into_owned();
+        let mut settings = Settings::new(checkout.to_string_lossy().into_owned());
+        settings.skill_destinations = vec![
+            SkillDestination::new("A", raw_a.clone()),
+            SkillDestination::new("B", raw_b.clone()),
+        ];
+        save_settings(&paths.settings_file, &settings).unwrap();
+        let before = plan_tree(dir.path());
+
+        let plan_a = compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: Some("A".to_string()),
+                destination_path: Some(raw_a.clone()),
+                skill: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan_a.kind, "install_skills");
+        assert_eq!(plan_a.destination.as_deref(), Some("A"));
+        assert_eq!(plan_a.destination_path.as_deref(), Some(raw_a.as_str()));
+        assert_eq!(plan_a.rows.len(), 2);
+        for row in &plan_a.rows {
+            assert_eq!(row.destination.as_deref(), Some("A"));
+            assert_eq!(row.destination_path.as_deref(), Some(raw_a.as_str()));
+            assert!(row.target_path.starts_with(&raw_a));
+        }
+
+        let scoped_a = compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: Some("A".to_string()),
+                destination_path: Some(raw_a.clone()),
+                skill: Some("alpha".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(scoped_a.rows.len(), 1);
+        assert_eq!(scoped_a.rows[0].name, "alpha");
+        assert_eq!(
+            scoped_a.rows[0].target_path,
+            dest_a.join("alpha").to_string_lossy()
+        );
+
+        let plan_b = compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: Some("B".to_string()),
+                destination_path: Some(raw_b.clone()),
+                skill: Some("alpha".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(plan_b.rows.len(), 1);
+        assert_eq!(plan_b.rows[0].destination.as_deref(), Some("B"));
+        assert_eq!(
+            plan_b.rows[0].target_path,
+            dest_b.join("alpha").to_string_lossy()
+        );
+        assert_eq!(plan_tree(dir.path()), before, "plans must never write");
+
+        let stale = compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: Some("A".to_string()),
+                destination_path: Some(raw_b.clone()),
+                skill: None,
+            },
+        )
+        .unwrap_err();
+        assert!(stale.contains("path changed"), "got: {stale}");
+
+        for (destination, destination_path) in
+            [(Some("A".to_string()), None), (None, Some(raw_a.clone()))]
+        {
+            let partial = compose_operation_plan(
+                &paths,
+                OperationRequest::InstallSkills {
+                    destination,
+                    destination_path,
+                    skill: None,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                partial.contains("both destination and destination_path"),
+                "got: {partial}"
+            );
+        }
+
+        for field in ["destination", "destination_path", "skill"] {
+            let wire = serde_json::json!({
+                "kind": "install_skills",
+                field: null,
+            });
+            assert!(
+                serde_json::from_value::<OperationRequest>(wire).is_err(),
+                "explicit null `{field}` must be rejected"
+            );
+        }
+
+        let missing = compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: Some("Missing".to_string()),
+                destination_path: Some(raw_a.clone()),
+                skill: None,
+            },
+        )
+        .unwrap_err();
+        assert!(missing.contains("not registered"), "got: {missing}");
+
+        settings.skill_destinations = vec![SkillDestination::new("B", raw_b.clone())];
+        save_settings(&paths.settings_file, &settings).unwrap();
+        let removed = compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: Some("A".to_string()),
+                destination_path: Some(raw_a.clone()),
+                skill: None,
+            },
+        )
+        .unwrap_err();
+        assert!(removed.contains("not registered"), "got: {removed}");
+        assert!(!dest_a.exists());
+        assert!(!dest_b.exists());
+    }
+
+    #[test]
+    fn operation_plan_legacy_install_skills_only_binds_registered_exact_default() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths_in(&dir);
+        let checkout = dir.path().join("checkout");
+        fs::create_dir_all(checkout.join("agents")).unwrap();
+        fs::create_dir_all(checkout.join("skills/alpha")).unwrap();
+        fs::write(
+            checkout.join("skills/alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: Alpha\n---\nbody\n",
+        )
+        .unwrap();
+        let default = default_skill_destination(&paths);
+        let custom_dir = dir.path().join("custom-skills");
+        let custom_raw = custom_dir.to_string_lossy().into_owned();
+
+        // Missing skill_destinations must not bind a GUI skills plan.
+        save_settings(
+            &paths.settings_file,
+            &Settings::new(checkout.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        let err = compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("not currently registered"), "got: {err}");
+
+        // Registered exact default: legacy request binds OpenCode and does
+        // not redirect to the configured custom destination.
+        let mut settings = Settings::new(checkout.to_string_lossy().into_owned());
+        settings.skill_destinations = vec![
+            default.clone(),
+            SkillDestination::new("Custom", custom_raw.clone()),
+        ];
+        save_settings(&paths.settings_file, &settings).unwrap();
+        let legacy = compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(legacy.destination.as_deref(), Some(default.name.as_str()));
+        assert_eq!(
+            legacy.destination_path.as_deref(),
+            Some(default.path.as_str())
+        );
+        assert_eq!(legacy.rows.len(), 1);
+        assert_eq!(
+            legacy.rows[0].destination.as_deref(),
+            Some(default.name.as_str())
+        );
+        assert_eq!(
+            legacy.rows[0].target_path,
+            paths.skills_dir.join("alpha").to_string_lossy()
+        );
+        assert!(!custom_dir.exists());
+
+        // Explicit removal persists [] and the legacy request is refused
+        // instead of reviving OpenCode or redirecting to Custom.
+        let mut empty_settings = load_settings(&paths.settings_file).unwrap().unwrap();
+        empty_settings.skill_destinations = Vec::new();
+        save_settings(&paths.settings_file, &empty_settings).unwrap();
+        let err = compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: Some("alpha".to_string()),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("not currently registered"), "got: {err}");
+        assert!(!custom_dir.exists());
+
+        // Same-name reassignment to a different path is not exact default
+        // registration and must not silently follow the reassignment.
+        let reassigned_dir = dir.path().join("reassigned-skills");
+        let mut reassigned = load_settings(&paths.settings_file).unwrap().unwrap();
+        reassigned.skill_destinations = vec![SkillDestination::new(
+            default.name.clone(),
+            reassigned_dir.to_string_lossy().into_owned(),
+        )];
+        save_settings(&paths.settings_file, &reassigned).unwrap();
+        let err = compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("not currently registered"), "got: {err}");
+        assert!(!reassigned_dir.exists());
+        assert!(!paths.skills_dir.join("alpha").exists());
+    }
+
+    #[test]
+    fn settings_status_shows_invalid_destinations_and_commands_repair_and_remove_by_identity() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths_in(&dir);
+        let checkout = dir.path().join("checkout");
+        fs::create_dir_all(checkout.join("agents")).unwrap();
+        let good_dir = dir.path().join("good-dest");
+        let bad_dir = dir.path().join("bad-dest");
+        let real_target = dir.path().join("real-target");
+        fs::create_dir_all(&good_dir).unwrap();
+        fs::create_dir_all(&real_target).unwrap();
+        let mut settings = Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = vec![
+            Destination::new("Good", good_dir.to_string_lossy().as_ref()),
+            Destination::new("Bad", bad_dir.to_string_lossy().as_ref()),
+        ];
+        save_settings(&paths.settings_file, &settings).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_target, &bad_dir).unwrap();
+        #[cfg(not(unix))]
+        fs::write(&bad_dir, b"not a directory").unwrap();
+
+        let resp = compose_settings_status(&paths);
+        assert_eq!(
+            resp.destinations.len(),
+            2,
+            "invalid persisted destinations must remain visible in Settings"
+        );
+        assert_eq!(resp.destinations[0].name, "Good");
+        assert!(resp.destinations[0].validation_error.is_none());
+        assert_eq!(resp.destinations[1].name, "Bad");
+        assert!(resp.destinations[1]
+            .validation_error
+            .as_deref()
+            .unwrap()
+            .contains("symlink"));
+        let scoped = paths
+            .clone()
+            .with_settings(&Settings::new(checkout.to_string_lossy().into_owned()))
+            .unwrap();
+        assert!(
+            load_destinations(&scoped).is_err(),
+            "operational reader must still reject the invalid list"
+        );
+
+        let repaired_path = dir.path().join("repaired-dest");
+        let repaired = compose_update_destination(
+            &paths,
+            "Bad",
+            bad_dir.to_string_lossy().as_ref(),
+            "Bad",
+            repaired_path.to_string_lossy().as_ref(),
+        )
+        .unwrap();
+        assert_eq!(repaired.len(), 2);
+        assert!(repaired.iter().all(|d| d.validation_error.is_none()));
+        assert_eq!(repaired[1].path, repaired_path.to_string_lossy());
+
+        let before = fs::read(&paths.settings_file).unwrap();
+        let err = compose_remove_destination(
+            &paths,
+            "Good",
+            dir.path().join("different-path").to_string_lossy().as_ref(),
+        )
+        .unwrap_err();
+        assert!(err.contains("not currently registered"), "got: {err}");
+        assert_eq!(
+            fs::read(&paths.settings_file).unwrap(),
+            before,
+            "wrong original path must not remove a same-name destination"
+        );
+
+        let removed =
+            compose_remove_destination(&paths, "Good", good_dir.to_string_lossy().as_ref())
+                .unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].name, "Bad");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_status_dto_keeps_persisted_original_path_for_identity_checks() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths_in(&dir);
+        let checkout = dir.path().join("checkout");
+        fs::create_dir_all(checkout.join("agents")).unwrap();
+        let real_parent = dir.path().join("real-parent");
+        fs::create_dir_all(real_parent.join("agents")).unwrap();
+        let link_parent = dir.path().join("link-parent");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+        let raw_path = link_parent.join("agents");
+        let canonical_path = real_parent.join("agents");
+        let mut settings = Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = vec![Destination::new(
+            "Alias",
+            raw_path.to_string_lossy().into_owned(),
+        )];
+        save_settings(&paths.settings_file, &settings).unwrap();
+
+        let resp = compose_settings_status(&paths);
+        assert_eq!(
+            resp.destinations[0].path,
+            raw_path.to_string_lossy(),
+            "DTO must expose the persisted path, not its canonicalized ancestor target"
+        );
+        let before = fs::read(&paths.settings_file).unwrap();
+        let err = compose_update_destination(
+            &paths,
+            "Alias",
+            canonical_path.to_string_lossy().as_ref(),
+            "Alias",
+            dir.path().join("new/agents").to_string_lossy().as_ref(),
+        )
+        .unwrap_err();
+        assert!(err.contains("not currently registered"), "got: {err}");
+        assert_eq!(fs::read(&paths.settings_file).unwrap(), before);
+
+        let updated = compose_update_destination(
+            &paths,
+            "Alias",
+            resp.destinations[0].path.as_str(),
+            "Alias",
+            dir.path().join("new/agents").to_string_lossy().as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            updated[0].path,
+            dir.path().join("new/agents").to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn settings_status_reports_real_directory_states_and_suggestions_without_writing() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths_in(&dir);
+        let checkout = dir.path().join("checkout");
+        fs::create_dir_all(checkout.join("agents")).unwrap();
+        let available_dest = dir.path().join("available-dest");
+        fs::create_dir_all(&available_dest).unwrap();
+        let opencode_root = paths.target_dir.parent().unwrap().to_path_buf();
+        let codex_root = dir.path().join(".codex");
+        fs::create_dir_all(&opencode_root).unwrap();
+        fs::create_dir_all(&codex_root).unwrap();
+        let mut settings = Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = vec![
+            Destination::new("Available", available_dest.to_string_lossy().as_ref()),
+            Destination::new(
+                "Missing",
+                dir.path().join("missing-dest").to_string_lossy().as_ref(),
+            ),
+        ];
+        save_settings(&paths.settings_file, &settings).unwrap();
+        let before = fs::read(&paths.settings_file).unwrap();
+
+        let resp = compose_settings_status(&paths);
+        assert_eq!(resp.checkout_directory, Some(DirectoryState::Available));
+        assert_eq!(resp.destinations.len(), 2);
+        assert_eq!(
+            resp.destinations[0].directory_state,
+            DirectoryState::Available
+        );
+        assert_eq!(
+            resp.destinations[1].directory_state,
+            DirectoryState::Missing
+        );
+        assert_eq!(resp.suggestions.len(), 2);
+        assert_eq!(resp.suggestions[0].tool, "opencode");
+        assert_eq!(
+            resp.suggestions[0].path,
+            opencode_root.join("agents").to_string_lossy()
+        );
+        assert_eq!(resp.suggestions[1].tool, "codex");
+        assert_eq!(
+            resp.suggestions[1].path,
+            codex_root.join("agents").to_string_lossy()
+        );
+        assert_eq!(resp.suggestions[0].directory_state, DirectoryState::Missing);
+        assert_eq!(
+            fs::read(&paths.settings_file).unwrap(),
+            before,
+            "detection must never auto-register destinations or rewrite settings"
+        );
+
+        let custom_codex = dir.path().join("custom-codex");
+        fs::create_dir_all(&custom_codex).unwrap();
+        let resp = crate::compose_settings_status_with_codex_home(&paths, Some(&custom_codex));
+        assert_eq!(resp.suggestions.len(), 2);
+        assert_eq!(
+            resp.suggestions[1].path,
+            custom_codex.join("agents").to_string_lossy()
+        );
+
+        // A suggestion already registered under the same normalized path
+        // is not offered again.
+        compose_add_destination(
+            &paths,
+            "OC",
+            opencode_root.join("agents").to_string_lossy().as_ref(),
+        )
+        .unwrap();
+        let resp = compose_settings_status(&paths);
+        assert_eq!(resp.suggestions.len(), 1);
+        assert_eq!(resp.suggestions[0].tool, "codex");
+    }
+
+    #[test]
+    fn settings_status_checkout_directory_state_reports_missing_and_inaccessible() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths_in(&dir);
+        let missing = dir.path().join("does-not-exist");
+        save_settings(
+            &paths.settings_file,
+            &Settings::new(missing.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        let resp = compose_settings_status(&paths);
+        assert_eq!(resp.checkout_directory, Some(DirectoryState::Missing));
+
+        let not_a_dir = dir.path().join("file-not-dir");
+        fs::write(&not_a_dir, b"x").unwrap();
+        save_settings(
+            &paths.settings_file,
+            &Settings::new(not_a_dir.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        let resp = compose_settings_status(&paths);
+        assert!(matches!(
+            resp.checkout_directory,
+            Some(DirectoryState::Inaccessible { ref reason }) if reason.contains("not a directory")
+        ));
+    }
+
+    #[test]
+    fn pick_directory_returns_selected_absolute_directory_from_native_dialog() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let target = dir.path().join("agents");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let mut calls = Vec::new();
+        let result = pick_directory_with(
+            None,
+            Some(":0"),
+            None,
+            Some("KDE"),
+            Some(home.to_str().unwrap()),
+            &mut |dialog, start| {
+                calls.push((dialog, start.map(str::to_string)));
+                Ok(DialogOutput {
+                    code: Some(0),
+                    stdout: format!("{}\n", target.display()).into_bytes(),
+                    stderr: Vec::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(result, Some(target.to_string_lossy().into_owned()));
+        assert_eq!(
+            calls,
+            vec![(
+                NativeDirectoryDialog::KDialog,
+                Some(home.to_string_lossy().into_owned())
+            )],
+            "KDE uses kdialog and starts at the supplied home directory"
+        );
+    }
+
+    #[test]
+    fn pick_directory_cancel_returns_none_and_zenity_errors_are_explicit() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().to_str().unwrap();
+        let cancelled = pick_directory_with(
+            None,
+            Some(":0"),
+            None,
+            Some("GNOME"),
+            Some(home),
+            &mut |_, _| {
+                Ok(DialogOutput {
+                    code: Some(1),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(cancelled, None);
+
+        let error = pick_directory_with(
+            None,
+            Some(":0"),
+            None,
+            Some("GNOME"),
+            Some(home),
+            &mut |_, _| {
+                Ok(DialogOutput {
+                    code: Some(1),
+                    stdout: Vec::new(),
+                    stderr: b"cannot open display".to_vec(),
+                })
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("zenity failed: cannot open display"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn pick_directory_rejects_headless_missing_tools_and_bad_selections() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("not-a-dir.txt");
+        fs::write(&file, b"x").unwrap();
+        let home = dir.path().to_str().unwrap();
+
+        let mut called = false;
+        let headless =
+            pick_directory_with(None, None, None, Some("KDE"), Some(home), &mut |_, _| {
+                called = true;
+                Err(DialogLaunchError::NotFound)
+            })
+            .unwrap_err();
+        assert!(headless.contains("no graphical display"), "got: {headless}");
+        assert!(!called, "headless check must not spawn a dialog");
+
+        let mut tried = Vec::new();
+        let missing = pick_directory_with(
+            None,
+            None,
+            Some("wayland-0"),
+            Some("KDE"),
+            Some(home),
+            &mut |dialog, _| {
+                tried.push(dialog);
+                Err::<DialogOutput, _>(DialogLaunchError::NotFound)
+            },
+        )
+        .unwrap_err();
+        assert!(
+            missing.contains("install zenity or kdialog"),
+            "got: {missing}"
+        );
+        assert_eq!(
+            tried,
+            vec![
+                NativeDirectoryDialog::KDialog,
+                NativeDirectoryDialog::Zenity
+            ]
+        );
+
+        assert!(normalize_picked_directory("relative/folder")
+            .unwrap_err()
+            .contains("non-absolute"));
+        assert!(normalize_picked_directory(file.to_str().unwrap())
+            .unwrap_err()
+            .contains("not a directory"));
+        assert!(normalize_picked_directory("")
+            .unwrap_err()
+            .contains("empty"));
+    }
+
+    #[test]
+    fn pick_directory_rejects_invalid_utf8_and_strips_only_dialog_delimiter() {
+        let dir = TempDir::new().unwrap();
+        let newline_target = dir.path().join("folder\n");
+        fs::create_dir_all(&newline_target).unwrap();
+        let newline_path = newline_target.to_string_lossy().into_owned();
+        assert_eq!(
+            normalize_picked_directory(&format!("{newline_path}\n")).unwrap(),
+            newline_path,
+            "only the dialog delimiter is removed; the trailing newline in the path stays"
+        );
+        assert_eq!(
+            normalize_picked_directory(&format!("{newline_path}\r\n")).unwrap(),
+            newline_path,
+            "CRLF delimiter is removed without touching the path newline"
+        );
+
+        let plain_path = dir.path().to_string_lossy().into_owned();
+        assert_eq!(normalize_picked_directory(&plain_path).unwrap(), plain_path);
+
+        let invalid_stdout =
+            pick_directory_with(None, Some(":0"), None, Some("KDE"), None, &mut |_, _| {
+                Ok(DialogOutput {
+                    code: Some(0),
+                    stdout: vec![b'/', 0xff],
+                    stderr: Vec::new(),
+                })
+            })
+            .unwrap_err();
+        assert!(
+            invalid_stdout.contains("invalid UTF-8"),
+            "got: {invalid_stdout}"
+        );
+
+        let invalid_stderr =
+            pick_directory_with(None, Some(":0"), None, Some("KDE"), None, &mut |_, _| {
+                Ok(DialogOutput {
+                    code: Some(1),
+                    stdout: Vec::new(),
+                    stderr: vec![0xff],
+                })
+            })
+            .unwrap_err();
+        assert!(
+            invalid_stderr.contains("invalid UTF-8"),
+            "got: {invalid_stderr}"
+        );
+    }
+
+    #[test]
+    fn pick_directory_falls_back_to_zenity_when_kdialog_is_missing() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("agents");
+        fs::create_dir_all(&target).unwrap();
+        let mut tried = Vec::new();
+        let result = pick_directory_with(
+            Some(target.to_str().unwrap()),
+            Some(":0"),
+            None,
+            Some("KDE"),
+            None,
+            &mut |dialog, start| {
+                tried.push((dialog, start.map(str::to_string)));
+                match dialog {
+                    NativeDirectoryDialog::KDialog => Err(DialogLaunchError::NotFound),
+                    NativeDirectoryDialog::Zenity => Ok(DialogOutput {
+                        code: Some(0),
+                        stdout: format!("{}\n", target.display()).into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(result, Some(target.to_string_lossy().into_owned()));
+        assert_eq!(
+            tried,
+            vec![
+                (
+                    NativeDirectoryDialog::KDialog,
+                    Some(target.to_string_lossy().into_owned())
+                ),
+                (
+                    NativeDirectoryDialog::Zenity,
+                    Some(target.to_string_lossy().into_owned())
+                ),
+            ]
+        );
+        assert_eq!(
+            dialog_candidates(Some("GNOME")),
+            [
+                NativeDirectoryDialog::Zenity,
+                NativeDirectoryDialog::KDialog
+            ]
         );
     }
 
@@ -1517,20 +3651,66 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (paths, _) = plan_fixture(&dir);
         for wire in [
-            r#"{"kind":"sync_agents","target":"opencode"}"#,
-            r#"{"kind":"sync_agents","target":"pi"}"#,
-            r#"{"kind":"install_skills"}"#,
+            serde_json::json!({
+                "kind": "sync_agents",
+                "destination": "OpenCode",
+                "destination_path": paths.target_dir.to_string_lossy(),
+            }),
+            serde_json::json!({
+                "kind": "sync_agents",
+                "destination": "Pi",
+                "destination_path": paths.pi_target_dir.to_string_lossy(),
+            }),
+            serde_json::json!({"kind": "install_skills"}),
         ] {
-            let request: OperationRequest = serde_json::from_str(wire).unwrap();
-            let plan = compose_operation_plan(&paths, request.clone()).unwrap();
+            let request: OperationRequest = serde_json::from_value(wire.clone()).unwrap();
+            let plan = compose_operation_plan(&paths, request).unwrap();
             let json = serde_json::to_value(plan).unwrap();
-            let req = serde_json::to_value(request).unwrap();
-            assert_eq!(json["kind"], req["kind"]);
-            assert_eq!(json.get("target"), req.get("target"));
+            assert_eq!(json["kind"], wire["kind"]);
+            assert!(json.get("destination").and_then(|v| v.as_str()).is_some());
+            if wire["kind"] == "install_skills" {
+                assert!(json
+                    .get("destination_path")
+                    .and_then(|v| v.as_str())
+                    .is_some());
+            }
             assert!(json["rows"].is_array());
             assert!(json["rows"][0]["status"].is_string());
+            if wire["kind"] == "install_skills" {
+                assert!(json["rows"][0]["destination"].is_string());
+                assert!(json["rows"][0]["destination_path"].is_string());
+            } else {
+                assert!(json["rows"][0].get("destination").is_none());
+            }
         }
         assert!(include_str!("lib.rs").contains("            operation_plan,"));
+        assert!(include_str!("lib.rs").contains("            list_skill_destinations,"));
+        assert!(include_str!("lib.rs").contains("            add_skill_destination,"));
+        assert!(include_str!("lib.rs").contains("            update_skill_destination,"));
+        assert!(include_str!("lib.rs").contains("            remove_skill_destination,"));
+        let source = include_str!("lib.rs");
+        let start = source
+            .find(".invoke_handler(tauri::generate_handler![")
+            .expect("invoke handler present");
+        let end = source[start..].find("])").unwrap() + start;
+        let handler = &source[start..end];
+        for retired in [
+            "list_profiles",
+            "current_profile",
+            "read_profile",
+            "create_profile",
+            "update_profile",
+            "delete_profile",
+            "profile_effective",
+            "profile_preview",
+            "profile_apply",
+            "activate_profile",
+        ] {
+            assert!(
+                !handler.contains(retired),
+                "retired Tauri profile command must not be registered: {retired}"
+            );
+        }
     }
 
     /// `Empty`: no `settings.json` → the helper surfaces
@@ -1547,6 +3727,10 @@ mod tests {
             SettingsResponse {
                 settings_file: paths.settings_file.to_string_lossy().into_owned(),
                 status: SettingsStatus::Empty,
+                destinations: Vec::new(),
+                skill_destinations: Vec::new(),
+                checkout_directory: None,
+                suggestions: Vec::new(),
             }
         );
     }
@@ -1677,7 +3861,7 @@ mod tests {
     fn projection_drops_prompt_and_permissions() {
         let agent = make_agent("helper", AgentMode::subagent);
 
-        let summary = project_agent(agent);
+        let summary = project_agent(&agent);
         assert_eq!(summary.name, "helper");
         assert_eq!(summary.mode, "subagent");
         assert_eq!(summary.model.as_deref(), Some("prov/helper"));
@@ -1691,9 +3875,15 @@ mod tests {
         let keys: std::collections::BTreeSet<&str> = obj.keys().map(String::as_str).collect();
         assert_eq!(
             keys,
-            ["description", "mode", "model", "name"]
-                .into_iter()
-                .collect()
+            [
+                "description",
+                "fallback_models",
+                "mode",
+                "model",
+                "name"
+            ]
+            .into_iter()
+            .collect()
         );
         let serialized = serde_json::to_string(&summary).unwrap();
         assert!(
@@ -1727,17 +3917,29 @@ mod tests {
 
         let settings = compose_settings_status(&paths);
         // Schema pin on settings payload: top-level keys are
-        // exactly `settings_file` + `status`; the Ready arm
-        // carries only `checkout_path`; nothing else can leak
-        // prompt or permission data.
+        // exactly the Settings projection fields (settings_file,
+        // status, destinations, checkout_directory, suggestions);
+        // the Ready arm carries only `checkout_path`; nothing else
+        // can leak prompt or permission data.
         let value = serde_json::to_value(&settings).unwrap();
         let obj = value.as_object().unwrap();
         assert_eq!(
             obj.keys()
                 .map(String::as_str)
                 .collect::<std::collections::BTreeSet<_>>(),
-            ["settings_file", "status"].into_iter().collect()
+            [
+                "checkout_directory",
+                "destinations",
+                "settings_file",
+                "skill_destinations",
+                "status",
+                "suggestions",
+            ]
+            .into_iter()
+            .collect()
         );
+        assert!(!value.to_string().contains("TOP SECRET PROMPT"));
+        assert!(!value.to_string().contains("permission"));
 
         let list = compose_agents_list(&paths);
         // Sanity: the fixture must parse; otherwise this
@@ -1767,9 +3969,15 @@ mod tests {
             .collect();
         assert_eq!(
             summary_keys,
-            ["description", "mode", "model", "name"]
-                .into_iter()
-                .collect()
+            [
+                "description",
+                "fallback_models",
+                "mode",
+                "model",
+                "name"
+            ]
+            .into_iter()
+            .collect()
         );
 
         // Negative pin: `prompt` and `permissions` must not
@@ -2260,7 +4468,7 @@ mod tests {
     }
 
     #[test]
-    fn editor_rename_preserves_root_partial_failure_without_rollback() {
+    fn editor_rename_invalid_material_keeps_original_without_destination() {
         let dir = TempDir::new().unwrap();
         let paths = ready_paths_with_seed_agent(
             &dir,
@@ -2271,15 +4479,19 @@ mod tests {
         let before = fs::read(&source).unwrap();
         let (mut dto, context) = compose_load_agent_for_edit(&paths, "scout").unwrap();
         dto.name = "renamed".into();
-        dto.description.clear(); // Root save validation happens after root rename.
+        dto.description.clear();
         assert_eq!(
             compose_save_agent_edit(&paths, context, dto).unwrap_err(),
             "save: description must not be empty"
         );
-        assert!(!source.exists());
-        assert_eq!(
-            fs::read(dir.path().join("checkout/agents/renamed.md")).unwrap(),
-            before
+        assert!(
+            source.is_file(),
+            "invalid rename must keep the original file"
+        );
+        assert_eq!(fs::read(&source).unwrap(), before);
+        assert!(
+            !dir.path().join("checkout/agents/renamed.md").exists(),
+            "invalid rename must not create the destination"
         );
     }
 
@@ -2845,6 +5057,8 @@ mod tests {
             checkout_path: String::new(),
             original_name: Some(dto.name.clone()),
             prior_hash: Some("a".repeat(64)),
+            profile_id: String::new(),
+            profile_revision: String::new(),
         };
         let err = compose_save_agent_edit(&paths, empty_ctx, dto).unwrap_err();
         assert!(
@@ -3295,5 +5509,600 @@ mod tests {
             decoy_bytes.contains("DECOY"),
             "default canonical_dir must not have been written, got: {decoy_bytes}"
         );
+    }
+
+    #[test]
+    fn p1_editor_guard_accepts_checkout_trailing_separator_switch_for_shared_paths() {
+        for load_with_separator in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let paths = ready_paths_with_seed_agent(
+                &dir,
+                "scout",
+                "---\ndescription: x\nmode: subagent\n---\nbody\n",
+            );
+            let checkout = dir.path().join("checkout");
+            let agents = checkout.join("agents");
+            let plain = checkout.to_string_lossy().into_owned();
+            let with_separator = format!("{plain}/");
+            let loaded = if load_with_separator {
+                with_separator.clone()
+            } else {
+                plain.clone()
+            };
+            let saved = if load_with_separator {
+                plain.clone()
+            } else {
+                with_separator.clone()
+            };
+            let mut settings = load_settings(&paths.settings_file).unwrap().unwrap();
+            settings.checkout_path = loaded.clone();
+            save_settings(&paths.settings_file, &settings).unwrap();
+
+            let (mut dto, context) = compose_load_agent_for_edit(&paths, "scout").unwrap();
+            dto.prompt = format!("EDITED trailing={load_with_separator}");
+            // Only the trailing separator changes before saving.
+            let mut settings = load_settings(&paths.settings_file).unwrap().unwrap();
+            settings.checkout_path = saved.clone();
+            save_settings(&paths.settings_file, &settings).unwrap();
+            compose_save_agent_edit(&paths, context, dto).unwrap();
+            let bytes = fs::read_to_string(agents.join("scout.md")).unwrap();
+            assert!(bytes.contains(&format!("EDITED trailing={load_with_separator}")));
+
+            // Deleting through the same shared guard also accepts the
+            // equivalent spelling switch.
+            let (_, context) = compose_load_agent_for_edit(&paths, "scout").unwrap();
+            let mut settings = load_settings(&paths.settings_file).unwrap().unwrap();
+            settings.checkout_path = loaded;
+            save_settings(&paths.settings_file, &settings).unwrap();
+            compose_delete_agent_edit(&paths, context).unwrap();
+            assert!(!agents.join("scout.md").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p1_editor_guard_rejects_other_checkout_and_symlink_checkout_alias() {
+        let dir = TempDir::new().unwrap();
+        let paths = ready_paths_with_seed_agent(
+            &dir,
+            "scout",
+            "---\ndescription: x\nmode: subagent\n---\nbody A\n",
+        );
+        let checkout = dir.path().join("checkout");
+        let agent_file = checkout.join("agents/scout.md");
+        let original = fs::read_to_string(&agent_file).unwrap();
+        let (mut dto, context) = compose_load_agent_for_edit(&paths, "scout").unwrap();
+        dto.prompt = "MUST NOT SAVE".to_string();
+
+        // Switching the configured checkout to a different real checkout
+        // must still reject the save.
+        let other = dir.path().join("other-checkout");
+        fs::create_dir_all(other.join("agents")).unwrap();
+        write_md(
+            &other.join("agents"),
+            "scout",
+            "---\ndescription: other\nmode: subagent\n---\nbody B\n",
+        );
+        let other_file = other.join("agents/scout.md");
+        let other_before = fs::read_to_string(&other_file).unwrap();
+        let mut settings = load_settings(&paths.settings_file).unwrap().unwrap();
+        settings.checkout_path = other.to_string_lossy().into_owned();
+        save_settings(&paths.settings_file, &settings).unwrap();
+        let err = compose_save_agent_edit(&paths, context.clone(), dto.clone()).unwrap_err();
+        assert!(err.contains("configured checkout changed"), "got: {err}");
+        assert_eq!(fs::read_to_string(&agent_file).unwrap(), original);
+        assert_eq!(fs::read_to_string(&other_file).unwrap(), other_before);
+
+        // Restore the real checkout, then present a symlink alias as the
+        // editor context checkout. Lexical comparison must reject it, not
+        // canonicalize it into equality.
+        settings.checkout_path = checkout.to_string_lossy().into_owned();
+        save_settings(&paths.settings_file, &settings).unwrap();
+        let alias = dir.path().join("checkout-alias");
+        std::os::unix::fs::symlink(&checkout, &alias).unwrap();
+        let mut alias_context = context.clone();
+        alias_context.checkout_path = alias.to_string_lossy().into_owned();
+        let err = compose_save_agent_edit(&paths, alias_context, dto.clone()).unwrap_err();
+        assert!(err.contains("configured checkout changed"), "got: {err}");
+        assert_eq!(fs::read_to_string(&agent_file).unwrap(), original);
+
+        // A configured symlink checkout is refused by the ready-checkout
+        // validation before any write.
+        settings.checkout_path = alias.to_string_lossy().into_owned();
+        save_settings(&paths.settings_file, &settings).unwrap();
+        let err = compose_save_agent_edit(&paths, context, dto).unwrap_err();
+        assert!(err.contains("configured checkout is stale"), "got: {err}");
+        assert_eq!(fs::read_to_string(&agent_file).unwrap(), original);
+    }
+
+    #[test]
+    fn operation_plan_sync_agent_scope_limits_rows_and_rejects_traversal() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = plan_fixture(&dir);
+        let before = plan_tree(dir.path());
+        let request = OperationRequest::SyncAgents {
+            destination: "OpenCode".to_string(),
+            destination_path: paths.target_dir.to_string_lossy().into_owned(),
+            agent: Some("scout.md".to_string()),
+        };
+        let plan = compose_operation_plan(&paths, request).unwrap();
+        assert_eq!(plan.rows.len(), 1);
+        assert_eq!(plan.rows[0].name, "scout.md");
+
+        let missing = compose_operation_plan(
+            &paths,
+            OperationRequest::SyncAgents {
+                destination: "OpenCode".to_string(),
+                destination_path: paths.target_dir.to_string_lossy().into_owned(),
+                agent: Some("missing.md".to_string()),
+            },
+        )
+        .unwrap();
+        assert!(missing.rows.is_empty());
+
+        for bad in ["../scout.md", "sub/scout.md", "scout", "scout.txt"] {
+            let err = compose_operation_plan(
+                &paths,
+                OperationRequest::SyncAgents {
+                    destination: "OpenCode".to_string(),
+                    destination_path: paths.target_dir.to_string_lossy().into_owned(),
+                    agent: Some(bad.to_string()),
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains("plain .md file name"), "{bad}: {err}");
+        }
+        assert_eq!(plan_tree(dir.path()), before);
+    }
+
+    #[test]
+    fn operation_plan_skills_scope_limits_rows_and_rejects_invalid_names() {
+        let dir = TempDir::new().unwrap();
+        let (paths, checkout) = plan_fixture(&dir);
+        let other = checkout.join("skills").join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(
+            other.join("SKILL.md"),
+            "---\nname: other\ndescription: Other skill\n---\nbody\n",
+        )
+        .unwrap();
+        let before = plan_tree(dir.path());
+        let all = compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(all.rows.len(), 2);
+
+        let scoped = compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: Some("example".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(scoped.rows.len(), 1);
+        assert_eq!(scoped.rows[0].name, "example");
+        assert_eq!(scoped.rows[0].status, "install");
+
+        for (bad, expected) in [
+            ("../example", "exactly one directory component"),
+            ("sub/example", "exactly one directory component"),
+            ("", "empty skill name"),
+            (".", "exactly one directory component"),
+            ("..", "exactly one directory component"),
+        ] {
+            let err = compose_operation_plan(
+                &paths,
+                OperationRequest::InstallSkills {
+                    destination: None,
+                    destination_path: None,
+                    skill: Some(bad.to_string()),
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains(expected), "{bad:?}: {err}");
+        }
+        let err = compose_operation_plan(
+            &paths,
+            OperationRequest::InstallSkills {
+                destination: None,
+                destination_path: None,
+                skill: Some("missing".to_string()),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("not in the canonical skills plan"), "{err}");
+        assert_eq!(plan_tree(dir.path()), before);
+    }
+
+    #[test]
+    fn compose_sync_diff_reads_only_requested_registered_plan_file() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = plan_fixture(&dir);
+        fs::create_dir_all(&paths.target_dir).unwrap();
+        fs::write(paths.target_dir.join("scout.md"), "external scout bytes\n").unwrap();
+        fs::write(
+            paths.target_dir.join("secret.md"),
+            "TOP SECRET OTHER FILE\n",
+        )
+        .unwrap();
+        let before = plan_tree(dir.path());
+
+        let response = compose_sync_diff(
+            &paths,
+            "OpenCode",
+            paths.target_dir.to_string_lossy().as_ref(),
+            "scout.md",
+        )
+        .unwrap();
+        assert_eq!(response.destination, "OpenCode");
+        assert_eq!(
+            response.destination_path,
+            paths.target_dir.to_string_lossy()
+        );
+        assert_eq!(response.filename, "scout.md");
+        assert_eq!(response.status, "conflict");
+        assert!(response
+            .source_text
+            .as_deref()
+            .unwrap()
+            .contains("scout description"));
+        assert_eq!(
+            response.target_text.as_deref(),
+            Some("external scout bytes\n")
+        );
+        assert!(response.source_hash.is_some());
+        assert!(response.target_hash.is_some());
+        assert!(response.diff.contains("--- source (rendered)"));
+        assert!(response.diff.contains("+ external scout bytes"));
+        let serialized = serde_json::to_string(&response).unwrap();
+        assert!(!serialized.contains("TOP SECRET OTHER FILE"));
+
+        for (destination, destination_path, filename, expected) in [
+            (
+                "OpenCode",
+                paths.target_dir.to_string_lossy().into_owned(),
+                "../scout.md".to_string(),
+                "plain .md file name",
+            ),
+            (
+                "OpenCode",
+                paths.target_dir.to_string_lossy().into_owned(),
+                "secret.txt".to_string(),
+                "plain .md file name",
+            ),
+            (
+                "OpenCode",
+                paths.target_dir.to_string_lossy().into_owned(),
+                "missing.md".to_string(),
+                "not in the current sync plan",
+            ),
+            (
+                "Unregistered",
+                paths.target_dir.to_string_lossy().into_owned(),
+                "scout.md".to_string(),
+                "not registered",
+            ),
+            (
+                "OpenCode",
+                paths.pi_target_dir.to_string_lossy().into_owned(),
+                "scout.md".to_string(),
+                "path changed",
+            ),
+        ] {
+            let err =
+                compose_sync_diff(&paths, destination, &destination_path, &filename).unwrap_err();
+            assert!(err.contains(expected), "{filename}: {err}");
+        }
+        assert_eq!(plan_tree(dir.path()), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_and_diff_reject_symlink_alias_after_reassignment() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = plan_fixture(&dir);
+        fs::create_dir_all(&paths.target_dir).unwrap();
+        let alias = dir.path().join("alias-to-opencode");
+        std::os::unix::fs::symlink(&paths.target_dir, &alias).unwrap();
+        let original = paths.target_dir.to_string_lossy().into_owned();
+        let stale_alias = alias.to_string_lossy().into_owned();
+
+        let err = compose_operation_plan(
+            &paths,
+            OperationRequest::SyncAgents {
+                destination: "OpenCode".to_string(),
+                destination_path: stale_alias.clone(),
+                agent: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("path changed"), "got: {err}");
+        let plan = compose_operation_plan(
+            &paths,
+            OperationRequest::SyncAgents {
+                destination: "OpenCode".to_string(),
+                destination_path: original.clone(),
+                agent: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.rows.len(), 1);
+
+        let err = compose_sync_diff(&paths, "OpenCode", &stale_alias, "scout.md").unwrap_err();
+        assert!(err.contains("path changed"), "got: {err}");
+        let diff = compose_sync_diff(&paths, "OpenCode", &original, "scout.md").unwrap();
+        assert_eq!(diff.filename, "scout.md");
+        assert_eq!(diff.status, "not installed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destination_emission_preserves_trailing_slash_and_plan_diff_accept_it() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = plan_fixture(&dir);
+        let target = dir.path().join("slash-team");
+        fs::create_dir_all(&target).unwrap();
+        let raw_with_slash = format!("{}/", target.to_string_lossy());
+        let listed = compose_add_destination(&paths, "Slash", &raw_with_slash).unwrap();
+        let slash_view = listed
+            .iter()
+            .find(|view| view.name == "Slash")
+            .expect("new destination");
+        assert_eq!(slash_view.path, raw_with_slash);
+        let listed = compose_list_destinations(&paths).unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .find(|view| view.name == "Slash")
+                .unwrap()
+                .path,
+            raw_with_slash
+        );
+        let status = compose_settings_status(&paths);
+        assert_eq!(
+            status
+                .destinations
+                .iter()
+                .find(|view| view.name == "Slash")
+                .unwrap()
+                .path,
+            raw_with_slash
+        );
+
+        let plan = compose_operation_plan(
+            &paths,
+            OperationRequest::SyncAgents {
+                destination: "Slash".to_string(),
+                destination_path: raw_with_slash.clone(),
+                agent: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.rows.len(), 1);
+        let diff = compose_sync_diff(&paths, "Slash", &raw_with_slash, "scout.md").unwrap();
+        assert_eq!(diff.destination_path, raw_with_slash);
+        assert_eq!(diff.filename, "scout.md");
+
+        let err = compose_operation_plan(
+            &paths,
+            OperationRequest::SyncAgents {
+                destination: "Slash".to_string(),
+                destination_path: target.to_string_lossy().into_owned(),
+                agent: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("path changed"), "got: {err}");
+    }
+
+    #[test]
+    fn legacy_active_profile_and_profile_files_are_ignored_across_list_edit_save_and_base_plan() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths_in(&dir);
+        let checkout = dir.path().join("checkout");
+        let agents_dir = checkout.join("agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        write_md(
+            &agents_dir,
+            "worker",
+            "---\ndescription: Base worker\nmode: subagent\nmodel: prov/base#high\nfallbackModels: [\"prov/fallback#low\", \"prov/base#high\"]\n---\nBase body\n",
+        );
+        let dest = dir.path().join("team");
+        fs::create_dir_all(&dest).unwrap();
+        let profiles_dir = checkout.join("profiles");
+        fs::create_dir_all(&profiles_dir).unwrap();
+        let fast = profiles_dir.join("fast.json");
+        fs::write(
+            &fast,
+            br#"{"name":"Fast","description":"backup","agents":{"worker":{"model":"prov/override","fallback_models":["prov/fast#low"],"variant":"fast"}}}"#,
+        )
+        .unwrap();
+        let broken = profiles_dir.join("broken.json");
+        fs::write(&broken, b"{not-json").unwrap();
+        let fast_before = fs::read(&fast).unwrap();
+        let broken_before = fs::read(&broken).unwrap();
+
+        let settings_path = paths.settings_file.clone();
+        fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        let write_legacy_settings = |active: &str| {
+            fs::write(
+                &settings_path,
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "checkout_path": checkout.to_string_lossy(),
+                    "activeProfile": active,
+                    "destinations": [{ "name": "Team", "path": dest.to_string_lossy() }],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        write_legacy_settings("fast");
+        let settings_before = fs::read(&settings_path).unwrap();
+
+        let status = compose_settings_status(&paths);
+        assert!(matches!(status.status, SettingsStatus::Ready { .. }));
+
+        let list = compose_agents_list(&paths);
+        assert_eq!(list.error, None);
+        let worker = list.agents.iter().find(|a| a.name == "worker").unwrap();
+        assert_eq!(worker.model.as_deref(), Some("prov/base#high"));
+        assert_eq!(
+            worker.fallback_models,
+            vec!["prov/fallback#low".to_string(), "prov/base#high".to_string()]
+        );
+        let list_json = serde_json::to_value(&list).unwrap();
+        assert!(list_json["agents"][0].get("effective_model").is_none());
+        assert!(list_json["agents"][0]
+            .get("effective_fallback_models")
+            .is_none());
+
+        let (mut dto, context) = compose_load_agent_for_edit(&paths, "worker").unwrap();
+        assert_eq!(dto.model.as_deref(), Some("prov/base#high"));
+        assert_eq!(
+            dto.fallback_models,
+            Some(vec![
+                "prov/fallback#low".to_string(),
+                "prov/base#high".to_string(),
+            ])
+        );
+        let ctx_json = serde_json::to_value(&context).unwrap();
+        assert!(ctx_json.get("profile_id").is_none());
+        assert!(ctx_json.get("profile_revision").is_none());
+        assert_eq!(fs::read(&fast).unwrap(), fast_before);
+        assert_eq!(fs::read(&broken).unwrap(), broken_before);
+
+        dto.prompt = "Base body updated".into();
+        assert_eq!(
+            compose_save_agent_edit(&paths, context, dto).unwrap(),
+            "worker"
+        );
+        let saved_text = fs::read_to_string(agents_dir.join("worker.md")).unwrap();
+        assert!(saved_text.contains("Base body updated"));
+        assert!(saved_text.contains("prov/base#high"));
+        assert!(saved_text.contains("prov/fallback#low"));
+        assert!(!saved_text.contains("prov/override"));
+        assert_eq!(fs::read(&fast).unwrap(), fast_before);
+        assert_eq!(fs::read(&broken).unwrap(), broken_before);
+        assert_eq!(fs::read(&settings_path).unwrap(), settings_before);
+
+        // Loading a new-agent draft also ignores an invalid legacy profile.
+        write_legacy_settings("broken");
+        let (new_dto, new_context) = compose_load_new_agent_for_edit(&paths, "fresh").unwrap();
+        assert_eq!(new_dto.name, "fresh");
+        assert_eq!(new_dto.fallback_models, Some(Vec::new()));
+        assert!(serde_json::to_value(&new_context)
+            .unwrap()
+            .get("profile_id")
+            .is_none());
+        assert_eq!(fs::read(&broken).unwrap(), broken_before);
+
+        // Sync plan and diff read the canonical base, not profile overrides.
+        fs::write(dest.join("worker.md"), "external conflict\n").unwrap();
+        let plan = compose_operation_plan(
+            &paths,
+            OperationRequest::SyncAgents {
+                destination: "Team".to_string(),
+                destination_path: dest.to_string_lossy().into_owned(),
+                agent: None,
+            },
+        )
+        .unwrap();
+        let row = plan
+            .rows
+            .iter()
+            .find(|row| row.name == "worker.md")
+            .expect("worker plan row");
+        assert_eq!(row.status, "conflict");
+        assert_eq!(
+            row.source_hash,
+            agenthd::store::hash_file(&agents_dir.join("worker.md")).unwrap()
+        );
+        let diff =
+            compose_sync_diff(&paths, "Team", dest.to_string_lossy().as_ref(), "worker.md").unwrap();
+        let source_text = diff.source_text.unwrap();
+        assert!(source_text.contains("prov/base#high"));
+        assert!(source_text.contains("prov/fallback#low"));
+        assert!(!source_text.contains("prov/override"));
+        assert_eq!(fs::read(&fast).unwrap(), fast_before);
+        assert_eq!(fs::read(&broken).unwrap(), broken_before);
+    }
+
+    #[test]
+    fn obsolete_custom_profile_context_is_rejected_without_writing_base() {
+        let dir = TempDir::new().unwrap();
+        let paths = ready_paths_with_seed_agent(
+            &dir,
+            "scout",
+            "---\ndescription: scout\nmode: subagent\nmodel: prov/base#high\nfallbackModels: [\"prov/fb#low\"]\n---\nbase body\n",
+        );
+        let checkout = dir.path().join("checkout");
+        let source = checkout.join("agents/scout.md");
+        let source_before = fs::read(&source).unwrap();
+
+        let (mut dto, mut context) = compose_load_agent_for_edit(&paths, "scout").unwrap();
+        context.profile_id = "fast".into();
+        context.profile_revision = "rev-1".into();
+        dto.prompt = "contaminated".into();
+        let err = compose_save_agent_edit(&paths, context.clone(), dto.clone()).unwrap_err();
+        assert!(
+            err.contains("profiles are retired") && err.contains("fast"),
+            "got: {err}"
+        );
+        assert_eq!(fs::read(&source).unwrap(), source_before);
+        let delete_err = compose_delete_agent_edit(&paths, context).unwrap_err();
+        assert!(delete_err.contains("profiles are retired"), "got: {delete_err}");
+        assert_eq!(fs::read(&source).unwrap(), source_before);
+
+        let wire_context = serde_json::json!({
+            "checkout_path": checkout.to_string_lossy(),
+            "original_name": "scout",
+            "prior_hash": agenthd::store::hash_file(&source).unwrap().unwrap(),
+            "profile_id": "fast",
+            "profile_revision": "rev-1"
+        });
+        let wire_context: AgentEditContext = serde_json::from_value(wire_context).unwrap();
+        let err = compose_save_agent_edit(&paths, wire_context, dto).unwrap_err();
+        assert!(err.contains("profiles are retired"), "got: {err}");
+        assert_eq!(fs::read(&source).unwrap(), source_before);
+
+        let (mut dto2, mut stale_revision) =
+            compose_load_agent_for_edit(&paths, "scout").unwrap();
+        stale_revision.profile_id = "default".into();
+        stale_revision.profile_revision = "not-default".into();
+        dto2.prompt = "stale revision".into();
+        let err = compose_save_agent_edit(&paths, stale_revision, dto2).unwrap_err();
+        assert!(err.contains("stale profile revision"), "got: {err}");
+        assert_eq!(fs::read(&source).unwrap(), source_before);
+    }
+
+    #[test]
+    fn legacy_default_profile_context_still_writes_canonical_base() {
+        let dir = TempDir::new().unwrap();
+        let paths = ready_paths_with_seed_agent(
+            &dir,
+            "scout",
+            "---\ndescription: scout\nmode: subagent\nmodel: prov/base#high\nfallbackModels: [\"prov/fb#low\"]\n---\nbase body\n",
+        );
+        let checkout = dir.path().join("checkout");
+        let (mut dto, mut context) = compose_load_agent_for_edit(&paths, "scout").unwrap();
+        context.profile_id = "default".into();
+        context.profile_revision = "default".into();
+        dto.prompt = "legacy default update".into();
+        assert_eq!(
+            compose_save_agent_edit(&paths, context, dto).unwrap(),
+            "scout"
+        );
+        let saved = fs::read_to_string(checkout.join("agents/scout.md")).unwrap();
+        assert!(saved.contains("legacy default update"));
+        assert!(saved.contains("prov/base#high"));
+        assert!(saved.contains("prov/fb#low"));
     }
 }

@@ -24,7 +24,7 @@
 //!
 //! ## Wire contract
 //!
-//! The 14 Tauri commands are exposed as `POST /api/<command>`
+//! The Tauri command surface is exposed as `POST /api/<command>`
 //! with the same JS argument names the frontend passes to
 //! `invoke` (`checkoutPath`, `jobId`, `name`, `context`,
 //! `agent`, `request`), parsed as a JSON object body.
@@ -47,15 +47,19 @@
 //! plain POSTs exactly as on the desktop.
 
 use crate::jobs::{
-    cancel_operation, current_operation, guarded_short, operation_status,
-    permission_keys, start_operation, tool_catalog_status, EmitFnArc,
-    OperationError, OperationRegistry, OperationRequest, ToolStatusList,
+    cancel_operation, current_operation, guarded_short, guarded_short_result, operation_status,
+    permission_keys, start_operation, tool_catalog_status, EmitFnArc, OperationError,
+    OperationRegistry, OperationRequest, ToolStatusList,
 };
 use crate::{
-    compose_agents_list, compose_apply_checkout, compose_delete_agent_edit, compose_load_agent_for_edit,
-    compose_load_new_agent_for_edit, compose_operation_plan, compose_save_agent_edit,
-    compose_settings_status, require_plan_request, AgentEditContext, AgentEditDto,
-    AgentEditLoadResponse, AgentsList, SettingsResponse,
+    compose_add_destination, compose_add_skill_destination, compose_agents_list,
+    compose_apply_checkout, compose_delete_agent_edit, compose_list_destinations,
+    compose_list_skill_destinations, compose_load_agent_for_edit, compose_load_new_agent_for_edit,
+    compose_operation_plan, compose_remove_destination, compose_remove_skill_destination,
+    compose_save_agent_edit, compose_settings_status_with_environment, compose_sync_diff,
+    compose_update_destination, compose_update_skill_destination, pick_directory,
+    require_plan_request, AgentEditContext, AgentEditDto, AgentEditLoadResponse, AgentsList,
+    SettingsResponse,
 };
 use agenthd::store::Paths;
 use axum::{
@@ -75,6 +79,9 @@ use tokio::sync::broadcast;
 const INSTANCE_HEADER: &str = "x-agenthd-instance";
 const INSTANCE_EVENT: &str = "agenthd-instance";
 
+type DirectoryPickerFn = Arc<dyn Fn(Option<&str>) -> Result<Option<String>, String> + Send + Sync>;
+type PathsProviderFn = Arc<dyn Fn() -> Result<Paths, String> + Send + Sync>;
+
 #[derive(Clone)]
 struct WebState {
     registry: Arc<OperationRegistry>,
@@ -83,6 +90,14 @@ struct WebState {
     tx: broadcast::Sender<crate::jobs::CurrentView>,
     port: u16,
     instance: String,
+    directory_picker: DirectoryPickerFn,
+    paths_provider: PathsProviderFn,
+}
+
+impl WebState {
+    fn paths(&self) -> Result<Paths, String> {
+        (self.paths_provider)()
+    }
 }
 
 fn new_instance_id() -> String {
@@ -124,10 +139,7 @@ fn host_matches_listener(host: &str, port: u16) -> bool {
 }
 
 fn is_api_or_events(path: &str) -> bool {
-    path == "/api"
-        || path.starts_with("/api/")
-        || path == "/events"
-        || path.starts_with("/events/")
+    path == "/api" || path.starts_with("/api/") || path == "/events" || path.starts_with("/events/")
 }
 
 fn is_static_document_request(method: &Method, path: &str) -> bool {
@@ -241,8 +253,7 @@ fn check_request(req: &Request, port: u16) -> Option<Response> {
         };
         let allowed = sites.next().is_none()
             && (site == "same-origin"
-                || (site == "none"
-                    && is_static_document_request(req.method(), req.uri().path())));
+                || (site == "none" && is_static_document_request(req.method(), req.uri().path())));
         if !allowed {
             return Some(forbidden("cross-site request"));
         }
@@ -266,10 +277,7 @@ fn forbidden(msg: &'static str) -> Response {
 
 fn stamp_security_headers(resp: &mut Response) {
     let h = resp.headers_mut();
-    h.insert(
-        header::X_FRAME_OPTIONS,
-        HeaderValue::from_static("DENY"),
-    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
@@ -337,10 +345,7 @@ async fn json_body(req: Request) -> Result<HashMap<String, Value>, Response> {
         Err(_) => return Err(err_string("request body too large".into())),
     };
     match serde_json::from_slice::<Value>(&bytes) {
-        Ok(Value::Object(map)) => Ok(map
-            .into_iter()
-            .map(|(k, v)| (k, v))
-            .collect()),
+        Ok(Value::Object(map)) => Ok(map.into_iter().map(|(k, v)| (k, v)).collect()),
         Ok(_) => Err(err_string("request body must be a JSON object".into())),
         Err(e) => Err(err_string(format!("invalid JSON body: {e}"))),
     }
@@ -355,6 +360,17 @@ fn arg_string(body: &HashMap<String, Value>, key: &str) -> Result<String, Respon
         Some(Value::String(s)) => Ok(s.clone()),
         Some(_) => Err(err_string(format!("argument `{key}` must be a string"))),
         None => Err(err_string(format!("missing argument `{key}`"))),
+    }
+}
+
+fn arg_optional_string(
+    body: &HashMap<String, Value>,
+    key: &str,
+) -> Result<Option<String>, Response> {
+    match arg(body, key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(err_string(format!("argument `{key}` must be a string"))),
     }
 }
 
@@ -377,7 +393,7 @@ fn from_env_paths() -> Result<Paths, String> {
 // Command handlers: one per Tauri command, same JS arg names.
 // ---------------------------------------------------------------------------
 
-async fn cmd_operation_plan(State(_s): State<WebState>, req: Request) -> Response {
+async fn cmd_operation_plan(State(s): State<WebState>, req: Request) -> Response {
     let body = match json_body(req).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -390,7 +406,7 @@ async fn cmd_operation_plan(State(_s): State<WebState>, req: Request) -> Respons
     if let Err(e) = require_plan_request(&request) {
         return err_string(e);
     }
-    let paths = match from_env_paths() {
+    let paths = match s.paths() {
         Ok(p) => p,
         Err(e) => return err_string(e),
     };
@@ -400,21 +416,58 @@ async fn cmd_operation_plan(State(_s): State<WebState>, req: Request) -> Respons
     }
 }
 
-async fn cmd_settings_status(State(_s): State<WebState>, _req: Request) -> Response {
-    let response = match from_env_paths() {
-        Ok(paths) => compose_settings_status(&paths),
+async fn cmd_sync_diff(State(s): State<WebState>, req: Request) -> Response {
+    let body = match json_body(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let destination = match arg_string(&body, "destination") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let destination_path = match arg_string(&body, "destinationPath") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let filename = match arg_string(&body, "filename") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let paths = match s.paths() {
+        Ok(p) => p,
+        Err(e) => return err_string(e),
+    };
+    match compose_sync_diff(&paths, &destination, &destination_path, &filename) {
+        Ok(diff) => json_response(&diff),
+        Err(e) => err_string(e),
+    }
+}
+
+async fn cmd_settings_status(State(s): State<WebState>, _req: Request) -> Response {
+    let response = match s.paths() {
+        Ok(paths) => {
+            let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+            let path_env = std::env::var("PATH").ok();
+            compose_settings_status_with_environment(
+                &paths,
+                codex_home.as_deref(),
+                path_env.as_deref(),
+            )
+        }
         Err(e) => SettingsResponse {
             settings_file: String::new(),
-            status: crate::SettingsStatus::Error {
-                message: e,
-            },
+            status: crate::SettingsStatus::Error { message: e },
+            destinations: Vec::new(),
+            skill_destinations: Vec::new(),
+            checkout_directory: None,
+            suggestions: Vec::new(),
         },
     };
     json_response(&response)
 }
 
-async fn cmd_list_agents(State(_s): State<WebState>, _req: Request) -> Response {
-    let response = match from_env_paths() {
+async fn cmd_list_agents(State(s): State<WebState>, _req: Request) -> Response {
+    let response = match s.paths() {
         Ok(paths) => compose_agents_list(&paths),
         Err(e) => AgentsList {
             agents: vec![],
@@ -436,7 +489,7 @@ async fn cmd_apply_checkout(State(s): State<WebState>, req: Request) -> Response
     // Env-read inside the guarded closure, exactly as the Tauri
     // command, so the busy guard covers the full path.
     match guarded_short(s.registry.as_ref(), checkout_path, |input| {
-        let paths = from_env_paths()?;
+        let paths = s.paths()?;
         compose_apply_checkout(&paths, &input)
     }) {
         Ok(v) => json_response(&v),
@@ -444,7 +497,18 @@ async fn cmd_apply_checkout(State(s): State<WebState>, req: Request) -> Response
     }
 }
 
-async fn cmd_load_agent_for_edit(State(_s): State<WebState>, req: Request) -> Response {
+async fn cmd_list_destinations(State(s): State<WebState>, _req: Request) -> Response {
+    let paths = match s.paths() {
+        Ok(p) => p,
+        Err(e) => return err_string(e),
+    };
+    match compose_list_destinations(&paths) {
+        Ok(response) => json_response(&response),
+        Err(e) => err_string(e),
+    }
+}
+
+async fn cmd_add_destination(State(s): State<WebState>, req: Request) -> Response {
     let body = match json_body(req).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -453,7 +517,192 @@ async fn cmd_load_agent_for_edit(State(_s): State<WebState>, req: Request) -> Re
         Ok(v) => v,
         Err(r) => return r,
     };
-    let paths = match from_env_paths() {
+    let path = match arg_string(&body, "path") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match guarded_short_result(s.registry.as_ref(), (name, path), |(name, path)| {
+        let paths = s.paths()?;
+        compose_add_destination(&paths, &name, &path)
+    }) {
+        Ok(response) => json_response(&response),
+        Err(e) => err_string(format!("{e}")),
+    }
+}
+
+async fn cmd_update_destination(State(s): State<WebState>, req: Request) -> Response {
+    let body = match json_body(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let original_name = match arg_string(&body, "originalName") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let original_path = match arg_string(&body, "originalPath") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let name = match arg_string(&body, "name") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let path = match arg_string(&body, "path") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match guarded_short_result(
+        s.registry.as_ref(),
+        (original_name, original_path, name, path),
+        |(original_name, original_path, name, path)| {
+            let paths = s.paths()?;
+            compose_update_destination(&paths, &original_name, &original_path, &name, &path)
+        },
+    ) {
+        Ok(response) => json_response(&response),
+        Err(e) => err_string(format!("{e}")),
+    }
+}
+
+async fn cmd_remove_destination(State(s): State<WebState>, req: Request) -> Response {
+    let body = match json_body(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let name = match arg_string(&body, "name") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let path = match arg_string(&body, "path") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match guarded_short_result(s.registry.as_ref(), (name, path), |(name, path)| {
+        let paths = s.paths()?;
+        compose_remove_destination(&paths, &name, &path)
+    }) {
+        Ok(response) => json_response(&response),
+        Err(e) => err_string(format!("{e}")),
+    }
+}
+
+async fn cmd_list_skill_destinations(State(s): State<WebState>, _req: Request) -> Response {
+    let paths = match s.paths() {
+        Ok(p) => p,
+        Err(e) => return err_string(e),
+    };
+    match compose_list_skill_destinations(&paths) {
+        Ok(response) => json_response(&response),
+        Err(e) => err_string(e),
+    }
+}
+
+async fn cmd_add_skill_destination(State(s): State<WebState>, req: Request) -> Response {
+    let body = match json_body(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let name = match arg_string(&body, "name") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let path = match arg_string(&body, "path") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match guarded_short_result(s.registry.as_ref(), (name, path), |(name, path)| {
+        let paths = s.paths()?;
+        compose_add_skill_destination(&paths, &name, &path)
+    }) {
+        Ok(response) => json_response(&response),
+        Err(e) => err_string(format!("{e}")),
+    }
+}
+
+async fn cmd_update_skill_destination(State(s): State<WebState>, req: Request) -> Response {
+    let body = match json_body(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let original_name = match arg_string(&body, "originalName") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let original_path = match arg_string(&body, "originalPath") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let name = match arg_string(&body, "name") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let path = match arg_string(&body, "path") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match guarded_short_result(
+        s.registry.as_ref(),
+        (original_name, original_path, name, path),
+        |(original_name, original_path, name, path)| {
+            let paths = s.paths()?;
+            compose_update_skill_destination(&paths, &original_name, &original_path, &name, &path)
+        },
+    ) {
+        Ok(response) => json_response(&response),
+        Err(e) => err_string(format!("{e}")),
+    }
+}
+
+async fn cmd_remove_skill_destination(State(s): State<WebState>, req: Request) -> Response {
+    let body = match json_body(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let name = match arg_string(&body, "name") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let path = match arg_string(&body, "path") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match guarded_short_result(s.registry.as_ref(), (name, path), |(name, path)| {
+        let paths = s.paths()?;
+        compose_remove_skill_destination(&paths, &name, &path)
+    }) {
+        Ok(response) => json_response(&response),
+        Err(e) => err_string(format!("{e}")),
+    }
+}
+
+async fn cmd_pick_directory(State(s): State<WebState>, req: Request) -> Response {
+    let body = match json_body(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let start_dir = match arg_optional_string(&body, "startDir") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let picker = s.directory_picker.clone();
+    match tokio::task::spawn_blocking(move || picker(start_dir.as_deref())).await {
+        Ok(Ok(Some(path))) => json_response(&path),
+        Ok(Ok(None)) => json_response(&Option::<String>::None),
+        Ok(Err(e)) => err_string(e),
+        Err(e) => err_string(format!("directory picker task failed: {e}")),
+    }
+}
+
+async fn cmd_load_agent_for_edit(State(s): State<WebState>, req: Request) -> Response {
+    let body = match json_body(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let name = match arg_string(&body, "name") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let paths = match s.paths() {
         Ok(p) => p,
         Err(e) => return err_string(e),
     };
@@ -463,7 +712,7 @@ async fn cmd_load_agent_for_edit(State(_s): State<WebState>, req: Request) -> Re
     }
 }
 
-async fn cmd_load_new_agent_for_edit(State(_s): State<WebState>, req: Request) -> Response {
+async fn cmd_load_new_agent_for_edit(State(s): State<WebState>, req: Request) -> Response {
     let body = match json_body(req).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -472,7 +721,7 @@ async fn cmd_load_new_agent_for_edit(State(_s): State<WebState>, req: Request) -
         Ok(v) => v,
         Err(r) => return r,
     };
-    let paths = match from_env_paths() {
+    let paths = match s.paths() {
         Ok(p) => p,
         Err(e) => return err_string(e),
     };
@@ -492,7 +741,7 @@ async fn cmd_delete_agent_edit(State(s): State<WebState>, req: Request) -> Respo
         Err(r) => return r,
     };
     match guarded_short(s.registry.as_ref(), context, |context| {
-        let paths = from_env_paths()?;
+        let paths = s.paths()?;
         compose_delete_agent_edit(&paths, context).map(|()| String::new())
     }) {
         Ok(_) => json_response(&()),
@@ -514,7 +763,7 @@ async fn cmd_save_agent_edit(State(s): State<WebState>, req: Request) -> Respons
         Err(r) => return r,
     };
     match guarded_short(s.registry.as_ref(), (context, agent), |(context, agent)| {
-        let paths = from_env_paths()?;
+        let paths = s.paths()?;
         compose_save_agent_edit(&paths, context, agent)
     }) {
         Ok(v) => json_response(&v),
@@ -571,8 +820,8 @@ async fn cmd_op_cancel(State(s): State<WebState>, req: Request) -> Response {
     }
 }
 
-async fn cmd_tool_catalog_status(State(_s): State<WebState>, _req: Request) -> Response {
-    let paths = match from_env_paths() {
+async fn cmd_tool_catalog_status(State(s): State<WebState>, _req: Request) -> Response {
+    let paths = match s.paths() {
         Ok(p) => p,
         Err(e) => return err_string(e),
     };
@@ -665,12 +914,14 @@ where
 }
 
 fn instance_event(instance: &str) -> Event {
-    Event::default()
-        .event(INSTANCE_EVENT)
-        .data(serde_json::to_string(&json!({ "instance": instance })).unwrap_or_else(|_| "{}".into()))
+    Event::default().event(INSTANCE_EVENT).data(
+        serde_json::to_string(&json!({ "instance": instance })).unwrap_or_else(|_| "{}".into()),
+    )
 }
 
-async fn cmd_events(State(s): State<WebState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+async fn cmd_events(
+    State(s): State<WebState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     use futures_util::StreamExt as _;
     // Subscribe BEFORE taking the snapshot so no publish between
     // the snapshot read and subscription can be lost.
@@ -681,10 +932,8 @@ async fn cmd_events(State(s): State<WebState>) -> Sse<impl Stream<Item = Result<
     let history = events_stream(rx, move || registry.current_view(), initial);
     // Identify the server process before the first CurrentView so
     // the browser can detect a restart even when its seq resets to 0.
-    let stream = stream::once(async move {
-        Ok::<_, Infallible>(instance_event(&instance))
-    })
-    .chain(history);
+    let stream =
+        stream::once(async move { Ok::<_, Infallible>(instance_event(&instance)) }).chain(history);
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
@@ -730,6 +979,28 @@ fn static_not_found() -> Response {
     let mut resp = (StatusCode::NOT_FOUND, "not found").into_response();
     stamp_security_headers(&mut resp);
     resp
+}
+
+fn unknown_api_command(path: &str) -> Response {
+    let mut resp = Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            serde_json::to_string(&json!({
+                "error": format!("unknown command `{path}`"),
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    stamp_security_headers(&mut resp);
+    resp
+}
+
+async fn cmd_fallback(State(s): State<WebState>, req: Request) -> Response {
+    if is_api_or_events(req.uri().path()) {
+        return unknown_api_command(req.uri().path());
+    }
+    cmd_static(State(s), req).await
 }
 
 /// Canonicalize `candidate` and only accept it when it stays
@@ -789,11 +1060,36 @@ async fn cmd_static(State(s): State<WebState>, req: Request) -> Response {
 fn build_router(state: WebState) -> Router {
     Router::new()
         .route("/api/operation_plan", post(cmd_operation_plan))
+        .route("/api/sync_diff", post(cmd_sync_diff))
         .route("/api/settings_status", post(cmd_settings_status))
         .route("/api/list_agents", post(cmd_list_agents))
         .route("/api/apply_checkout", post(cmd_apply_checkout))
+        .route("/api/list_destinations", post(cmd_list_destinations))
+        .route("/api/add_destination", post(cmd_add_destination))
+        .route("/api/update_destination", post(cmd_update_destination))
+        .route("/api/remove_destination", post(cmd_remove_destination))
+        .route(
+            "/api/list_skill_destinations",
+            post(cmd_list_skill_destinations),
+        )
+        .route(
+            "/api/add_skill_destination",
+            post(cmd_add_skill_destination),
+        )
+        .route(
+            "/api/update_skill_destination",
+            post(cmd_update_skill_destination),
+        )
+        .route(
+            "/api/remove_skill_destination",
+            post(cmd_remove_skill_destination),
+        )
+        .route("/api/pick_directory", post(cmd_pick_directory))
         .route("/api/load_agent_for_edit", post(cmd_load_agent_for_edit))
-        .route("/api/load_new_agent_for_edit", post(cmd_load_new_agent_for_edit))
+        .route(
+            "/api/load_new_agent_for_edit",
+            post(cmd_load_new_agent_for_edit),
+        )
         .route("/api/delete_agent_edit", post(cmd_delete_agent_edit))
         .route("/api/save_agent_edit", post(cmd_save_agent_edit))
         .route("/api/op_start", post(cmd_op_start))
@@ -803,7 +1099,7 @@ fn build_router(state: WebState) -> Router {
         .route("/api/tool_catalog_status", post(cmd_tool_catalog_status))
         .route("/api/permission_keys", post(cmd_permission_keys))
         .route("/events", get(cmd_events))
-        .fallback(cmd_static)
+        .fallback(cmd_fallback)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             validate_request,
@@ -828,6 +1124,8 @@ pub async fn serve(port: u16, dist: PathBuf) {
         tx,
         port,
         instance: new_instance_id(),
+        directory_picker: Arc::new(|start_dir| pick_directory(start_dir)),
+        paths_provider: Arc::new(|| from_env_paths()),
     };
     let app = build_router(state);
     eprintln!("agenthd-web: listening on http://127.0.0.1:{port}");
@@ -851,11 +1149,32 @@ mod tests {
             tx,
             port: 14721,
             instance: "test-instance".into(),
+            directory_picker: Arc::new(|_| Err("test picker not configured".into())),
+            paths_provider: Arc::new(|| from_env_paths()),
         }
     }
 
     fn test_state() -> WebState {
         test_state_with_dist(PathBuf::from("/tmp/agenthd-web-test-dist"))
+    }
+
+    fn test_state_with_paths(paths: Paths) -> WebState {
+        let mut state = test_state();
+        state.paths_provider = Arc::new(move || Ok(paths.clone()));
+        state
+    }
+
+    fn post_json(uri: &str, body: &str) -> Request<axum::body::Body> {
+        let mut req = req_with("POST", uri);
+        *req.body_mut() = axum::body::Body::from(body.to_string());
+        req
+    }
+
+    async fn response_json(resp: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body readable");
+        serde_json::from_slice(&bytes).expect("response must be JSON")
     }
 
     fn req_with(method: &str, uri: &str) -> Request<axum::body::Body> {
@@ -879,10 +1198,8 @@ mod tests {
     #[tokio::test]
     async fn host_non_loopback_is_forbidden() {
         let mut req = req_with("GET", "/events");
-        req.headers_mut().insert(
-            header::HOST,
-            HeaderValue::from_static("evil.example.com"),
-        );
+        req.headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("evil.example.com"));
         let resp = check_request(&req, 14721).expect("non-loopback host must be rejected");
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         assert_eq!(
@@ -913,7 +1230,10 @@ mod tests {
         }
         let mut req = req_with("GET", "/");
         req.headers_mut().remove(header::HOST);
-        assert!(check_request(&req, 14721).is_some(), "missing host must be rejected");
+        assert!(
+            check_request(&req, 14721).is_some(),
+            "missing host must be rejected"
+        );
 
         let mut req = req_with("GET", "/");
         req.headers_mut()
@@ -961,10 +1281,8 @@ mod tests {
     #[tokio::test]
     async fn sec_fetch_site_cross_site_is_forbidden() {
         let mut req = req_with("POST", "/api/op_start");
-        req.headers_mut().insert(
-            "sec-fetch-site",
-            HeaderValue::from_static("cross-site"),
-        );
+        req.headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         let resp = check_request(&req, 14721).expect("cross-site fetch must be rejected");
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
@@ -1000,10 +1318,8 @@ mod tests {
         );
 
         let mut req = req_with("POST", "/api/permission_keys");
-        req.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain"),
-        );
+        req.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         assert!(
             check_request(&req, 14721).is_some(),
             "POST with non-JSON content-type must be rejected"
@@ -1033,10 +1349,8 @@ mod tests {
             header::ORIGIN,
             HeaderValue::from_static("http://127.0.0.1:14721"),
         );
-        req.headers_mut().insert(
-            "sec-fetch-site",
-            HeaderValue::from_static("same-origin"),
-        );
+        req.headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
         assert!(check_request(&req, 14721).is_none());
     }
 
@@ -1087,8 +1401,7 @@ mod tests {
             "SSE instance event must carry the process instance, got: {text}"
         );
         assert!(
-            text.find("event: agenthd-instance").unwrap()
-                < text.find("id: 0").unwrap(),
+            text.find("event: agenthd-instance").unwrap() < text.find("id: 0").unwrap(),
             "instance event must precede the CurrentView replay, got: {text}"
         );
         assert!(
@@ -1099,6 +1412,518 @@ mod tests {
             text.contains("\"seq\":\"0\""),
             "first CurrentView SSE event must carry the initial CurrentView, got: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn retired_profile_routes_return_json_404_without_spa_fallback() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dist = dir.path().join("dist");
+        std::fs::create_dir(&dist).unwrap();
+        std::fs::write(dist.join("index.html"), "spa-body").unwrap();
+        let retired = [
+            "/api/list_profiles",
+            "/api/current_profile",
+            "/api/read_profile",
+            "/api/create_profile",
+            "/api/update_profile",
+            "/api/delete_profile",
+            "/api/profile_effective",
+            "/api/profile_preview",
+            "/api/profile_apply",
+            "/api/activate_profile",
+        ];
+        for route in retired {
+            let resp = build_router(test_state_with_dist(dist.clone()))
+                .oneshot(post_json(route, "{}"))
+                .await
+                .expect("router must respond");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{route}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/json"),
+                "{route}"
+            );
+            let value = response_json(resp).await;
+            let error = value["error"].as_str().unwrap_or("");
+            assert!(error.contains("unknown command"), "{route}: {value}");
+            assert!(error.contains(route), "{route}: {value}");
+            assert!(!value.to_string().contains("spa-body"));
+        }
+
+        let source = include_str!("web.rs");
+        let start = source.find("fn build_router(state: WebState) -> Router {").unwrap();
+        let end = source[start..].find("\n}\n").unwrap() + start;
+        let router_source = &source[start..end];
+        for route in retired {
+            assert!(
+                !router_source.contains(route),
+                "retired profile route must not be registered: {route}"
+            );
+        }
+        for route in [
+            "/api/list_agents",
+            "/api/load_agent_for_edit",
+            "/api/save_agent_edit",
+            "/api/operation_plan",
+        ] {
+            assert!(
+                router_source.contains(route),
+                "canonical base route missing: {route}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_settings_and_profile_files_are_ignored_across_web_list_editor_save_and_sync_base(
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let xdg = dir.path().join("xdg");
+        let paths = Paths::resolve(
+            Some(xdg.to_str().unwrap()),
+            Some(dir.path().to_str().unwrap()),
+        )
+        .unwrap();
+        let checkout = dir.path().join("checkout");
+        let agents_dir = checkout.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("worker.md"),
+            "---\ndescription: Base worker\nmode: subagent\nmodel: prov/base#high\nfallbackModels: [\"prov/fallback#low\", \"prov/base#high\"]\n---\nBase body\n",
+        )
+        .unwrap();
+        let dest = dir.path().join("team");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("worker.md"), "external conflict\n").unwrap();
+
+        let profiles_dir = checkout.join("profiles");
+        std::fs::create_dir_all(&profiles_dir).unwrap();
+        let fast = profiles_dir.join("fast.json");
+        std::fs::write(
+            &fast,
+            br#"{"name":"Fast","description":"backup","agents":{"worker":{"model":"prov/override","fallback_models":["prov/fast#low"],"variant":"fast"}}}"#,
+        )
+        .unwrap();
+        let broken = profiles_dir.join("broken.json");
+        std::fs::write(&broken, b"{not-json").unwrap();
+        let fast_before = std::fs::read(&fast).unwrap();
+        let broken_before = std::fs::read(&broken).unwrap();
+
+        let settings_path = paths.settings_file.clone();
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &settings_path,
+            serde_json::to_vec_pretty(&json!({
+                "checkout_path": checkout.to_string_lossy(),
+                "activeProfile": "fast",
+                "destinations": [{ "name": "Team", "path": dest.to_string_lossy() }],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let settings_before = std::fs::read(&settings_path).unwrap();
+
+        let state = test_state_with_paths(paths.clone());
+
+        let resp = build_router(state.clone())
+            .oneshot(post_json("/api/settings_status", "{}"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let value = response_json(resp).await;
+        assert_eq!(value["status"]["kind"], "ready", "{value}");
+        assert!(value.get("activeProfile").is_none());
+        assert!(!value.to_string().contains("profiles"));
+
+        let resp = build_router(state.clone())
+            .oneshot(post_json("/api/list_agents", "{}"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let value = response_json(resp).await;
+        assert!(value["error"].is_null(), "{value}");
+        let agents = value["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0]["model"], "prov/base#high");
+        assert_eq!(
+            agents[0]["fallback_models"],
+            json!(["prov/fallback#low", "prov/base#high"])
+        );
+        assert!(agents[0].get("effective_model").is_none());
+        assert!(agents[0].get("effective_fallback_models").is_none());
+
+        let resp = build_router(state.clone())
+            .oneshot(post_json("/api/load_agent_for_edit", r#"{"name":"worker"}"#))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let loaded = response_json(resp).await;
+        assert_eq!(loaded["agent"]["model"], "prov/base#high");
+        assert_eq!(
+            loaded["agent"]["fallback_models"],
+            json!(["prov/fallback#low", "prov/base#high"])
+        );
+        let context = loaded["context"].clone();
+        assert!(context.get("profile_id").is_none(), "{context}");
+        assert!(context.get("profile_revision").is_none(), "{context}");
+        assert!(context["prior_hash"].is_string());
+
+        let mut edited = loaded["agent"].clone();
+        edited["prompt"] = json!("Updated base body");
+        let save_body = json!({"context": context, "agent": edited});
+        let resp = build_router(state.clone())
+            .oneshot(post_json("/api/save_agent_edit", &save_body.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let value = response_json(resp).await;
+        assert_eq!(value, json!("worker"));
+        let saved_text = std::fs::read_to_string(agents_dir.join("worker.md")).unwrap();
+        assert!(saved_text.contains("Updated base body"));
+        assert!(saved_text.contains("prov/base#high"));
+        assert!(saved_text.contains("prov/fallback#low"));
+        assert!(!saved_text.contains("prov/override"));
+        assert_eq!(std::fs::read(&fast).unwrap(), fast_before);
+        assert_eq!(std::fs::read(&broken).unwrap(), broken_before);
+        assert_eq!(std::fs::read(&settings_path).unwrap(), settings_before);
+        let base_after_save = std::fs::read(agents_dir.join("worker.md")).unwrap();
+
+        let mut contaminated = edited.clone();
+        contaminated["prompt"] = json!("profile contamination");
+        let stale_context = json!({
+            "checkout_path": context["checkout_path"],
+            "original_name": context["original_name"],
+            "prior_hash": context["prior_hash"],
+            "profile_id": "fast",
+            "profile_revision": "stale-rev"
+        });
+        let resp = build_router(state.clone())
+            .oneshot(post_json(
+                "/api/save_agent_edit",
+                &json!({"context": stale_context, "agent": contaminated}).to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let err = response_json(resp).await;
+        assert!(
+            err["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("profiles are retired"),
+            "custom profile context must be rejected: {err}"
+        );
+        assert_eq!(
+            std::fs::read(agents_dir.join("worker.md")).unwrap(),
+            base_after_save
+        );
+        assert_eq!(std::fs::read(&fast).unwrap(), fast_before);
+        assert_eq!(std::fs::read(&broken).unwrap(), broken_before);
+
+        let plan_request = json!({
+            "request": {
+                "kind": "sync_agents",
+                "destination": "Team",
+                "destination_path": dest.to_string_lossy(),
+            }
+        });
+        let resp = build_router(state.clone())
+            .oneshot(post_json("/api/operation_plan", &plan_request.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let plan = response_json(resp).await;
+        assert_eq!(plan["kind"], "sync_agents");
+        let rows = plan["rows"].as_array().unwrap();
+        let worker_row = rows
+            .iter()
+            .find(|row| row["name"] == "worker.md")
+            .expect("worker sync row");
+        assert_eq!(worker_row["status"], "conflict");
+        assert_eq!(
+            worker_row["source_hash"],
+            agenthd::store::hash_file(&agents_dir.join("worker.md"))
+                .unwrap()
+                .unwrap()
+        );
+
+        let diff_body = json!({
+            "destination": "Team",
+            "destinationPath": dest.to_string_lossy(),
+            "filename": "worker.md",
+        });
+        let resp = build_router(state)
+            .oneshot(post_json("/api/sync_diff", &diff_body.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let diff = response_json(resp).await;
+        let source_text = diff["source_text"].as_str().unwrap_or("");
+        assert!(source_text.contains("prov/base#high"), "{source_text}");
+        assert!(source_text.contains("prov/fallback#low"), "{source_text}");
+        assert!(!source_text.contains("prov/override"), "{source_text}");
+    }
+
+    #[tokio::test]
+    async fn pick_directory_route_returns_selection_cancel_error_and_keeps_web_guards() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let calls_for_picker = calls.clone();
+        let mut state = test_state();
+        state.directory_picker = Arc::new(move |start_dir| {
+            calls_for_picker
+                .lock()
+                .unwrap()
+                .push(start_dir.map(str::to_string));
+            match start_dir {
+                Some("/cancel") => Ok(None),
+                Some("/fail") => {
+                    Err("native directory picker unavailable: no graphical display".into())
+                }
+                _ => Ok(Some("/home/me/agents".into())),
+            }
+        });
+
+        let resp = build_router(state.clone())
+            .oneshot(req_with("POST", "/api/pick_directory"))
+            .await
+            .expect("router must respond");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body readable");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            json!("/home/me/agents")
+        );
+
+        let mut cancel = req_with("POST", "/api/pick_directory");
+        *cancel.body_mut() = axum::body::Body::from(r#"{"startDir":"/cancel"}"#);
+        let resp = build_router(state.clone())
+            .oneshot(cancel)
+            .await
+            .expect("router must respond");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body readable");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::Value::Null
+        );
+
+        let mut fail = req_with("POST", "/api/pick_directory");
+        *fail.body_mut() = axum::body::Body::from(r#"{"startDir":"/fail"}"#);
+        let resp = build_router(state.clone())
+            .oneshot(fail)
+            .await
+            .expect("router must respond");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body readable");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(value["error"]
+            .as_str()
+            .unwrap()
+            .contains("no graphical display"));
+
+        let mut bad = req_with("POST", "/api/pick_directory");
+        *bad.body_mut() = axum::body::Body::from(r#"{"startDir":42}"#);
+        let resp = build_router(state.clone())
+            .oneshot(bad)
+            .await
+            .expect("router must respond");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let calls_before = calls.lock().unwrap().len();
+        let mut cross_site = req_with("POST", "/api/pick_directory");
+        cross_site
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        *cross_site.body_mut() = axum::body::Body::from("{}");
+        let resp = build_router(state)
+            .oneshot(cross_site)
+            .await
+            .expect("router must respond");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            calls_before,
+            "cross-site request must be rejected before the picker runs"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![None, Some("/cancel".to_string()), Some("/fail".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn destination_routes_are_registered_and_validate_arguments() {
+        for (route, body, expected) in [
+            ("/api/add_destination", "{}", "missing argument `name`"),
+            (
+                "/api/add_destination",
+                r#"{"name":"Team"}"#,
+                "missing argument `path`",
+            ),
+            (
+                "/api/update_destination",
+                "{}",
+                "missing argument `originalName`",
+            ),
+            (
+                "/api/update_destination",
+                r#"{"originalName":"Team"}"#,
+                "missing argument `originalPath`",
+            ),
+            (
+                "/api/update_destination",
+                r#"{"originalName":"Team","originalPath":"/old"}"#,
+                "missing argument `name`",
+            ),
+            (
+                "/api/update_destination",
+                r#"{"originalName":"Team","originalPath":"/old","name":"Team"}"#,
+                "missing argument `path`",
+            ),
+            ("/api/remove_destination", "{}", "missing argument `name`"),
+            (
+                "/api/remove_destination",
+                r#"{"name":"Team"}"#,
+                "missing argument `path`",
+            ),
+            ("/api/sync_diff", "{}", "missing argument `destination`"),
+            (
+                "/api/sync_diff",
+                r#"{"destination":"Team"}"#,
+                "missing argument `destinationPath`",
+            ),
+            (
+                "/api/sync_diff",
+                r#"{"destination":"Team","destinationPath":"/team"}"#,
+                "missing argument `filename`",
+            ),
+        ] {
+            let mut req = req_with("POST", route);
+            *req.body_mut() = axum::body::Body::from(body);
+            let app = build_router(test_state());
+            let resp = app.oneshot(req).await.expect("router must respond");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{route}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .expect("body readable");
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                value["error"].as_str().unwrap_or("").contains(expected),
+                "{route}: {value}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_destination_routes_are_registered_and_validate_arguments() {
+        for (route, body, expected) in [
+            (
+                "/api/add_skill_destination",
+                "{}",
+                "missing argument `name`",
+            ),
+            (
+                "/api/add_skill_destination",
+                r#"{"name":"Team"}"#,
+                "missing argument `path`",
+            ),
+            (
+                "/api/update_skill_destination",
+                "{}",
+                "missing argument `originalName`",
+            ),
+            (
+                "/api/update_skill_destination",
+                r#"{"originalName":"Team"}"#,
+                "missing argument `originalPath`",
+            ),
+            (
+                "/api/update_skill_destination",
+                r#"{"originalName":"Team","originalPath":"/old"}"#,
+                "missing argument `name`",
+            ),
+            (
+                "/api/update_skill_destination",
+                r#"{"originalName":"Team","originalPath":"/old","name":"Team"}"#,
+                "missing argument `path`",
+            ),
+            (
+                "/api/remove_skill_destination",
+                "{}",
+                "missing argument `name`",
+            ),
+            (
+                "/api/remove_skill_destination",
+                r#"{"name":"Team"}"#,
+                "missing argument `path`",
+            ),
+        ] {
+            let mut req = req_with("POST", route);
+            *req.body_mut() = axum::body::Body::from(body);
+            let app = build_router(test_state());
+            let resp = app.oneshot(req).await.expect("router must respond");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{route}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .expect("body readable");
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                value["error"].as_str().unwrap_or("").contains(expected),
+                "{route}: {value}"
+            );
+        }
+        let source = include_str!("web.rs");
+        for route in [
+            "/api/list_skill_destinations",
+            "/api/add_skill_destination",
+            "/api/update_skill_destination",
+            "/api/remove_skill_destination",
+        ] {
+            assert!(source.contains(route), "missing route {route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_editor_routes_validate_arguments_before_io() {
+        let cases = [
+            ("/api/load_agent_for_edit", "{}", "missing argument `name`"),
+            (
+                "/api/load_new_agent_for_edit",
+                "{}",
+                "missing argument `name`",
+            ),
+            ("/api/delete_agent_edit", "{}", "missing argument `context`"),
+            ("/api/save_agent_edit", "{}", "missing argument `context`"),
+            (
+                "/api/save_agent_edit",
+                r#"{"context":{"checkout_path":"/c","original_name":null,"prior_hash":null}}"#,
+                "missing argument `agent`",
+            ),
+        ];
+        for (route, body, expected) in cases {
+            let mut req = req_with("POST", route);
+            *req.body_mut() = axum::body::Body::from(body);
+            let resp = build_router(test_state())
+                .oneshot(req)
+                .await
+                .expect("router must respond");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{route}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .expect("body readable");
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                value["error"].as_str().unwrap_or("").contains(expected),
+                "{route}: {value}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1124,8 +1949,7 @@ mod tests {
             HeaderName::from_static(INSTANCE_HEADER),
             HeaderValue::from_static("old-instance"),
         );
-        *stale.body_mut() =
-            axum::body::Body::from(r#"{"request":{"kind":"discover_models"}}"#);
+        *stale.body_mut() = axum::body::Body::from(r#"{"request":{"kind":"discover_models"}}"#);
         let resp = app
             .clone()
             .oneshot(stale)
@@ -1177,9 +2001,15 @@ mod tests {
             .await
             .unwrap();
         let text = String::from_utf8_lossy(&body).into_owned();
-        assert!(text.contains("id: 2"), "initial snapshot must be sent: {text}");
+        assert!(
+            text.contains("id: 2"),
+            "initial snapshot must be sent: {text}"
+        );
         assert!(text.contains("id: 3"), "newer event must be sent: {text}");
-        assert!(!text.contains("id: 1"), "stale event must be skipped: {text}");
+        assert!(
+            !text.contains("id: 1"),
+            "stale event must be skipped: {text}"
+        );
         assert_eq!(text.matches("id: ").count(), 2, "only 2 and 3: {text}");
     }
 
@@ -1195,9 +2025,15 @@ mod tests {
             .await
             .unwrap();
         let text = String::from_utf8_lossy(&body).into_owned();
-        assert!(text.contains("id: 0"), "initial snapshot must be sent: {text}");
+        assert!(
+            text.contains("id: 0"),
+            "initial snapshot must be sent: {text}"
+        );
         assert!(text.contains("id: 3"), "lagged resync must be sent: {text}");
-        assert!(!text.contains("id: 2"), "queued stale event after Lagged must be skipped: {text}");
+        assert!(
+            !text.contains("id: 2"),
+            "queued stale event after Lagged must be skipped: {text}"
+        );
         assert_eq!(text.matches("id: ").count(), 2, "only 0 and 3: {text}");
     }
 
@@ -1206,8 +2042,13 @@ mod tests {
         let (tx, mut rx) = broadcast::channel::<crate::jobs::CurrentView>(4);
         let emit = broadcast_emit(&tx);
         let view = current_view("1");
-        assert!(emit(&view), "emit must report success even with no other receivers");
-        let received = rx.try_recv().expect("subscriber must receive the published view");
+        assert!(
+            emit(&view),
+            "emit must report success even with no other receivers"
+        );
+        let received = rx
+            .try_recv()
+            .expect("subscriber must receive the published view");
         assert_eq!(received.seq, "1");
     }
 
@@ -1270,6 +2111,39 @@ mod tests {
             .await
             .unwrap();
         assert!(String::from_utf8_lossy(&body).contains("index-body"));
+    }
+
+    #[tokio::test]
+    async fn unknown_api_command_returns_json_404_instead_of_spa_html() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dist = dir.path().join("dist");
+        std::fs::create_dir(&dist).unwrap();
+        std::fs::write(dist.join("index.html"), "<!doctype html><html>spa</html>").unwrap();
+        let mut req = req_with("POST", "/api/obsolete_command");
+        *req.body_mut() = axum::body::Body::from("{}");
+        let resp = build_router(test_state_with_dist(dist))
+            .oneshot(req)
+            .await
+            .expect("router must respond");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body readable");
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(value["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("obsolete_command"));
+        assert!(
+            !String::from_utf8_lossy(&body).contains("spa"),
+            "unknown API command must never fall through to index.html"
+        );
     }
 
     #[cfg(unix)]

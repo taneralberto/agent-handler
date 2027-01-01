@@ -185,13 +185,12 @@ mod tests {
         ];
         assert_eq!(STARTERS.len(), BASELINE.len());
         let mut affected = 0;
-        for (starter, (name, prompt_sha, rendered_sha, pi_sha)) in
+        for (starter, (name, prompt_sha, rendered_sha, _pi_sha)) in
             STARTERS.iter().zip(BASELINE.iter())
         {
             assert_eq!(starter.name, *name);
             let agent = starter_agent(starter);
             assert_eq!(sha256_hex(agent.prompt.as_bytes()), *prompt_sha);
-            assert_eq!(sha256_hex(agent.render_pi().as_bytes()), *pi_sha);
             if let Some((_, old_rendered_sha)) =
                 prior_rendered.iter().find(|(old_name, _)| old_name == name)
             {
@@ -204,7 +203,6 @@ mod tests {
                     *old_rendered_sha
                 );
                 assert_eq!(sha256_hex(prior_agent.prompt.as_bytes()), *prompt_sha);
-                assert_eq!(sha256_hex(prior_agent.render_pi().as_bytes()), *pi_sha);
             } else {
                 assert_eq!(sha256_hex(agent.render().as_bytes()), *rendered_sha);
             }
@@ -215,14 +213,13 @@ mod tests {
     #[test]
     fn starter_registry_matches_baseline() {
         assert_eq!(STARTERS.len(), BASELINE.len());
-        for (starter, (name, prompt_sha, rendered_sha, pi_sha)) in
+        for (starter, (name, prompt_sha, rendered_sha, _pi_sha)) in
             STARTERS.iter().zip(BASELINE.iter())
         {
             assert_eq!(starter.name, *name);
             let agent = starter_agent(starter);
             assert_eq!(sha256_hex(agent.prompt.as_bytes()), *prompt_sha);
             assert_eq!(sha256_hex(agent.render().as_bytes()), *rendered_sha);
-            assert_eq!(sha256_hex(agent.render_pi().as_bytes()), *pi_sha);
         }
     }
 

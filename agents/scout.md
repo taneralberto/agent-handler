@@ -1,8 +1,8 @@
 ---
 description: "Read-only codebase scout; targeted findings with file paths, line ranges, and risks."
 mode: subagent
-model: "minimax/DeepSeek-Flash"
-fallbackModels: ["openrouter/deepseek/deepseek-v4.1-flash-1214#high"]
+model: "openrouter/deepseek/deepseek-v4.1-flash-1214#high"
+fallbackModels: ["minimax/DeepSeek-Flash"]
 permission:
   bash: deny
   doom_loop: deny

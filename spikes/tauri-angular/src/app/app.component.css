@@ -10,6 +10,34 @@
    component template.
    ------------------------------------------------------------ */
 
+@media (max-width: 760px) {
+  .view-card .card-actions {
+    width: 100%;
+  }
+
+  .view-card .card-actions > button:not(.icon-action) {
+    flex: 1 1 auto;
+  }
+
+  .agent-row .agent-actions {
+    width: 100%;
+    margin-left: 0;
+    flex-wrap: wrap;
+  }
+
+  .agent-row .agent-actions > * {
+    flex: 1 1 auto;
+  }
+}
+
+@media (max-width: 560px) {
+  .editor-dialog {
+    width: calc(100vw - 1rem);
+    height: calc(100dvh - 1rem);
+    max-height: calc(100dvh - 1rem);
+  }
+}
+
 .agent-row .agent-head-text {
   display: flex;
   flex-direction: column;
@@ -178,4 +206,189 @@
 .editor-close:disabled {
   opacity: 0.4;
   cursor: not-allowed;
+}
+
+/* ------------------------------------------------------------
+   Agents list: compact Spanish filters, sync state and secondary menu
+   ------------------------------------------------------------ */
+
+.agent-filters {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.5rem;
+  min-width: 0;
+}
+
+.agent-filter {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  font-size: 0.68rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--slate-text-muted);
+}
+
+.agent-filter-select {
+  height: 2rem;
+  max-width: 11rem;
+  padding: 0 0.4rem;
+  border: 1px solid var(--slate-border);
+  border-radius: 0.375rem;
+  background: var(--slate-bg-elev);
+  color: var(--slate-text);
+  font-family: inherit;
+  font-size: 0.78rem;
+}
+
+.agent-sync-badge[data-state="synced"] {
+  color: var(--success, #6bbf8a);
+  border-color: color-mix(in srgb, var(--success, #6bbf8a) 45%, var(--slate-border-strong));
+}
+
+.agent-sync-badge[data-state="pending"] {
+  color: var(--warning, #d8a657);
+  border-color: color-mix(in srgb, var(--warning, #d8a657) 45%, var(--slate-border-strong));
+}
+
+.agent-sync-badge[data-state="conflict"] {
+  color: var(--danger, #f47067);
+  border-color: color-mix(in srgb, var(--danger, #f47067) 45%, var(--slate-border-strong));
+}
+
+.agent-fallbacks {
+  flex: 1 1 100%;
+  min-width: 0;
+  font-size: 0.74rem;
+  color: var(--slate-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.agent-sync-link,
+.agent-sync-button {
+  white-space: nowrap;
+}
+
+.agent-menu {
+  position: relative;
+}
+
+.agent-menu > summary {
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+
+.agent-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.agent-menu-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  min-height: 2rem;
+  padding: 0 0.55rem;
+  border: 1px solid var(--slate-border);
+  border-radius: 0.375rem;
+  background: var(--slate-bg-elev);
+  color: var(--slate-text);
+  font-size: 0.78rem;
+}
+
+.agent-menu-items {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 0.25rem);
+  z-index: 20;
+  min-width: 10rem;
+  padding: 0.25rem;
+  border: 1px solid var(--slate-border-strong);
+  border-radius: 0.375rem;
+  background: var(--slate-bg-elev-2);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.4);
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+
+.agent-menu-items button {
+  width: 100%;
+  padding: 0.4rem 0.55rem;
+  border: 0;
+  border-radius: 0.25rem;
+  background: transparent;
+  color: var(--slate-text);
+  text-align: left;
+  font: inherit;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.agent-menu-items button:hover:not(:disabled) {
+  background: var(--slate-bg);
+}
+
+.agent-menu-items button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.agent-sync-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--slate-border));
+  border-radius: 0.5rem;
+  background: var(--accent-softer);
+}
+
+.agent-sync-notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+
+
+/* ------------------------------------------------------------
+   Shared Sync tabs (Agentes / Skills)
+   ------------------------------------------------------------ */
+
+.sync-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  margin-bottom: 0.4rem;
+  padding: 0.15rem;
+  border: 1px solid var(--slate-border);
+  border-radius: 0.5rem;
+  background: var(--slate-bg-elev);
+}
+
+.sync-tab {
+  min-height: 1.7rem;
+  padding: 0 0.65rem;
+  border: none;
+  border-radius: 0.375rem;
+  background: transparent;
+  color: var(--slate-text-muted);
+  font: inherit;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.sync-tab[aria-selected="true"] {
+  background: var(--slate-bg-elev-2);
+  color: var(--slate-text);
+  font-weight: 600;
+}
+
+.sync-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }

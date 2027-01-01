@@ -7,8 +7,13 @@
 
 use crate::operation::{CancelToken, Finish, Progress};
 use crate::store::{
-    apply_skills, apply_skills_controlled, plan_skills, OwnedSkill, Paths, SkillAction,
-    SkillOutcome, SkillPlanItem, State,
+    apply_skill_removals_controlled, apply_skills, apply_skills_configured,
+    apply_skills_controlled, default_skill_destination, load_settings, load_skill_destinations,
+    plan_all_destinations, plan_for_destination, plan_for_destination_skill, plan_for_skill,
+    plan_skills, register_skill_destination, save_settings, unregister_skill_destination,
+    unregister_skill_destination_if_matches, update_skill_destination, Destination, OwnedSkill,
+    Paths, Settings, SkillAction, SkillDestination, SkillOutcome, SkillPlanItem,
+    SkillRemovalSelection, State,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -154,11 +159,37 @@ fn tree_hash(root: &std::path::Path) -> String {
         hasher.update(bytes);
     }
     let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push_str(&format!("{:02x}", b));
+    crate::store::sha256_hex(&digest)
+}
+
+fn save_checkout_settings(paths: &Paths, checkout: &Path) {
+    save_settings(
+        &paths.settings_file,
+        &Settings::new(checkout.to_string_lossy().into_owned()),
+    )
+    .unwrap();
+}
+
+fn register_test_skill_destination(paths: &Paths, name: &str, dir: &Path) -> SkillDestination {
+    let destination = SkillDestination::new(name, dir.to_string_lossy().into_owned());
+    register_skill_destination(paths, destination.clone()).unwrap();
+    destination
+}
+
+fn assert_no_agenthd_temps(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(".agenthd-"),
+            "unexpected leftover staging/backup entry `{}` in {}",
+            name,
+            dir.display()
+        );
     }
-    out
 }
 
 fn find_item<'a>(items: &'a [SkillPlanItem], name: &str) -> &'a SkillPlanItem {
@@ -571,6 +602,8 @@ fn plan_reports_conflict_for_unowned_destination_with_different_bytes() {
     let (_, outcomes) = apply_skills(&paths, state, plan).unwrap();
     ok_or(&outcomes[0]);
     assert_eq!(outcomes[0].action, "skipped");
+    assert!(outcomes[0].conflict);
+    assert!(outcomes[0].detail.contains("refusing to overwrite"));
     let dst_body = fs::read_to_string(
         paths
             .skills_dir
@@ -856,6 +889,7 @@ fn state_load_compat_with_legacy_json_missing_installed_skills() {
         Some("hash-scout")
     );
     assert!(loaded.installed_skills.is_empty());
+    assert!(loaded.installed_skills_by_destination.is_empty());
     // Persist the loaded state and verify installed_skills is now
     // an empty map (serde default) rather than missing entirely.
     crate::store::write_state(&paths.state_file, &loaded).unwrap();
@@ -883,7 +917,9 @@ fn state_round_trips_installed_skills() {
     let state = State {
         installed: BTreeMap::new(),
         pi_installed: BTreeMap::new(),
+        installed_by_destination: BTreeMap::new(),
         installed_skills,
+        installed_skills_by_destination: BTreeMap::new(),
     };
     crate::store::write_state(&paths.state_file, &state).unwrap();
     let loaded = State::load(&paths.state_file).unwrap();
@@ -1166,7 +1202,9 @@ fn plan_rejects_manifest_name_with_path_traversal() {
     let state = State {
         installed: BTreeMap::new(),
         pi_installed: BTreeMap::new(),
+        installed_by_destination: BTreeMap::new(),
         installed_skills,
+        installed_skills_by_destination: BTreeMap::new(),
     };
     let err = plan_skills(&paths, &state).unwrap_err().to_string();
     assert!(
@@ -1199,7 +1237,9 @@ fn apply_rejects_all_ghost_plan_when_source_root_missing() {
     let state = State {
         installed: BTreeMap::new(),
         pi_installed: BTreeMap::new(),
+        installed_by_destination: BTreeMap::new(),
         installed_skills,
+        installed_skills_by_destination: BTreeMap::new(),
     };
     // plan() itself refuses when the source root is missing —
     // the apply must also refuse, even for a stale all-Ghost
@@ -1212,6 +1252,7 @@ fn apply_rejects_all_ghost_plan_when_source_root_missing() {
     // Apply with a hand-crafted Ghost item against a missing
     // source root must also fail closed.
     let ghost_item = SkillPlanItem {
+        destination: crate::store::default_skill_destination(&paths),
         name: "clarify-before-coding".to_string(),
         action: SkillAction::Ghost,
         skill_name: None,
@@ -2143,4 +2184,1297 @@ fn apply_controlled_manifest_persistence_failure_reports_failed() {
         msg.contains("manifest write failed") || msg.contains("manifest may have changed"),
         "expected explicit persistence-failure message, got: {msg}"
     );
+}
+
+/// `plan_for_skill` selects exactly one source-present canonical row and
+/// fails closed for traversals, unknown names, and manifest-only rows.
+#[test]
+fn plan_for_skill_selects_one_canonical_skill_and_rejects_invalid_or_non_source_names() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    let skills_src = checkout.join("skills");
+    write_skill_with_extra(
+        &skills_src,
+        "alpha",
+        &[
+            ("references/guide.md", b"guide\n"),
+            ("scripts/run.sh", b"echo alpha\n"),
+        ],
+    );
+    write_skill(&skills_src, "beta", "beta body");
+    let state = State::default();
+    let full = plan_skills(&paths, &state).unwrap();
+    assert_eq!(full.len(), 2);
+
+    let alpha = plan_for_skill(&paths, &state, "alpha").unwrap();
+    assert_eq!(alpha.name, "alpha");
+    assert_eq!(alpha.action, SkillAction::Install);
+    assert_eq!(
+        alpha.source_tree_hash,
+        find_item(&full, "alpha").source_tree_hash
+    );
+    assert_eq!(alpha.source_path, skills_src.join("alpha"));
+    assert_eq!(alpha.target_path, paths.skills_dir.join("alpha"));
+    assert!(
+        !paths.skills_dir.join("alpha").exists(),
+        "planning one skill must stay read-only"
+    );
+
+    for (bad, expected) in [
+        ("../alpha", "exactly one directory component"),
+        ("sub/alpha", "exactly one directory component"),
+        ("", "empty skill name"),
+        (".", "exactly one directory component"),
+        ("..", "exactly one directory component"),
+    ] {
+        let err = plan_for_skill(&paths, &state, bad).unwrap_err().to_string();
+        assert!(err.contains(expected), "{bad:?}: {err}");
+    }
+    let err = plan_for_skill(&paths, &state, "missing")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not in the canonical skills plan"), "{err}");
+
+    let mut owned = State::default();
+    owned.installed_skills.insert(
+        "gone".to_string(),
+        OwnedSkill {
+            tree_hash: "deadbeef".repeat(8),
+            skill_name: "gone".to_string(),
+        },
+    );
+    let err = plan_for_skill(&paths, &owned, "gone")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("not present in the configured checkout's skills source"),
+        "{err}"
+    );
+}
+
+// ---------- configurable skills destinations ---------------------------------
+
+/// Two custom skills destinations can own the same skill name
+/// independently. Planning/installing/updating/removing one never
+/// reads, updates, or removes the other's files or ownership.
+#[test]
+fn configured_skill_destinations_isolate_plan_install_update_and_remove_by_path() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    let skills_src = checkout.join("skills");
+    write_skill(&skills_src, "alpha", "v1");
+    save_checkout_settings(&paths, &checkout);
+
+    let dest_a_dir = dir.path().join("dest-a").join("skills");
+    let dest_b_dir = dir.path().join("dest-b").join("skills");
+    let dest_a = register_test_skill_destination(&paths, "A", &dest_a_dir);
+    let dest_b = register_test_skill_destination(&paths, "B", &dest_b_dir);
+    assert_eq!(
+        load_skill_destinations(&paths).unwrap().len(),
+        2,
+        "two custom destinations without an implicit OpenCode destination"
+    );
+    assert!(!dest_a_dir.exists());
+    assert!(!dest_b_dir.exists());
+
+    let state = State::default();
+    let plan_a = plan_for_destination(&paths, &state, &dest_a).unwrap();
+    let plan_b = plan_for_destination(&paths, &state, &dest_b).unwrap();
+    assert_eq!(plan_a.len(), 1);
+    assert_eq!(plan_b.len(), 1);
+    assert_eq!(plan_a[0].destination, dest_a);
+    assert_eq!(plan_a[0].action, SkillAction::Install);
+    assert_eq!(plan_a[0].target_path, dest_a_dir.join("alpha"));
+    assert_eq!(plan_b[0].destination, dest_b);
+    assert_eq!(plan_b[0].action, SkillAction::Install);
+    assert_eq!(plan_b[0].target_path, dest_b_dir.join("alpha"));
+    assert!(
+        !dest_a_dir.exists() && !dest_b_dir.exists(),
+        "planning must stay read-only"
+    );
+
+    let (state, outcomes) = apply_skills_configured(&paths, state, plan_a).unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].destination, dest_a);
+    assert!(outcomes[0].outcome.ok);
+    assert!(dest_a_dir.join("alpha/SKILL.md").is_file());
+    assert!(!dest_b_dir.join("alpha").exists());
+    assert!(
+        state.installed_skills.is_empty(),
+        "custom destinations must not write legacy OpenCode ownership"
+    );
+    assert!(state
+        .installed_skills_for_destination(&paths, &dest_a_dir)
+        .contains_key("alpha"));
+    assert!(state
+        .installed_skills_for_destination(&paths, &dest_b_dir)
+        .is_empty());
+
+    let persisted = State::load(&paths.state_file).unwrap();
+    assert_eq!(
+        persisted
+            .installed_skills_for_destination(&paths, &dest_a_dir)
+            .get("alpha"),
+        state
+            .installed_skills_for_destination(&paths, &dest_a_dir)
+            .get("alpha")
+    );
+    assert!(persisted
+        .installed_skills_for_destination(&paths, &dest_b_dir)
+        .is_empty());
+
+    let plan_b = plan_for_destination(&paths, &persisted, &dest_b).unwrap();
+    assert_eq!(
+        plan_b[0].action,
+        SkillAction::Install,
+        "ownership in A must not classify B as owned/adopt/remove"
+    );
+    let (state, outcomes) = apply_skills_configured(&paths, persisted, plan_b).unwrap();
+    assert!(outcomes[0].outcome.ok);
+    assert!(dest_b_dir.join("alpha/SKILL.md").is_file());
+    let owned_b_before = state
+        .installed_skills_for_destination(&paths, &dest_b_dir)
+        .get("alpha")
+        .cloned()
+        .expect("B must own alpha after its own install");
+    assert!(state.installed_skills.is_empty());
+
+    write_skill(&skills_src, "alpha", "v2");
+    let plan_a = plan_for_destination(&paths, &state, &dest_a).unwrap();
+    let plan_b = plan_for_destination(&paths, &state, &dest_b).unwrap();
+    assert_eq!(plan_a[0].action, SkillAction::Update);
+    assert_eq!(plan_b[0].action, SkillAction::Update);
+    let (state, outcomes) = apply_skills_configured(&paths, state, plan_a).unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].destination, dest_a);
+    assert!(fs::read_to_string(dest_a_dir.join("alpha/SKILL.md"))
+        .unwrap()
+        .contains("v2"));
+    assert!(
+        fs::read_to_string(dest_b_dir.join("alpha/SKILL.md"))
+            .unwrap()
+            .contains("v1"),
+        "updating A must not update B"
+    );
+    assert_eq!(
+        state
+            .installed_skills_for_destination(&paths, &dest_b_dir)
+            .get("alpha"),
+        Some(&owned_b_before),
+        "updating A must not touch B's ownership"
+    );
+
+    fs::remove_dir_all(skills_src.join("alpha")).unwrap();
+    let plan_a = plan_for_destination(&paths, &state, &dest_a).unwrap();
+    let plan_b = plan_for_destination(&paths, &state, &dest_b).unwrap();
+    assert_eq!(plan_a[0].action, SkillAction::Remove);
+    assert_eq!(plan_b[0].action, SkillAction::Remove);
+    let (state, outcomes) = apply_skills_configured(&paths, state, plan_a).unwrap();
+    assert_eq!(outcomes[0].destination, dest_a);
+    assert!(!dest_a_dir.join("alpha").exists());
+    assert!(
+        dest_b_dir.join("alpha/SKILL.md").is_file(),
+        "removing A must not remove B's same-name skill"
+    );
+    assert!(state
+        .installed_skills_for_destination(&paths, &dest_a_dir)
+        .is_empty());
+    assert_eq!(
+        state
+            .installed_skills_for_destination(&paths, &dest_b_dir)
+            .get("alpha"),
+        Some(&owned_b_before)
+    );
+    let persisted = State::load(&paths.state_file).unwrap();
+    assert!(persisted
+        .installed_skills_for_destination(&paths, &dest_b_dir)
+        .contains_key("alpha"));
+}
+
+/// Legacy `installed_skills` history remains the ownership record for
+/// the built-in OpenCode path (loaded from an old state.json shape)
+/// and is never adopted by a custom destination.
+#[test]
+fn legacy_opencode_history_stays_bound_to_default_and_is_not_adopted_by_custom_destinations() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    let skills_src = checkout.join("skills");
+    write_skill(&skills_src, "alpha", "v2");
+    save_checkout_settings(&paths, &checkout);
+    write_skill(&paths.skills_dir, "alpha", "v1");
+    let v1_hash = tree_hash(&paths.skills_dir.join("alpha"));
+    let legacy_json = serde_json::json!({
+        "installed_skills": {
+            "alpha": {
+                "tree_hash": v1_hash,
+                "skill_name": "alpha"
+            }
+        }
+    });
+    fs::write(
+        &paths.state_file,
+        serde_json::to_vec_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+
+    let state = State::load(&paths.state_file).unwrap();
+    assert_eq!(
+        state.installed_skills.get("alpha").map(|o| o.tree_hash.as_str()),
+        Some(v1_hash.as_str())
+    );
+    assert!(state.installed_skills_by_destination.is_empty());
+
+    let default = default_skill_destination(&paths);
+    assert!(
+        state
+            .installed_skills_for_destination(&paths, &default.path_buf())
+            .contains_key("alpha"),
+        "legacy ownership must resolve for default path {:?}",
+        default
+    );
+    register_test_skill_destination(&paths, &default.name, &default.path_buf());
+    let custom_dir = dir.path().join("custom-skills");
+    let custom = register_test_skill_destination(&paths, "Custom", &custom_dir);
+
+    let default_plan = plan_for_destination(&paths, &state, &default).unwrap();
+    let default_row = find_item(&default_plan, "alpha");
+    assert_eq!(default_row.destination, default);
+    assert_eq!(default_row.action, SkillAction::Update);
+
+    let custom_plan = plan_for_destination(&paths, &state, &custom).unwrap();
+    let custom_row = find_item(&custom_plan, "alpha");
+    assert_eq!(custom_row.destination, custom);
+    assert_eq!(
+        custom_row.action,
+        SkillAction::Install,
+        "legacy OpenCode ownership must not transfer to a custom destination"
+    );
+
+    let (state, outcomes) = apply_skills_configured(&paths, state, custom_plan).unwrap();
+    assert!(outcomes[0].outcome.ok);
+    assert!(custom_dir.join("alpha/SKILL.md").is_file());
+    assert!(fs::read_to_string(paths.skills_dir.join("alpha/SKILL.md"))
+        .unwrap()
+        .contains("v1"));
+    assert_eq!(
+        state.installed_skills.get("alpha").map(|o| o.tree_hash.as_str()),
+        Some(v1_hash.as_str()),
+        "custom install must not rewrite legacy OpenCode history"
+    );
+    assert!(state
+        .installed_skills_for_destination(&paths, &custom_dir)
+        .contains_key("alpha"));
+    let owned_custom_before = state
+        .installed_skills_for_destination(&paths, &custom_dir)
+        .get("alpha")
+        .cloned();
+
+    write_skill(&skills_src, "alpha", "v3");
+    let default_plan = plan_for_destination(&paths, &state, &default).unwrap();
+    assert_eq!(
+        find_item(&default_plan, "alpha").action,
+        SkillAction::Update
+    );
+    let (state, outcomes) = apply_skills_configured(&paths, state, default_plan).unwrap();
+    assert!(outcomes[0].outcome.ok);
+    assert!(fs::read_to_string(paths.skills_dir.join("alpha/SKILL.md"))
+        .unwrap()
+        .contains("v3"));
+    assert!(
+        fs::read_to_string(custom_dir.join("alpha/SKILL.md"))
+            .unwrap()
+            .contains("v2"),
+        "updating the default OpenCode destination must not update the custom destination"
+    );
+    assert_eq!(
+        state
+            .installed_skills_for_destination(&paths, &custom_dir)
+            .get("alpha"),
+        owned_custom_before.as_ref(),
+        "updating OpenCode must not touch custom destination ownership"
+    );
+    let v3_default_hash = state
+        .installed_skills
+        .get("alpha")
+        .map(|o| o.tree_hash.clone());
+    assert!(v3_default_hash.is_some());
+    assert_ne!(v3_default_hash.as_deref(), Some(v1_hash.as_str()));
+}
+
+/// Legacy CLI/TUI entry points keep targeting the built-in OpenCode
+/// path and legacy ownership even when configured skills destinations
+/// exist; configuring destinations never redirects them.
+#[test]
+fn legacy_skill_plan_and_apply_stay_on_opencode_while_global_plan_uses_configured_destinations() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    let skills_src = checkout.join("skills");
+    write_skill(&skills_src, "alpha", "body");
+    save_checkout_settings(&paths, &checkout);
+    let custom_dir = dir.path().join("custom-skills");
+    let custom = register_test_skill_destination(&paths, "Custom", &custom_dir);
+    let default = default_skill_destination(&paths);
+    register_test_skill_destination(&paths, &default.name, &default.path_buf());
+    assert!(unregister_skill_destination_if_matches(&paths, &default).unwrap());
+    assert_eq!(load_skill_destinations(&paths).unwrap(), vec![custom.clone()]);
+
+    let legacy_plan = plan_skills(&paths, &State::default()).unwrap();
+    assert_eq!(legacy_plan.len(), 1);
+    assert_eq!(legacy_plan[0].destination, default);
+    assert_eq!(
+        legacy_plan[0].target_path,
+        paths.skills_dir.join("alpha"),
+        "legacy plan must stay on OpenCode, not redirect to the configured destination"
+    );
+    let global_plan = plan_all_destinations(&paths, &State::default()).unwrap();
+    assert_eq!(global_plan.len(), 1);
+    assert_eq!(global_plan[0].destination, custom);
+    assert_eq!(global_plan[0].target_path, custom_dir.join("alpha"));
+
+    let (state, outcomes) = apply_skills(&paths, State::default(), legacy_plan).unwrap();
+    assert!(outcomes[0].ok);
+    assert!(paths.skills_dir.join("alpha/SKILL.md").is_file());
+    assert!(!custom_dir.join("alpha").exists());
+    assert!(state.installed_skills.contains_key("alpha"));
+    assert!(state
+        .installed_skills_for_destination(&paths, &custom_dir)
+        .is_empty());
+}
+
+/// Explicitly removing every skills destination persists an empty list
+/// and global planning produces no rows (the default is not revived).
+#[test]
+fn explicitly_removed_skill_destinations_produce_an_empty_global_plan() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    write_skill(&checkout.join("skills"), "alpha", "body");
+    save_checkout_settings(&paths, &checkout);
+    assert!(
+        load_skill_destinations(&paths).unwrap().is_empty(),
+        "fresh settings without skill_destinations must stay empty"
+    );
+    assert_eq!(
+        plan_all_destinations(&paths, &State::default())
+            .unwrap()
+            .len(),
+        0
+    );
+    let default = default_skill_destination(&paths);
+    register_test_skill_destination(&paths, &default.name, &default.path_buf());
+    assert_eq!(
+        load_skill_destinations(&paths).unwrap(),
+        vec![default.clone()]
+    );
+    assert_eq!(
+        plan_all_destinations(&paths, &State::default())
+            .unwrap()
+            .len(),
+        1,
+        "explicitly registered OpenCode destination is planned"
+    );
+    assert!(unregister_skill_destination_if_matches(&paths, &default).unwrap());
+    assert!(load_skill_destinations(&paths).unwrap().is_empty());
+    assert_eq!(
+        plan_all_destinations(&paths, &State::default())
+            .unwrap()
+            .len(),
+        0
+    );
+    // Even registering then removing a custom destination stays empty.
+    let custom_dir = dir.path().join("custom-skills");
+    register_test_skill_destination(&paths, "Custom", &custom_dir);
+    assert!(unregister_skill_destination(&paths, "Custom").unwrap());
+    assert!(load_skill_destinations(&paths).unwrap().is_empty());
+    assert_eq!(
+        plan_all_destinations(&paths, &State::default())
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+/// A foreign unowned skill with the same name in another destination
+/// is invisible to a global plan/apply that removes an owned skill.
+#[test]
+fn removing_owned_skill_in_one_destination_preserves_foreign_same_name_in_another() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    let skills_src = checkout.join("skills");
+    write_skill(&skills_src, "alpha", "owned");
+    save_checkout_settings(&paths, &checkout);
+    let dest_a_dir = dir.path().join("dest-a/skills");
+    let dest_b_dir = dir.path().join("dest-b/skills");
+    let dest_a = register_test_skill_destination(&paths, "A", &dest_a_dir);
+    let _dest_b = register_test_skill_destination(&paths, "B", &dest_b_dir);
+
+    let plan_a = plan_for_destination(&paths, &State::default(), &dest_a).unwrap();
+    let (state, _) = apply_skills_configured(&paths, State::default(), plan_a).unwrap();
+    write_skill(&dest_b_dir, "alpha", "foreign");
+
+    fs::remove_dir_all(skills_src.join("alpha")).unwrap();
+    let all_plan = plan_all_destinations(&paths, &state).unwrap();
+    assert_eq!(all_plan.len(), 1);
+    assert_eq!(all_plan[0].destination, dest_a);
+    assert_eq!(all_plan[0].action, SkillAction::Remove);
+    let (state, outcomes) = apply_skills_configured(&paths, state, all_plan).unwrap();
+    assert!(outcomes[0].outcome.ok);
+    assert!(!dest_a_dir.join("alpha").exists());
+    assert!(
+        fs::read_to_string(dest_b_dir.join("alpha/SKILL.md"))
+            .unwrap()
+            .contains("foreign"),
+        "foreign same-name skill in another destination must survive"
+    );
+    assert!(state
+        .installed_skills_for_destination(&paths, &dest_b_dir)
+        .is_empty());
+}
+
+/// A plan is rejected when the destination registration changes after
+/// planning (same name reassigned to another path), before any write.
+#[test]
+fn apply_configured_rejects_stale_destination_registration_after_plan() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    write_skill(&checkout.join("skills"), "alpha", "body");
+    save_checkout_settings(&paths, &checkout);
+    let dest_a_dir = dir.path().join("dest-a/skills");
+    let dest_b_dir = dir.path().join("dest-b/skills");
+    let dest_a = register_test_skill_destination(&paths, "A", &dest_a_dir);
+    let state = State::default();
+    let plan = plan_for_destination(&paths, &state, &dest_a).unwrap();
+
+    let current = load_skill_destinations(&paths)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.name == "A")
+        .unwrap();
+    update_skill_destination(
+        &paths,
+        &current,
+        SkillDestination::new("A", dest_b_dir.to_string_lossy().into_owned()),
+    )
+    .unwrap();
+    let err = apply_skills_configured(&paths, state, plan)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("not currently registered") || err.contains("refresh skill destinations"),
+        "got: {err}"
+    );
+    assert!(!dest_a_dir.join("alpha").exists());
+    assert!(!dest_b_dir.join("alpha").exists());
+    assert!(!paths.state_file.exists());
+}
+
+/// Replacing a destination root with a symlink after planning is
+/// rejected at apply time before any target write.
+#[test]
+fn apply_configured_rejects_symlinked_destination_after_plan() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    write_skill(&checkout.join("skills"), "alpha", "body");
+    save_checkout_settings(&paths, &checkout);
+    let dest_dir = dir.path().join("dest-a/skills");
+    let dest = register_test_skill_destination(&paths, "A", &dest_dir);
+    let state = State::default();
+    let plan = plan_for_destination(&paths, &state, &dest).unwrap();
+    let real = dir.path().join("real-skills");
+    fs::create_dir_all(&real).unwrap();
+    if symlink_dir(&real, &dest_dir).is_err() {
+        return;
+    }
+    let err = apply_skills_configured(&paths, state, plan)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("symlink"), "got: {err}");
+    assert!(!real.join("alpha").exists());
+    assert!(!paths.state_file.exists());
+}
+
+/// Target drift after planning a custom destination install is refused
+/// without overwriting the existing foreign tree.
+#[test]
+fn apply_configured_rejects_custom_target_drift_after_plan() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    write_skill(&checkout.join("skills"), "alpha", "source");
+    save_checkout_settings(&paths, &checkout);
+    let dest_dir = dir.path().join("dest-a/skills");
+    let dest = register_test_skill_destination(&paths, "A", &dest_dir);
+    let state = State::default();
+    let plan = plan_for_destination(&paths, &state, &dest).unwrap();
+    write_skill(&dest_dir, "alpha", "drift");
+    let (state, outcomes) = apply_skills_configured(&paths, state, plan).unwrap();
+    let outcome = &outcomes[0].outcome;
+    err_or(outcome);
+    assert!(
+        outcome.detail.contains("changed since plan") || outcome.detail.contains("refresh"),
+        "got: {}",
+        outcome.detail
+    );
+    assert!(fs::read_to_string(dest_dir.join("alpha/SKILL.md"))
+        .unwrap()
+        .contains("drift"));
+    assert!(state
+        .installed_skills_for_destination(&paths, &dest_dir)
+        .is_empty());
+}
+
+/// Per-skill planning is scoped to one destination and rejects
+/// non-source/malformed selectors without writes.
+#[test]
+fn plan_for_destination_skill_scopes_one_skill_to_the_selected_destination() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    let skills_src = checkout.join("skills");
+    write_skill(&skills_src, "alpha", "alpha body");
+    write_skill(&skills_src, "beta", "beta body");
+    save_checkout_settings(&paths, &checkout);
+    let dest_a_dir = dir.path().join("dest-a/skills");
+    let dest_b_dir = dir.path().join("dest-b/skills");
+    let dest_a = register_test_skill_destination(&paths, "A", &dest_a_dir);
+    let _dest_b = register_test_skill_destination(&paths, "B", &dest_b_dir);
+    let state = State::default();
+
+    let alpha = plan_for_destination_skill(&paths, &state, &dest_a, "alpha").unwrap();
+    assert_eq!(alpha.name, "alpha");
+    assert_eq!(alpha.destination, dest_a);
+    assert_eq!(alpha.target_path, dest_a_dir.join("alpha"));
+    for bad in ["../alpha", "missing", ""] {
+        assert!(plan_for_destination_skill(&paths, &state, &dest_a, bad).is_err());
+    }
+}
+
+/// Custom-destination staging and backups live beside that destination
+/// (outside its skills root) and leave no `.agenthd-*` temp dirs behind
+/// on successful install/update/remove.
+#[test]
+fn custom_destination_staging_and_cleanup_stay_per_destination() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    let skills_src = checkout.join("skills");
+    write_skill(&skills_src, "alpha", "v1");
+    save_checkout_settings(&paths, &checkout);
+    let dest_dir = dir.path().join("custom-parent/skills");
+    let scratch = dest_dir.parent().unwrap().to_path_buf();
+    let dest = register_test_skill_destination(&paths, "Custom", &dest_dir);
+    let state = State::default();
+
+    let plan = plan_for_destination(&paths, &state, &dest).unwrap();
+    let (state, _) = apply_skills_configured(&paths, state, plan).unwrap();
+    assert!(dest_dir.join("alpha/SKILL.md").is_file());
+    assert_no_agenthd_temps(&dest_dir);
+    assert_no_agenthd_temps(&scratch);
+    assert_no_agenthd_temps(&paths.skills_dir.parent().unwrap());
+    assert!(!paths.skills_dir.join("alpha").exists());
+
+    write_skill(&skills_src, "alpha", "v2");
+    let plan = plan_for_destination(&paths, &state, &dest).unwrap();
+    assert_eq!(plan[0].action, SkillAction::Update);
+    let (state, _) = apply_skills_configured(&paths, state, plan).unwrap();
+    assert!(fs::read_to_string(dest_dir.join("alpha/SKILL.md"))
+        .unwrap()
+        .contains("v2"));
+    assert_no_agenthd_temps(&dest_dir);
+    assert_no_agenthd_temps(&scratch);
+
+    fs::remove_dir_all(skills_src.join("alpha")).unwrap();
+    let plan = plan_for_destination(&paths, &state, &dest).unwrap();
+    assert_eq!(plan[0].action, SkillAction::Remove);
+    let (_state, _) = apply_skills_configured(&paths, state, plan).unwrap();
+    assert!(!dest_dir.join("alpha").exists());
+    assert_no_agenthd_temps(&dest_dir);
+    assert_no_agenthd_temps(&scratch);
+}
+
+// ---------- P0/P1 regression pins -------------------------------------------
+
+/// Legacy `installed_skills` must never be inherited through a
+/// symlink-redirected legacy path, and custom ownership keys must stay
+/// stable (lexical) when a symlink ancestor appears later.
+#[test]
+fn legacy_skill_ownership_is_not_inherited_through_symlink_alias_and_keys_stay_stable() {
+    let dir = TempDir::new().unwrap();
+    let paths = setup_paths(&dir);
+    let real = dir.path().join("real-skills");
+    fs::create_dir_all(&real).unwrap();
+    fs::remove_dir_all(&paths.skills_dir).unwrap();
+    if symlink_dir(&real, &paths.skills_dir).is_err() {
+        return;
+    }
+    let mut state = State::default();
+    state.installed_skills.insert(
+        "alpha".to_string(),
+        OwnedSkill {
+            tree_hash: "legacy-alpha".to_string(),
+            skill_name: "alpha".to_string(),
+        },
+    );
+    assert!(
+        state
+            .installed_skills_for_destination(&paths, &real)
+            .is_empty(),
+        "legacy history must not follow a symlink alias into another destination"
+    );
+    assert!(state.owned_skill(&paths, &real, "alpha").is_none());
+    state.record_owned_skill(
+        &paths,
+        &real,
+        "beta",
+        OwnedSkill {
+            tree_hash: "custom-beta".to_string(),
+            skill_name: "beta".to_string(),
+        },
+    );
+    assert!(
+        !state.installed_skills.contains_key("beta"),
+        "writing via the alias target must not write legacy OpenCode ownership"
+    );
+    assert!(state.owned_skill(&paths, &real, "beta").is_some());
+    state.remove_owned_skill(&paths, &real, "alpha");
+    assert!(
+        state.installed_skills.contains_key("alpha"),
+        "removing via the alias target must not remove legacy OpenCode ownership"
+    );
+
+    let real_parent = dir.path().join("real-parent");
+    fs::create_dir_all(&real_parent).unwrap();
+    let link_parent = dir.path().join("link-parent");
+    let custom = link_parent.join("skills");
+    state.record_owned_skill(
+        &paths,
+        &custom,
+        "gamma",
+        OwnedSkill {
+            tree_hash: "custom-gamma".to_string(),
+            skill_name: "gamma".to_string(),
+        },
+    );
+    if symlink_dir(&real_parent, &link_parent).is_err() {
+        return;
+    }
+    fs::create_dir_all(real_parent.join("skills")).unwrap();
+    assert!(
+        state.owned_skill(&paths, &custom, "gamma").is_some(),
+        "ownership key must remain stable when symlink resolution changes"
+    );
+}
+
+/// Legacy plan/apply keeps targeting OpenCode after explicit skilling
+/// removal; it must still reject overlap with a registered agent
+/// destination instead of writing into an agent-owned directory.
+#[test]
+fn legacy_plan_and_apply_reject_agent_overlap_after_opencode_removal() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    write_skill(&checkout.join("skills"), "alpha", "body");
+    save_checkout_settings(&paths, &checkout);
+    let default = default_skill_destination(&paths);
+    assert!(load_skill_destinations(&paths).unwrap().is_empty());
+    register_test_skill_destination(&paths, &default.name, &default.path_buf());
+    assert!(unregister_skill_destination_if_matches(&paths, &default).unwrap());
+    assert!(load_skill_destinations(&paths).unwrap().is_empty());
+
+    let mut settings = load_settings(&paths.settings_file).unwrap().unwrap();
+    settings.destinations = vec![Destination::new(
+        "Agents",
+        paths.skills_dir.to_string_lossy().into_owned(),
+    )];
+    save_settings(&paths.settings_file, &settings).unwrap();
+
+    let err = plan_skills(&paths, &State::default())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("overlap"), "expected agent overlap rejection, got: {err}");
+    assert!(!paths.skills_dir.join("alpha").exists());
+
+    // Stale plan built before the agent overlap appeared must also be
+    // refused by legacy apply, with no target write.
+    settings.destinations.clear();
+    save_settings(&paths.settings_file, &settings).unwrap();
+    let plan = plan_skills(&paths, &State::default()).unwrap();
+    settings.destinations = vec![Destination::new(
+        "Agents",
+        paths.skills_dir.to_string_lossy().into_owned(),
+    )];
+    save_settings(&paths.settings_file, &settings).unwrap();
+    let (_, outcomes) = apply_skills(&paths, State::default(), plan).unwrap();
+    let outcome = &outcomes[0];
+    assert!(
+        !outcome.ok && outcome.detail.contains("overlap"),
+        "expected stale legacy apply overlap rejection, got: {:?} {}",
+        outcome.action,
+        outcome.detail
+    );
+    assert!(!paths.skills_dir.join("alpha").exists());
+}
+
+/// A pre-existing foreign directory at the candidate staging path must
+/// be left untouched and never published; the installer retries with a
+/// new exclusive directory.
+#[test]
+fn staging_collision_retries_without_cleaning_or_publishing_foreign_directory() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    write_skill(&checkout.join("skills"), "alpha", "source");
+    let scratch = paths.skills_dir.parent().unwrap().to_path_buf();
+    let foreign = scratch.join(".foreign-staging");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::write(foreign.join("foreign.txt"), b"keep me").unwrap();
+    fs::write(foreign.join("SKILL.md"), b"foreign").unwrap();
+    crate::store::skills::temp_seam::arm_forced_candidate("staging", foreign.clone());
+
+    let state = State::default();
+    let plan = plan_skills(&paths, &state).unwrap();
+    let (_, outcomes) = apply_skills(&paths, state, plan).unwrap();
+    crate::store::skills::temp_seam::clear();
+    ok_or(&outcomes[0]);
+    assert_eq!(outcomes[0].action, "installed");
+    let target = paths.skills_dir.join("alpha");
+    assert!(fs::read_to_string(target.join("SKILL.md"))
+        .unwrap()
+        .contains("source"));
+    assert!(
+        !target.join("foreign.txt").exists(),
+        "foreign staging contents must not be published"
+    );
+    assert_eq!(fs::read(foreign.join("foreign.txt")).unwrap(), b"keep me");
+    assert_eq!(fs::read(foreign.join("SKILL.md")).unwrap(), b"foreign");
+}
+
+/// A pre-existing foreign directory at the candidate backup path must
+/// be left untouched; update retries with its own exclusive backup and
+/// still publishes the update.
+#[test]
+fn backup_collision_during_update_retries_without_touching_foreign_directory() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    let skills_src = checkout.join("skills");
+    write_skill(&skills_src, "alpha", "v1");
+    let state = State::default();
+    let plan = plan_skills(&paths, &state).unwrap();
+    let (state, _) = apply_skills(&paths, state, plan).unwrap();
+    write_skill(&skills_src, "alpha", "v2");
+    let plan = plan_skills(&paths, &state).unwrap();
+    assert_eq!(plan[0].action, SkillAction::Update);
+
+    let scratch = paths.skills_dir.parent().unwrap().to_path_buf();
+    let foreign = scratch.join(".foreign-backup");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::write(foreign.join("foreign.txt"), b"keep me").unwrap();
+    crate::store::skills::temp_seam::arm_forced_candidate("backup", foreign.clone());
+
+    let (_, outcomes) = apply_skills(&paths, state, plan).unwrap();
+    crate::store::skills::temp_seam::clear();
+    ok_or(&outcomes[0]);
+    assert_eq!(outcomes[0].action, "updated");
+    assert!(fs::read_to_string(paths.skills_dir.join("alpha/SKILL.md"))
+        .unwrap()
+        .contains("v2"));
+    assert_eq!(fs::read(foreign.join("foreign.txt")).unwrap(), b"keep me");
+}
+
+/// Same backup-collision retry on remove: foreign directory stays and
+/// the owned target is removed via a fresh exclusive backup.
+#[test]
+fn backup_collision_during_remove_retries_without_touching_foreign_directory() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    let skills_src = checkout.join("skills");
+    write_skill(&skills_src, "alpha", "body");
+    let state = State::default();
+    let plan = plan_skills(&paths, &state).unwrap();
+    let (state, _) = apply_skills(&paths, state, plan).unwrap();
+    fs::remove_dir_all(skills_src.join("alpha")).unwrap();
+    let plan = plan_skills(&paths, &state).unwrap();
+    assert_eq!(plan[0].action, SkillAction::Remove);
+
+    let scratch = paths.skills_dir.parent().unwrap().to_path_buf();
+    let foreign = scratch.join(".foreign-backup");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::write(foreign.join("foreign.txt"), b"keep me").unwrap();
+    crate::store::skills::temp_seam::arm_forced_candidate("backup", foreign.clone());
+
+    let (state, outcomes) = apply_skills(&paths, state, plan).unwrap();
+    crate::store::skills::temp_seam::clear();
+    ok_or(&outcomes[0]);
+    assert_eq!(outcomes[0].action, "removed");
+    assert!(!paths.skills_dir.join("alpha").exists());
+    assert!(!state.installed_skills.contains_key("alpha"));
+    assert_eq!(fs::read(foreign.join("foreign.txt")).unwrap(), b"keep me");
+}
+
+/// Replacing an ancestor of a configured skills destination with a
+/// symlink to another tree that happens to have the identical owned
+/// hash must not let apply delete the foreign tree.
+#[test]
+fn apply_configured_rejects_symlink_ancestor_replaced_after_plan_and_preserves_foreign_tree() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    let skills_src = checkout.join("skills");
+    write_skill(&skills_src, "alpha", "owned");
+    save_checkout_settings(&paths, &checkout);
+    let parent = dir.path().join("link-parent");
+    fs::create_dir_all(&parent).unwrap();
+    let dest_dir = parent.join("skills");
+    let dest = register_test_skill_destination(&paths, "A", &dest_dir);
+
+    let state = State::default();
+    let plan = plan_for_destination(&paths, &state, &dest).unwrap();
+    let (state, _) = apply_skills_configured(&paths, state, plan).unwrap();
+    assert!(dest_dir.join("alpha/SKILL.md").is_file());
+
+    fs::remove_dir_all(skills_src.join("alpha")).unwrap();
+    let plan = plan_for_destination(&paths, &state, &dest).unwrap();
+    assert_eq!(plan[0].action, SkillAction::Remove);
+
+    let foreign_parent = dir.path().join("foreign-parent");
+    let foreign_skills = foreign_parent.join("skills");
+    write_skill(&foreign_skills, "alpha", "owned");
+    fs::remove_dir_all(&parent).unwrap();
+    if symlink_dir(&foreign_parent, &parent).is_err() {
+        return;
+    }
+
+    let err = apply_skills_configured(&paths, state, plan)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("symlink"), "expected symlink ancestor rejection, got: {err}");
+    assert!(
+        fs::read_to_string(foreign_skills.join("alpha/SKILL.md"))
+            .unwrap()
+            .contains("owned"),
+        "foreign tree reached through the symlink ancestor must remain intact"
+    );
+    assert_no_agenthd_temps(&foreign_parent);
+}
+
+/// Same ancestor-swap protection for the legacy OpenCode plan/apply
+/// path, which must also revalidate from the filesystem root before
+/// removing through a redirected ancestor.
+#[test]
+fn legacy_apply_rejects_symlink_ancestor_replaced_after_plan_and_preserves_foreign_tree() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    let skills_src = checkout.join("skills");
+    write_skill(&skills_src, "alpha", "owned");
+    let state = State::default();
+    let plan = plan_skills(&paths, &state).unwrap();
+    let (state, _) = apply_skills(&paths, state, plan).unwrap();
+    assert!(paths.skills_dir.join("alpha/SKILL.md").is_file());
+
+    fs::remove_dir_all(skills_src.join("alpha")).unwrap();
+    let plan = plan_skills(&paths, &state).unwrap();
+    assert_eq!(plan[0].action, SkillAction::Remove);
+
+    let foreign_home = dir.path().join("foreign-home");
+    let foreign_opencode = foreign_home.join("opencode");
+    let foreign_skills = foreign_opencode.join("skills");
+    write_skill(&foreign_skills, "alpha", "owned");
+    let config_root = paths
+        .skills_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    fs::remove_dir_all(&config_root).unwrap();
+    if symlink_dir(&foreign_home, &config_root).is_err() {
+        return;
+    }
+
+    let (state, outcomes) = apply_skills(&paths, state, plan).unwrap();
+    let outcome = &outcomes[0];
+    assert!(
+        !outcome.ok && outcome.detail.contains("symlink"),
+        "expected legacy symlink ancestor rejection, got: {:?} {}",
+        outcome.action,
+        outcome.detail
+    );
+    assert!(
+        fs::read_to_string(foreign_skills.join("alpha/SKILL.md"))
+            .unwrap()
+            .contains("owned"),
+        "foreign tree reached through the symlink ancestor must remain intact"
+    );
+    assert!(
+        state.installed_skills.contains_key("alpha"),
+        "failed removal must preserve ownership"
+    );
+    assert_no_agenthd_temps(&foreign_home);
+}
+
+fn install_owned_skills_for_removal(
+    paths: &Paths,
+    checkout: &Path,
+    destination: &SkillDestination,
+    names: &[&str],
+) -> State {
+    let skills_src = checkout.join("skills");
+    for name in names {
+        write_skill(&skills_src, name, &format!("{name} body"));
+    }
+    let plan = plan_for_destination(paths, &State::default(), destination).unwrap();
+    let (state, outcomes) = apply_skills_configured(paths, State::default(), plan).unwrap();
+    assert!(outcomes.iter().all(|entry| entry.outcome.ok));
+    for name in names {
+        fs::remove_dir_all(skills_src.join(name)).unwrap();
+    }
+    state
+}
+
+#[test]
+fn apply_skill_removals_controlled_deletes_only_selected_confirmed_rows() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    save_checkout_settings(&paths, &checkout);
+    let checkout_path = checkout.to_string_lossy().into_owned();
+    let dest_dir = dir.path().join("dest-a/skills");
+    let dest = register_test_skill_destination(&paths, "A", &dest_dir);
+    let state = install_owned_skills_for_removal(&paths, &checkout, &dest, &["alpha", "beta"]);
+    let plan = plan_for_destination(&paths, &state, &dest).unwrap();
+    let alpha = find_item(&plan, "alpha");
+    let beta = find_item(&plan, "beta");
+    assert_eq!(alpha.action, SkillAction::Remove);
+    assert_eq!(beta.action, SkillAction::Remove);
+    assert!(alpha.source_tree_hash.is_none());
+    assert!(alpha.skill_name.is_none());
+    assert_eq!(
+        alpha.target_tree_hash, alpha.owned_tree_hash,
+        "fixture must expose equal target and owned hashes"
+    );
+    let selection = SkillRemovalSelection {
+        name: "alpha".to_string(),
+        target_hash: alpha.target_tree_hash.clone().unwrap(),
+        owned_hash: alpha.owned_tree_hash.clone().unwrap(),
+    };
+    let token = CancelToken::default();
+    let mut sink = |_progress: Progress| {};
+    let report = apply_skill_removals_controlled(
+        &paths,
+        state,
+        &checkout_path,
+        &dest,
+        vec![selection],
+        &token,
+        &mut sink,
+    );
+    assert_eq!(report.finish, Finish::Completed);
+    let (state, outcomes) = report.partial;
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].destination, dest);
+    ok_or(&outcomes[0].outcome);
+    assert_eq!(outcomes[0].outcome.action, "removed");
+    assert!(!dest_dir.join("alpha").exists());
+    assert!(dest_dir.join("beta/SKILL.md").is_file());
+    let persisted = State::load(&paths.state_file).unwrap();
+    let owned = persisted.installed_skills_for_destination(&paths, &dest_dir);
+    assert!(!owned.contains_key("alpha"));
+    assert!(owned.contains_key("beta"));
+    assert_eq!(state, persisted);
+}
+
+#[test]
+fn apply_skill_removals_controlled_rejects_changed_hashes_and_reappeared_source_without_deleting() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    let skills_src = checkout.join("skills");
+    save_checkout_settings(&paths, &checkout);
+    let checkout_path = checkout.to_string_lossy().into_owned();
+    let dest_dir = dir.path().join("dest-a/skills");
+    let dest = register_test_skill_destination(&paths, "A", &dest_dir);
+    let state = install_owned_skills_for_removal(&paths, &checkout, &dest, &["alpha", "beta"]);
+    let plan = plan_for_destination(&paths, &state, &dest).unwrap();
+    let alpha = find_item(&plan, "alpha");
+    let beta = find_item(&plan, "beta");
+    let alpha_target = alpha.target_tree_hash.clone().unwrap();
+    let alpha_owned = alpha.owned_tree_hash.clone().unwrap();
+    let beta_target = beta.target_tree_hash.clone().unwrap();
+    let token = CancelToken::default();
+    let mut sink = |_progress: Progress| {};
+
+    let report = apply_skill_removals_controlled(
+        &paths,
+        state.clone(),
+        &checkout_path,
+        &dest,
+        vec![
+            SkillRemovalSelection {
+                name: "alpha".to_string(),
+                target_hash: "0".repeat(64),
+                owned_hash: alpha_owned.clone(),
+            },
+            SkillRemovalSelection {
+                name: "beta".to_string(),
+                target_hash: beta_target.clone(),
+                owned_hash: "0".repeat(64),
+            },
+        ],
+        &token,
+        &mut sink,
+    );
+    assert_eq!(report.finish, Finish::Completed);
+    let (state_after, outcomes) = report.partial;
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes.iter().all(|entry| !entry.outcome.ok));
+    assert!(outcomes[0]
+        .outcome
+        .detail
+        .contains("changed since confirmation"));
+    assert!(outcomes[1]
+        .outcome
+        .detail
+        .contains("ownership changed since confirmation"));
+    assert!(dest_dir.join("alpha/SKILL.md").is_file());
+    assert!(dest_dir.join("beta/SKILL.md").is_file());
+    assert_eq!(state_after, state);
+
+    // The source reappears after the confirmation snapshot was taken:
+    // the row is no longer a removal candidate even with matching hashes.
+    write_skill(&skills_src, "alpha", "reappeared");
+    let report = apply_skill_removals_controlled(
+        &paths,
+        state,
+        &checkout_path,
+        &dest,
+        vec![SkillRemovalSelection {
+            name: "alpha".to_string(),
+            target_hash: alpha_target,
+            owned_hash: alpha_owned,
+        }],
+        &token,
+        &mut sink,
+    );
+    assert_eq!(report.finish, Finish::Completed);
+    let (_state, outcomes) = report.partial;
+    assert_eq!(outcomes.len(), 1);
+    assert!(!outcomes[0].outcome.ok);
+    assert!(outcomes[0]
+        .outcome
+        .detail
+        .contains("no longer a removal candidate"));
+    assert!(dest_dir.join("alpha/SKILL.md").is_file());
+    assert!(dest_dir.join("beta/SKILL.md").is_file());
+}
+
+#[test]
+fn apply_skill_removals_controlled_rejects_empty_duplicate_invalid_and_other_destination() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    save_checkout_settings(&paths, &checkout);
+    let checkout_path = checkout.to_string_lossy().into_owned();
+    let dest_dir = dir.path().join("dest-a/skills");
+    let dest = register_test_skill_destination(&paths, "A", &dest_dir);
+    let state = install_owned_skills_for_removal(&paths, &checkout, &dest, &["alpha"]);
+    let plan = plan_for_destination(&paths, &state, &dest).unwrap();
+    let alpha = find_item(&plan, "alpha");
+    let valid = SkillRemovalSelection {
+        name: "alpha".to_string(),
+        target_hash: alpha.target_tree_hash.clone().unwrap(),
+        owned_hash: alpha.owned_tree_hash.clone().unwrap(),
+    };
+    let token = CancelToken::default();
+    let mut sink = |_progress: Progress| {};
+
+    let report = apply_skill_removals_controlled(
+        &paths,
+        state.clone(),
+        &checkout_path,
+        &dest,
+        Vec::new(),
+        &token,
+        &mut sink,
+    );
+    assert_eq!(report.finish, Finish::Failed);
+    assert!(report
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("no skill removals selected")));
+
+    let report = apply_skill_removals_controlled(
+        &paths,
+        state.clone(),
+        &checkout_path,
+        &dest,
+        vec![valid.clone(), valid.clone()],
+        &token,
+        &mut sink,
+    );
+    assert_eq!(report.finish, Finish::Failed);
+    assert!(report
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("duplicate removal selection")));
+
+    let report = apply_skill_removals_controlled(
+        &paths,
+        state.clone(),
+        &checkout_path,
+        &dest,
+        vec![SkillRemovalSelection {
+            name: "../alpha".to_string(),
+            target_hash: valid.target_hash.clone(),
+            owned_hash: valid.owned_hash.clone(),
+        }],
+        &token,
+        &mut sink,
+    );
+    assert_eq!(report.finish, Finish::Failed);
+    assert!(report
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("exactly one directory component")));
+
+    let report = apply_skill_removals_controlled(
+        &paths,
+        state.clone(),
+        &checkout_path,
+        &dest,
+        vec![SkillRemovalSelection {
+            name: "alpha".to_string(),
+            target_hash: String::new(),
+            owned_hash: valid.owned_hash.clone(),
+        }],
+        &token,
+        &mut sink,
+    );
+    assert_eq!(report.finish, Finish::Failed);
+    assert!(report
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("incomplete")));
+
+    // Evidence from A presented against B cannot remove A's target.
+    let dest_b_dir = dir.path().join("dest-b/skills");
+    let dest_b = register_test_skill_destination(&paths, "B", &dest_b_dir);
+    let report = apply_skill_removals_controlled(
+        &paths,
+        state.clone(),
+        &checkout_path,
+        &dest_b,
+        vec![valid.clone()],
+        &token,
+        &mut sink,
+    );
+    assert_eq!(report.finish, Finish::Completed);
+    let (_state, outcomes) = report.partial;
+    assert_eq!(outcomes.len(), 1);
+    assert!(!outcomes[0].outcome.ok);
+    assert!(outcomes[0]
+        .outcome
+        .detail
+        .contains("not in the current skills plan"));
+    assert!(dest_dir.join("alpha/SKILL.md").is_file());
+    assert!(!dest_b_dir.join("alpha").exists());
+
+    // Destination A is no longer registered: confirmation fails closed
+    // before touching the target or manifest.
+    assert!(unregister_skill_destination(&paths, "A").unwrap());
+    let report = apply_skill_removals_controlled(
+        &paths,
+        state,
+        &checkout_path,
+        &dest,
+        vec![valid],
+        &token,
+        &mut sink,
+    );
+    assert_eq!(report.finish, Finish::Failed);
+    assert!(report
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("not currently registered")));
+    assert!(dest_dir.join("alpha/SKILL.md").is_file());
+    let persisted = State::load(&paths.state_file).unwrap();
+    assert!(persisted
+        .installed_skills_for_destination(&paths, &dest_dir)
+        .contains_key("alpha"));
+}
+
+#[test]
+fn apply_skill_removals_controlled_aborts_on_revoked_ownership_without_overwriting_manifest() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    save_checkout_settings(&paths, &checkout);
+    let checkout_path = checkout.to_string_lossy().into_owned();
+    let dest_dir = dir.path().join("dest-a/skills");
+    let dest = register_test_skill_destination(&paths, "A", &dest_dir);
+    let state = install_owned_skills_for_removal(&paths, &checkout, &dest, &["alpha"]);
+    let plan = plan_for_destination(&paths, &state, &dest).unwrap();
+    let alpha = find_item(&plan, "alpha");
+    let selection = SkillRemovalSelection {
+        name: "alpha".to_string(),
+        target_hash: alpha.target_tree_hash.clone().unwrap(),
+        owned_hash: alpha.owned_tree_hash.clone().unwrap(),
+    };
+    let mut revoked = state.clone();
+    revoked.installed_skills_by_destination.clear();
+    let revoked_bytes = serde_json::to_vec_pretty(&revoked).unwrap();
+    fs::write(&paths.state_file, &revoked_bytes).unwrap();
+    let token = CancelToken::default();
+    let mut sink = |_progress: Progress| {};
+
+    let report = apply_skill_removals_controlled(
+        &paths,
+        state,
+        &checkout_path,
+        &dest,
+        vec![selection],
+        &token,
+        &mut sink,
+    );
+    assert_eq!(report.finish, Finish::Failed);
+    assert!(report
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("manifest changed on disk") && error.contains("refresh")));
+    assert_eq!(report.partial.0, revoked);
+    assert!(dest_dir.join("alpha/SKILL.md").is_file());
+    assert_eq!(fs::read(&paths.state_file).unwrap(), revoked_bytes);
+}
+
+#[test]
+fn apply_skill_removals_controlled_rejects_changed_checkout_preserving_destination() {
+    let dir = TempDir::new().unwrap();
+    let (paths, checkout) = setup_paths_with_skills(&dir);
+    save_checkout_settings(&paths, &checkout);
+    let checkout_path = checkout.to_string_lossy().into_owned();
+    let dest_dir = dir.path().join("dest-a/skills");
+    let dest = register_test_skill_destination(&paths, "A", &dest_dir);
+    let state = install_owned_skills_for_removal(&paths, &checkout, &dest, &["alpha"]);
+    let plan = plan_for_destination(&paths, &state, &dest).unwrap();
+    let alpha = find_item(&plan, "alpha");
+    let selection = SkillRemovalSelection {
+        name: "alpha".to_string(),
+        target_hash: alpha.target_tree_hash.clone().unwrap(),
+        owned_hash: alpha.owned_tree_hash.clone().unwrap(),
+    };
+    let state_bytes_before = fs::read(&paths.state_file).unwrap();
+
+    let other_checkout = dir.path().join("other-checkout");
+    fs::create_dir_all(other_checkout.join("agents")).unwrap();
+    fs::create_dir_all(other_checkout.join("skills")).unwrap();
+    let mut settings = load_settings(&paths.settings_file).unwrap().unwrap();
+    settings.checkout_path = other_checkout.to_string_lossy().into_owned();
+    save_settings(&paths.settings_file, &settings).unwrap();
+
+    let token = CancelToken::default();
+    let mut sink = |_progress: Progress| {};
+    let report = apply_skill_removals_controlled(
+        &paths,
+        state,
+        &checkout_path,
+        &dest,
+        vec![selection],
+        &token,
+        &mut sink,
+    );
+    assert_eq!(report.finish, Finish::Failed);
+    assert!(report
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("checkout changed") && error.contains("refresh")));
+    assert!(dest_dir.join("alpha/SKILL.md").is_file());
+    assert_eq!(fs::read(&paths.state_file).unwrap(), state_bytes_before);
 }

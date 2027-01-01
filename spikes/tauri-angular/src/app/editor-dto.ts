@@ -28,8 +28,12 @@ function dtoFallbackModels(dto: AgentEditDto): string[] {
   return dto.fallback_models ?? [];
 }
 
-/** Both nullable fields are null for New, or both strings for an existing agent. */
-export type AgentEditContext = { checkout_path: string } & (
+/** Both nullable fields are null for New, or both strings for an existing agent.
+ *  `checkout_path` binds the editor to the configured checkout;
+ *  `original_name` and `prior_hash` round-trip verbatim on save/delete. */
+export type AgentEditContext = {
+  checkout_path: string;
+} & (
   | { original_name: null; prior_hash: null }
   | { original_name: string; prior_hash: string }
 );

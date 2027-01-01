@@ -65,8 +65,14 @@ pub fn resolve_checkout_path(paths: &Paths, args: &[String]) -> Result<ResolveOu
     if let Some(path) = parse_repo_override(args)? {
         validate_checkout_path(&path)
             .with_context(|| format!("--repo path `{}` is unusable", path.display()))?;
-        let settings = Settings::new(path.to_string_lossy().into_owned());
         let existing = load_settings(&paths.settings_file).context("read settings")?;
+        let settings =
+            Settings::for_checkout(path.to_string_lossy().into_owned(), existing.as_ref());
+        // Validate the complete would-be settings (checkout + preserved
+        // destinations) before writing, so a conflicting --repo never
+        // overwrites the prior settings or its legacy profile key.
+        crate::store::canonical_dir_from(&paths.agenthd_root, &settings)
+            .with_context(|| format!("--repo settings `{}` are unusable", path.display()))?;
         if existing.as_ref() != Some(&settings) {
             save_settings(&paths.settings_file, &settings).context("write settings")?;
         }
@@ -624,6 +630,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn resolve_repo_override_preserves_legacy_active_profile_across_checkout_change() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths_in(&dir);
+        let first = dir.path().join("first-checkout");
+        std::fs::create_dir_all(first.join("agents")).unwrap();
+        let second = dir.path().join("second-checkout");
+        std::fs::create_dir_all(second.join("agents")).unwrap();
+
+        let mut initial = Settings::new(first.to_string_lossy().into_owned());
+        initial.legacy_active_profile = Some(serde_json::json!("fast"));
+        save_settings(&paths.settings_file, &initial).unwrap();
+
+        let same_args = vec!["--repo".to_string(), first.to_string_lossy().into_owned()];
+        resolve_checkout_path(&paths, &same_args).unwrap();
+        let on_disk = load_settings(&paths.settings_file).unwrap().unwrap();
+        assert_eq!(
+            on_disk.legacy_active_profile.as_ref(),
+            Some(&serde_json::json!("fast"))
+        );
+
+        let changed_args = vec!["--repo".to_string(), second.to_string_lossy().into_owned()];
+        resolve_checkout_path(&paths, &changed_args).unwrap();
+        let on_disk = load_settings(&paths.settings_file).unwrap().unwrap();
+        assert_eq!(on_disk.checkout_path, second.to_string_lossy());
+        assert_eq!(
+            on_disk.legacy_active_profile.as_ref(),
+            Some(&serde_json::json!("fast")),
+            "checkout changes must not destructively drop the legacy profile key"
+        );
+    }
+
     // ---------- parse_launch (D2 seam) ----------
 
     /// No argv: the CLI surface defaults to TUI with no override.
@@ -853,5 +891,47 @@ mod tests {
             err.contains("must be an absolute path"),
             "later duplicate still validates, got: {err}"
         );
+    }
+
+    #[test]
+    fn resolve_repo_override_validates_combined_settings_before_saving() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths_in(&dir);
+        let prior = dir.path().join("prior-checkout");
+        std::fs::create_dir_all(prior.join("agents")).unwrap();
+        let new_checkout = dir.path().join("new-checkout");
+        std::fs::create_dir_all(new_checkout.join("agents")).unwrap();
+
+        let mut existing = Settings::new(prior.to_string_lossy().into_owned());
+        existing.legacy_active_profile = Some(serde_json::json!("fast"));
+        existing.destinations = vec![crate::store::Destination::new(
+            "Clash",
+            new_checkout.to_string_lossy().into_owned(),
+        )];
+        save_settings(&paths.settings_file, &existing).unwrap();
+        let before = std::fs::read(&paths.settings_file).unwrap();
+
+        let args = vec![
+            "--repo".to_string(),
+            new_checkout.to_string_lossy().into_owned(),
+        ];
+        let err = resolve_checkout_path(&paths, &args).unwrap_err();
+        let rendered = format!("{:#}", err);
+        assert!(
+            rendered.contains("overlaps the canonical source"),
+            "expected combined-settings validation failure, got: {rendered}"
+        );
+        assert_eq!(
+            std::fs::read(&paths.settings_file).unwrap(),
+            before,
+            "failed --repo must not rewrite settings"
+        );
+        let on_disk = load_settings(&paths.settings_file).unwrap().unwrap();
+        assert_eq!(
+            on_disk.legacy_active_profile.as_ref(),
+            Some(&serde_json::json!("fast"))
+        );
+        assert_eq!(on_disk.destinations, existing.destinations);
+        assert_eq!(on_disk.checkout_path, existing.checkout_path);
     }
 }

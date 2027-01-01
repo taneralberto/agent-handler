@@ -43,10 +43,10 @@
 //!    overwrite is performed on conflicts — the store layer's
 //!    `Conflict` row surfaces a `skipped` outcome with `ok = true`.
 //!
-//! 5. [`plan_then_apply_agents_safe`] is the per-target agent
+//! 5. [`plan_then_apply_agents_safe`] is the per-destination agent
 //!    safe-install orchestration the TUI's `apply_safe_install`
 //!    handler used to inline: take a freshly-loaded `State` and
-//!    the bound `SyncTarget`, fail-closed via `load_canonical`
+//!    the bound named destination, fail-closed via `load_canonical`
 //!    before any target-side read, replan via `plan_for` from
 //!    disk, and only call `apply_safe` if the plan is non-empty.
 //!    Empty plan is `Ok(None)` and writes nothing; non-empty plan
@@ -54,36 +54,34 @@
 //!    `force_install` path stays on the TUI side — this workflow
 //!    is the safe-install mirror of [`plan_then_apply_skills`]
 //!    and never force-overwrites. Signature mirrors
-//!    [`plan_then_apply_skills`]: a concrete `SyncTarget`, no UI
+//!    [`plan_then_apply_skills`]: a concrete `Destination`, no UI
 //!    preconditions in the contract.
 //!
-//! 6. [`save_agent`] is the rename-then-save helper the TUI's
-//!    `EditorOp::Save` arm used to inline. When the agent name
-//!    changed (`original_name != material.name`), the source
-//!    hash is re-checked against `prior_hash` BEFORE the rename
-//!    and the destination name is rejected if the canonical
-//!    source has drifted; only then does `rename_canonical`
-//!    run. After the rename (or when no rename is needed),
-//!    `save_canonical` writes the rendered material with the
-//!    **original** `prior_hash` so an external edit that
-//!    slipped in between open and save is rejected. The
-//!    composite path is **not** atomic across the rename + save
-//!    boundary — a successful rename followed by a failed save
-//!    leaves the source renamed with the pre-edit bytes; the
-//!    TUI surfaces the error so the user can re-open and
-//!    retry. Errors from `rename_canonical` are prefixed with
-//!    `"rename: "`; errors from `save_canonical` are prefixed
-//!    with `"save: "`, matching the inline TUI text exactly.
+//! 6. [`save_agent`] is the validate-then-commit editor save the
+//!    TUI and GUI share. In-place updates delegate to
+//!    `save_canonical`. Renames validate the material, source
+//!    hash, and destination collision before writing a no-clobber
+//!    new canonical file; when only the name changed the original
+//!    canonical bytes are preserved verbatim, and any later failure
+//!    rolls back the new file so the original file is never lost.
+//!    Rename precondition errors are prefixed `"rename: "`; save
+//!    validation errors keep the `"save: "` prefix.
 
-use crate::agent::Agent;
+use crate::agent::{canonical_path, Agent};
 use crate::operation::{CancelToken, Finish, OperationReport, Progress};
 use crate::store::{
-    apply_safe, apply_safe_controlled, apply_skills, apply_skills_controlled, canonical_dir_from,
-    hash_file, load_canonical, load_settings, plan_for, plan_skills, rename_canonical,
-    save_canonical, save_settings, validate_checkout_path, ApplyOutcome, Paths, Settings,
-    SkillOutcome, State, SyncTarget,
+    apply_safe, apply_safe_controlled, apply_safe_controlled_scoped, apply_skills,
+    apply_skills_configured, apply_skills_configured_controlled, apply_skills_controlled,
+    canonical_dir_from, ensure_destination_registered, ensure_skill_destination_registered,
+    hash_file, load_agent_for_edit, load_canonical, load_settings, load_skill_destinations,
+    plan_all_destinations, plan_for, plan_for_agent,
+    plan_for_destination, plan_for_destination_skill, plan_for_skill, plan_skills,
+    save_canonical, save_settings, sha256_hex, validate_checkout_path, write_new_canonical,
+    ApplyOutcome, Destination, Paths, Settings, SkillAction, SkillDestination,
+    SkillDestinationOutcome, SkillOutcome, SkillPlanItem, State, SyncItem, SyncStatus,
 };
 use anyhow::{anyhow, bail, Result};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// What the persisted `settings.json` contains, classified for
@@ -142,6 +140,10 @@ pub enum ApplyError {
     /// symlink, missing `agents/`, etc.). The string is the
     /// store error verbatim — the TUI renders it as-is.
     Invalid(String),
+    /// Reading the existing settings file failed. Propagated so an
+    /// apply cannot silently overwrite a malformed settings file and
+    /// lose its contents. Already prefixed with `"read settings: "`.
+    Read(String),
     /// `save_settings` failed (I/O error, malformed JSON before
     /// write, etc.). The string is already prefixed with
     /// `"write settings: "` for parity with the TUI's existing
@@ -164,10 +166,14 @@ impl ApplyError {
             ApplyError::NotAbsolute(path) => {
                 format!("`{}` is not an absolute path", path.display())
             }
-            // `Invalid` carries the store error verbatim; `Save`
-            // and `Revalidate` already carry their `write settings: `
-            // / `re-validate: ` prefixes.
-            ApplyError::Invalid(s) | ApplyError::Save(s) | ApplyError::Revalidate(s) => s.clone(),
+            // `Invalid` carries the store error verbatim; `Read`,
+            // `Save`, and `Revalidate` already carry their
+            // `read settings: ` / `write settings: ` / `re-validate: `
+            // prefixes.
+            ApplyError::Invalid(s)
+            | ApplyError::Read(s)
+            | ApplyError::Save(s)
+            | ApplyError::Revalidate(s) => s.clone(),
         }
     }
 }
@@ -199,7 +205,32 @@ pub fn apply_checkout(paths: &mut Paths, input: &str) -> Result<PathBuf, ApplyEr
     if let Err(err) = validate_checkout_path(&path) {
         return Err(ApplyError::Invalid(err.to_string()));
     }
-    let settings = Settings::new(path.to_string_lossy().into_owned());
+    let existing = match load_settings(&paths.settings_file) {
+        Ok(existing) => existing,
+        Err(err) if paths.settings_file.exists() => {
+            return Err(ApplyError::Read(format!("read settings: {err}")))
+        }
+        // The settings path itself is unreadable/blocked (for
+        // example its parent is a file): do not mask the
+        // subsequent `write settings:` failure.
+        Err(_) => None,
+    };
+    let settings = Settings::for_checkout(path.to_string_lossy().into_owned(), existing.as_ref());
+    let validation_paths = Paths {
+        canonical_dir: path.join("agents"),
+        ..paths.clone()
+    };
+    if let Err(err) = crate::store::validate_destinations(&validation_paths, &settings.destinations)
+    {
+        return Err(ApplyError::Invalid(err.to_string()));
+    }
+    if let Err(err) = crate::store::validate_skill_destinations_with_agents(
+        &validation_paths,
+        &settings.skill_destinations,
+        &settings.destinations,
+    ) {
+        return Err(ApplyError::Invalid(err.to_string()));
+    }
     if let Err(err) = save_settings(&paths.settings_file, &settings) {
         return Err(ApplyError::Save(format!("write settings: {err}")));
     }
@@ -273,11 +304,11 @@ pub fn plan_then_apply_skills(
     Ok(Some((new_state, outcomes)))
 }
 
-/// Per-target safe-install orchestration, UI-agnostic.
+/// Per-destination safe-install orchestration, UI-agnostic.
 ///
 /// The caller has already reloaded `State` from disk (matching the
 /// reload the Install/Update screen performs at the top of its
-/// safe-install handler) and resolved the bound `SyncTarget`
+/// safe-install handler) and resolved the bound named `Destination`
 /// from its UI state. The workflow fail-closed-loads the
 /// canonical source, replans from disk via `plan_for`, and only
 /// invokes `apply_safe` when the plan is non-empty. An empty
@@ -288,7 +319,7 @@ pub fn plan_then_apply_skills(
 /// never force-overwrites a conflict target.
 ///
 /// Signature mirrors [`plan_then_apply_skills`]: a concrete
-/// `SyncTarget` (not `Option<SyncTarget>`) so the workflow
+/// `Destination` (not `Option<Destination>`) so the workflow
 /// stays free of UI preconditions like "no harness is bound".
 /// The TUI owns that guard; on the no-target path the TUI
 /// runs `load_canonical` once on its own to preserve the
@@ -323,7 +354,7 @@ pub fn plan_then_apply_skills(
 pub fn plan_then_apply_agents_safe(
     paths: &Paths,
     state: State,
-    target: SyncTarget,
+    destination: &Destination,
 ) -> Result<Option<(State, Vec<ApplyOutcome>)>> {
     // Fail closed on the canonical source BEFORE any target-side
     // read. The configured checkout has to be a real directory
@@ -338,10 +369,11 @@ pub fn plan_then_apply_agents_safe(
     // the per-row decisions come from what is actually on disk
     // now. This is the "no invocar apply si plan vacío" guard:
     // an empty plan short-circuits before any filesystem write.
-    let plan = plan_for(paths, &state, target)?;
+    let plan = plan_for(paths, &state, destination)?;
     if plan.is_empty() {
         return Ok(None);
     }
+    ensure_destination_registered(paths, destination)?;
     let (new_state, outcomes) = apply_safe(paths, state, plan)?;
     Ok(Some((new_state, outcomes)))
 }
@@ -377,7 +409,7 @@ pub fn plan_then_apply_agents_safe(
 pub fn plan_then_apply_agents_safe_controlled(
     paths: &Paths,
     state: State,
-    target: SyncTarget,
+    destination: &Destination,
     token: &CancelToken,
     sink: &mut dyn FnMut(Progress),
 ) -> OperationReport<(State, Vec<ApplyOutcome>)> {
@@ -409,7 +441,7 @@ pub fn plan_then_apply_agents_safe_controlled(
         };
     }
     // Replan from disk before deciding whether to apply.
-    let plan = match plan_for(paths, &state, target) {
+    let plan = match plan_for(paths, &state, destination) {
         Ok(p) => p,
         Err(e) => {
             return OperationReport {
@@ -432,7 +464,128 @@ pub fn plan_then_apply_agents_safe_controlled(
             error: None,
         };
     }
+    if let Err(e) = ensure_destination_registered(paths, destination) {
+        return OperationReport {
+            finish: Finish::Failed,
+            partial: (state, Vec::new()),
+            error: Some(e.to_string()),
+        };
+    }
     apply_safe_controlled(paths, state, plan, token, sink)
+}
+
+/// GUI-safe sync workflow for one destination, optionally limited to one
+/// agent filename. Unlike the legacy TUI/CLI safe apply, `Remove` rows are
+/// never deleted here: they are reported as skipped outcomes and must be
+/// explicitly confirmed through `ConfirmSyncRemovals`. When `agent` is
+/// present, only that plain `.md` row is planned/applied and the ownership
+/// cleanup is restricted to that filename so other agents and foreign
+/// ownership entries remain untouched.
+pub fn plan_then_apply_agents_safe_controlled_scoped(
+    paths: &Paths,
+    state: State,
+    destination: &Destination,
+    agent: Option<&str>,
+    token: &CancelToken,
+    sink: &mut dyn FnMut(Progress),
+) -> OperationReport<(State, Vec<ApplyOutcome>)> {
+    if token.is_requested() {
+        return OperationReport {
+            finish: Finish::Cancelled,
+            partial: (state, Vec::new()),
+            error: Some("cancelled before plan".to_string()),
+        };
+    }
+    sink(Progress {
+        stage: "agents: plan",
+        item: None,
+        processed: 0,
+        total: None,
+    });
+    if let Err(e) = load_canonical(paths) {
+        return OperationReport {
+            finish: Finish::Failed,
+            partial: (state, Vec::new()),
+            error: Some(e.to_string()),
+        };
+    }
+    let plan = match agent {
+        Some(filename) => match plan_for_agent(paths, &state, destination, filename) {
+            Ok(Some(item)) => vec![item],
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                return OperationReport {
+                    finish: Finish::Failed,
+                    partial: (state, Vec::new()),
+                    error: Some(e.to_string()),
+                }
+            }
+        },
+        None => match plan_for(paths, &state, destination) {
+            Ok(plan) => plan,
+            Err(e) => {
+                return OperationReport {
+                    finish: Finish::Failed,
+                    partial: (state, Vec::new()),
+                    error: Some(e.to_string()),
+                }
+            }
+        },
+    };
+    if plan.is_empty() {
+        sink(Progress {
+            stage: "agents: plan",
+            item: None,
+            processed: 0,
+            total: Some(0),
+        });
+        return OperationReport {
+            finish: Finish::Completed,
+            partial: (state, Vec::new()),
+            error: None,
+        };
+    }
+    if let Err(e) = ensure_destination_registered(paths, destination) {
+        return OperationReport {
+            finish: Finish::Failed,
+            partial: (state, Vec::new()),
+            error: Some(e.to_string()),
+        };
+    }
+    let (removals, safe): (Vec<SyncItem>, Vec<SyncItem>) = plan
+        .into_iter()
+        .partition(|item| item.status == SyncStatus::Remove);
+    let skipped_removal_outcomes = |items: &[SyncItem]| -> Vec<ApplyOutcome> {
+        items
+            .iter()
+            .map(|item| ApplyOutcome {
+                destination: item.destination.clone(),
+                filename: item.filename.clone(),
+                action: "skipped".to_string(),
+                detail: "removal requires explicit confirmation".to_string(),
+                ok: true,
+            })
+            .collect()
+    };
+    if safe.is_empty() {
+        return OperationReport {
+            finish: Finish::Completed,
+            partial: (state, skipped_removal_outcomes(&removals)),
+            error: None,
+        };
+    }
+    let mut report = match agent {
+        Some(filename) => {
+            let mut scope = HashSet::new();
+            scope.insert(filename.to_string());
+            apply_safe_controlled_scoped(paths, state, safe, token, sink, &scope)
+        }
+        None => apply_safe_controlled(paths, state, safe, token, sink),
+    };
+    if report.finish == Finish::Completed {
+        report.partial.1.extend(skipped_removal_outcomes(&removals));
+    }
+    report
 }
 
 /// Skills-install orchestration with cooperative cancellation and
@@ -440,10 +593,27 @@ pub fn plan_then_apply_agents_safe_controlled(
 /// initial checkpoint → canonical validation + replan →
 /// apply_controlled. Planning/reading the skills tree is a
 /// non-cancellable unit by contract; the row cancel seam lives in
-/// [`apply_skills_controlled`].
+/// [`apply_skills_controlled`]. This entry point keeps the install-all
+/// behavior (`skill = None`).
 pub fn plan_then_apply_skills_controlled(
     paths: &Paths,
     state: State,
+    token: &CancelToken,
+    sink: &mut dyn FnMut(Progress),
+) -> OperationReport<(State, Vec<SkillOutcome>)> {
+    plan_then_apply_skills_controlled_scoped(paths, state, None, token, sink)
+}
+
+/// Skills-install orchestration optionally limited to one canonical skill.
+/// `None` preserves the install-all behavior. `Some(name)` resolves exactly
+/// one source-present canonical skill from a fresh plan and applies only
+/// that row: other skills, their targets, and foreign ownership entries are
+/// never touched. Invalid, traversal, missing, or manifest-only selectors
+/// fail closed before any write; conflicts remain skipped outcomes.
+pub fn plan_then_apply_skills_controlled_scoped(
+    paths: &Paths,
+    state: State,
+    skill: Option<&str>,
     token: &CancelToken,
     sink: &mut dyn FnMut(Progress),
 ) -> OperationReport<(State, Vec<SkillOutcome>)> {
@@ -460,8 +630,105 @@ pub fn plan_then_apply_skills_controlled(
         processed: 0,
         total: None,
     });
-    let plan = match plan_skills(paths, &state) {
-        Ok(p) => p,
+    let plan = match skill {
+        Some(name) => match plan_for_skill(paths, &state, name) {
+            Ok(item) => vec![item],
+            Err(e) => {
+                return OperationReport {
+                    finish: Finish::Failed,
+                    partial: (state, Vec::new()),
+                    error: Some(e.to_string()),
+                };
+            }
+        },
+        None => match plan_skills(paths, &state) {
+            Ok(p) => p,
+            Err(e) => {
+                return OperationReport {
+                    finish: Finish::Failed,
+                    partial: (state, Vec::new()),
+                    error: Some(e.to_string()),
+                };
+            }
+        },
+    };
+    if plan.is_empty() {
+        sink(Progress {
+            stage: "skills: plan",
+            item: None,
+            processed: 0,
+            total: Some(0),
+        });
+        return OperationReport {
+            finish: Finish::Completed,
+            partial: (state, Vec::new()),
+            error: None,
+        };
+    }
+    apply_skills_controlled(paths, state, plan, token, sink)
+}
+
+/// Plain single-destination Skills install orchestration. Mirrors
+/// [`plan_then_apply_skills`] for one currently registered skills
+/// destination: plan from disk, return `Ok(None)` on an empty plan
+/// (no writes), otherwise apply and return destination-paired
+/// outcomes. Conflicts remain skipped, never forced.
+pub fn plan_then_apply_skill_destination(
+    paths: &Paths,
+    state: State,
+    destination: &SkillDestination,
+) -> Result<Option<(State, Vec<SkillDestinationOutcome>)>> {
+    let plan = plan_for_destination(paths, &state, destination)?;
+    if plan.is_empty() {
+        return Ok(None);
+    }
+    let (new_state, outcomes) = apply_skills_configured(paths, state, plan)?;
+    Ok(Some((new_state, outcomes)))
+}
+
+fn plan_skills_for_destination_scoped(
+    paths: &Paths,
+    state: &State,
+    destination: &SkillDestination,
+    skill: Option<&str>,
+) -> Result<Vec<SkillPlanItem>> {
+    match skill {
+        Some(name) => Ok(vec![plan_for_destination_skill(
+            paths,
+            state,
+            destination,
+            name,
+        )?]),
+        None => plan_for_destination(paths, state, destination),
+    }
+}
+
+/// Controlled Skills install for one currently registered destination,
+/// optionally limited to one source-present canonical skill. Other
+/// destinations and other skills are never touched.
+pub fn plan_then_apply_skills_for_destination_controlled_scoped(
+    paths: &Paths,
+    state: State,
+    destination: &SkillDestination,
+    skill: Option<&str>,
+    token: &CancelToken,
+    sink: &mut dyn FnMut(Progress),
+) -> OperationReport<(State, Vec<SkillDestinationOutcome>)> {
+    if token.is_requested() {
+        return OperationReport {
+            finish: Finish::Cancelled,
+            partial: (state, Vec::new()),
+            error: Some("cancelled before plan".to_string()),
+        };
+    }
+    sink(Progress {
+        stage: "skills: plan",
+        item: None,
+        processed: 0,
+        total: None,
+    });
+    let plan = match plan_skills_for_destination_scoped(paths, &state, destination, skill) {
+        Ok(plan) => plan,
         Err(e) => {
             return OperationReport {
                 finish: Finish::Failed,
@@ -483,45 +750,344 @@ pub fn plan_then_apply_skills_controlled(
             error: None,
         };
     }
-    apply_skills_controlled(paths, state, plan, token, sink)
+    apply_skills_configured_controlled(paths, state, plan, token, sink)
 }
 
-/// Save an agent, performing a rename first if the name changed.
+/// GUI-safe Skills sync for one currently registered destination,
+/// optionally limited to one source-present canonical skill. Mirrors
+/// [`plan_then_apply_skills_for_destination_controlled_scoped`] except
+/// `Remove` rows are never applied: they are reported as skipped
+/// ("removal requires explicit confirmation") and must be confirmed
+/// separately. Conflicts keep their refusal outcome; other destinations
+/// and other skills stay untouched.
+pub fn plan_then_apply_skills_safe_for_destination_controlled_scoped(
+    paths: &Paths,
+    state: State,
+    destination: &SkillDestination,
+    skill: Option<&str>,
+    token: &CancelToken,
+    sink: &mut dyn FnMut(Progress),
+) -> OperationReport<(State, Vec<SkillDestinationOutcome>)> {
+    if token.is_requested() {
+        return OperationReport {
+            finish: Finish::Cancelled,
+            partial: (state, Vec::new()),
+            error: Some("cancelled before plan".to_string()),
+        };
+    }
+    sink(Progress {
+        stage: "skills: plan",
+        item: None,
+        processed: 0,
+        total: None,
+    });
+    let plan = match plan_skills_for_destination_scoped(paths, &state, destination, skill) {
+        Ok(plan) => plan,
+        Err(e) => {
+            return OperationReport {
+                finish: Finish::Failed,
+                partial: (state, Vec::new()),
+                error: Some(e.to_string()),
+            };
+        }
+    };
+    if plan.is_empty() {
+        sink(Progress {
+            stage: "skills: plan",
+            item: None,
+            processed: 0,
+            total: Some(0),
+        });
+        return OperationReport {
+            finish: Finish::Completed,
+            partial: (state, Vec::new()),
+            error: None,
+        };
+    }
+    if let Err(e) = ensure_skill_destination_registered(paths, destination) {
+        return OperationReport {
+            finish: Finish::Failed,
+            partial: (state, Vec::new()),
+            error: Some(e.to_string()),
+        };
+    }
+    let (removals, safe): (Vec<SkillPlanItem>, Vec<SkillPlanItem>) = plan
+        .into_iter()
+        .partition(|item| item.action == SkillAction::Remove);
+    let skipped_removal_outcomes = |items: &[SkillPlanItem]| -> Vec<SkillDestinationOutcome> {
+        items
+            .iter()
+            .map(|item| SkillDestinationOutcome {
+                destination: item.destination.clone(),
+                outcome: SkillOutcome {
+                    name: item.name.clone(),
+                    action: "skipped".to_string(),
+                    detail: "removal requires explicit confirmation".to_string(),
+                    conflict: false,
+                    ok: true,
+                },
+            })
+            .collect()
+    };
+    if safe.is_empty() {
+        return OperationReport {
+            finish: Finish::Completed,
+            partial: (state, skipped_removal_outcomes(&removals)),
+            error: None,
+        };
+    }
+    let mut report = apply_skills_configured_controlled(paths, state, safe, token, sink);
+    if report.finish == Finish::Completed {
+        report.partial.1.extend(skipped_removal_outcomes(&removals));
+    }
+    report
+}
+
+/// Controlled Skills install across all currently registered skills
+/// destinations, optionally limited to one source-present canonical
+/// skill name. Rows for each destination stay ownership-isolated. An
+/// explicit empty destination list plans no rows and writes nothing.
+pub fn plan_then_apply_skill_destinations_controlled_scoped(
+    paths: &Paths,
+    state: State,
+    skill: Option<&str>,
+    token: &CancelToken,
+    sink: &mut dyn FnMut(Progress),
+) -> OperationReport<(State, Vec<SkillDestinationOutcome>)> {
+    if token.is_requested() {
+        return OperationReport {
+            finish: Finish::Cancelled,
+            partial: (state, Vec::new()),
+            error: Some("cancelled before plan".to_string()),
+        };
+    }
+    sink(Progress {
+        stage: "skills: plan",
+        item: None,
+        processed: 0,
+        total: None,
+    });
+    let plan = match skill {
+        Some(name) => {
+            let destinations = match load_skill_destinations(paths) {
+                Ok(destinations) => destinations,
+                Err(e) => {
+                    return OperationReport {
+                        finish: Finish::Failed,
+                        partial: (state, Vec::new()),
+                        error: Some(e.to_string()),
+                    };
+                }
+            };
+            let mut items = Vec::new();
+            for destination in &destinations {
+                match plan_for_destination_skill(paths, &state, destination, name) {
+                    Ok(item) => items.push(item),
+                    Err(e) => {
+                        return OperationReport {
+                            finish: Finish::Failed,
+                            partial: (state, Vec::new()),
+                            error: Some(e.to_string()),
+                        };
+                    }
+                }
+            }
+            Ok(items)
+        }
+        None => plan_all_destinations(paths, &state),
+    };
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(e) => {
+            return OperationReport {
+                finish: Finish::Failed,
+                partial: (state, Vec::new()),
+                error: Some(e.to_string()),
+            };
+        }
+    };
+    if plan.is_empty() {
+        sink(Progress {
+            stage: "skills: plan",
+            item: None,
+            processed: 0,
+            total: Some(0),
+        });
+        return OperationReport {
+            finish: Finish::Completed,
+            partial: (state, Vec::new()),
+            error: None,
+        };
+    }
+    apply_skills_configured_controlled(paths, state, plan, token, sink)
+}
+
+/// Revalidate that a source file still holds the exact bytes observed
+/// before this save started. Used immediately before removing the old
+/// canonical filename during rename.
+fn verify_source_bytes_unchanged(path: &Path, expected: &[u8]) -> std::result::Result<(), String> {
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("stat {}: {}", path.display(), e))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("agent file {} is now a symlink", path.display()));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "agent file {} is not a regular file",
+            path.display()
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {}", path.display(), e))?;
+    if bytes != expected {
+        return Err(
+            "changed on disk since this edit started; reload to pick up the latest version"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Remove the newly written destination only while it still holds the exact
+/// bytes this rename wrote. An externally changed/symlinked destination is
+/// left untouched and reported as a cleanup error.
+fn remove_own_destination(path: &Path, expected: &[u8]) -> std::result::Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "`{}` is now a symlink; refusing to delete",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "`{}` is not a regular file; refusing to delete",
+                    path.display()
+                ));
+            }
+            let current =
+                std::fs::read(path).map_err(|e| format!("read {}: {}", path.display(), e))?;
+            if current != expected {
+                return Err(format!(
+                    "`{}` changed after rename; refusing to delete",
+                    path.display()
+                ));
+            }
+            std::fs::remove_file(path).map_err(|e| format!("remove {}: {}", path.display(), e))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("stat {}: {}", path.display(), e)),
+    }
+}
+
+fn verify_destination_bytes_unchanged(
+    path: &Path,
+    expected: &[u8],
+) -> std::result::Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("is now a symlink; refusing to remove source".to_string());
+            }
+            if !meta.is_file() {
+                return Err("is not a regular file; refusing to remove source".to_string());
+            }
+            let current =
+                std::fs::read(path).map_err(|e| format!("read {}: {}", path.display(), e))?;
+            if current != expected {
+                return Err(
+                    "changed after migration; no longer matches the written bytes".to_string(),
+                );
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err("disappeared before source removal".to_string())
+        }
+        Err(e) => Err(format!("stat {}: {}", path.display(), e)),
+    }
+}
+
+fn rollback_suffix(errors: &[String]) -> String {
+    if errors.is_empty() {
+        String::new()
+    } else {
+        format!("; rollback failed: {}", errors.join("; "))
+    }
+}
+
+/// Roll back the destination written by this rename while it still holds
+/// the exact bytes this rename wrote. Foreign/changed destinations are
+/// left untouched and reported.
+fn rollback_rename_artifacts(target_path: &Path, new_bytes: &[u8]) -> Vec<String> {
+    match remove_own_destination(target_path, new_bytes) {
+        Ok(()) => Vec::new(),
+        Err(cleanup) => vec![format!("destination cleanup failed: {}", cleanup)],
+    }
+}
+
+/// Final rename commit step: revalidate source and destination bytes, then
+/// remove the old source only while both still match this rename's own
+/// versions. On any failure roll back only our destination, preserving the
+/// source and any foreign destination content.
+fn remove_source_after_rename_validation(
+    source_path: &Path,
+    source_bytes: &[u8],
+    target_path: &Path,
+    new_bytes: &[u8],
+) -> Result<()> {
+    if let Err(change) = verify_source_bytes_unchanged(source_path, source_bytes) {
+        let rollback_errors = rollback_rename_artifacts(target_path, new_bytes);
+        return Err(anyhow!(
+            "`{}` {}{}",
+            source_path.display(),
+            change,
+            rollback_suffix(&rollback_errors)
+        ));
+    }
+    if let Err(change) = verify_destination_bytes_unchanged(target_path, new_bytes) {
+        let rollback_errors = rollback_rename_artifacts(target_path, new_bytes);
+        return Err(anyhow!(
+            "destination `{}` {}{}",
+            target_path.display(),
+            change,
+            rollback_suffix(&rollback_errors)
+        ));
+    }
+    if let Err(e) = std::fs::remove_file(source_path) {
+        let rollback_errors = rollback_rename_artifacts(target_path, new_bytes);
+        return Err(anyhow!(
+            "wrote `{}` but could not remove `{}`: {}{}",
+            target_path.display(),
+            source_path.display(),
+            e,
+            rollback_suffix(&rollback_errors)
+        ));
+    }
+    Ok(())
+}
+
+/// Save an agent, performing a rename when the name changed.
 ///
 /// `prior_hash` is the SHA-256 captured when the editor opened
-/// the canonical file (or `None` for a new agent). It is passed
-/// straight through to `save_canonical` so an external edit
-/// made between open and save is rejected. Recomputing it here
-/// would defeat the check.
+/// the canonical file (or `None` for a new agent).
 ///
-/// This workflow is a verbatim lift of the previous inline
-/// `save_agent` helper in `src/app/editor.rs`. Body and order
-/// are preserved bit-for-bit:
+/// Rename is validate-then-commit and lossless:
 ///
-/// 1. Compute `target_name` from the material; decide whether a
-///    rename is needed by comparing against `original_name`.
-/// 2. If renaming: hash the **source** path (the original
-///    filename), bail if the hash drifted from `prior_hash`,
-///    then `rename_canonical(old, target_name)`.
-/// 3. `save_canonical(material, prior_hash)` — with the
-///    original `prior_hash`, so a post-rename external edit
-///    also surfaces as the standard "changed on disk" error.
-/// 4. Return the final `target_name` so the caller can use it
-///    for status messages without re-reading the material.
+/// 1. Validate the complete `material` BEFORE touching disk, so an
+///    invalid edit can never leave the file renamed with old bytes.
+/// 2. Re-hash the source and reject a drifted `prior_hash`; reject a
+///    destination collision (including symlinks) without overwriting.
+/// 3. Write the new canonical file atomically without clobbering. When
+///    only the name changed, the original bytes are preserved verbatim;
+///    otherwise the edited material is rendered.
+/// 4. Revalidate the source bytes immediately before removal, then remove
+///    the old canonical file. Any failure rolls back only files still
+///    holding this rename's own bytes and reports accumulated cleanup
+///    errors.
 ///
-/// Composite non-atomic behavior (preserved, not improved): a
-/// successful rename followed by a failed `save_canonical`
-/// leaves the source renamed with the pre-edit bytes on disk
-/// (the rendered `material` was never landed). The workflow
-/// surfaces the `save_canonical` error verbatim so the caller
-/// can re-open and retry; no compensating rename-back is
-/// attempted. The store layer's atomicity guarantees apply
-/// per `write_target` only.
-///
-/// Errors from `rename_canonical` are prefixed with `"rename: "`;
-/// errors from `save_canonical` are prefixed with `"save: "`,
-/// matching the inline TUI text exactly so the user-visible
-/// error field is unchanged.
+/// Errors from rename preconditions are prefixed with `"rename: "`;
+/// in-place save errors keep the `"save: "` prefix.
 pub fn save_agent(
     paths: &Paths,
     original_name: Option<String>,
@@ -535,7 +1101,9 @@ pub fn save_agent(
         .unwrap_or(false);
     if needs_rename {
         let old = original_name.clone().unwrap();
-        let source_path = paths.canonical_dir.join(format!("{}.md", old));
+        material.validate().map_err(|e| anyhow!("save: {}", e))?;
+        let source_path =
+            canonical_path(&paths.canonical_dir, &old).map_err(|e| anyhow!("rename: {}", e))?;
         let current_hash = hash_file(&source_path)?;
         if current_hash.as_deref() != prior_hash.as_deref() {
             bail!(
@@ -543,8 +1111,51 @@ pub fn save_agent(
                 source_path.display()
             );
         }
-        rename_canonical(paths, &old, &target_name).map_err(|e| anyhow!("rename: {}", e))?;
+        let (old_agent, loaded_hash) =
+            load_agent_for_edit(paths, &old).map_err(|e| anyhow!("rename: {}", e))?;
+        if Some(loaded_hash.as_str()) != current_hash.as_deref() {
+            bail!(
+                "`{}` changed on disk since this edit started; reload to pick up the latest version",
+                source_path.display()
+            );
+        }
+        let source_bytes = std::fs::read(&source_path)
+            .map_err(|e| anyhow!("read {}: {}", source_path.display(), e))?;
+        if sha256_hex(&source_bytes) != loaded_hash {
+            bail!(
+                "`{}` changed on disk since this edit started; reload to pick up the latest version",
+                source_path.display()
+            );
+        }
+        let target_path = canonical_path(&paths.canonical_dir, &target_name)
+            .map_err(|e| anyhow!("rename: {}", e))?;
+        match std::fs::symlink_metadata(&target_path) {
+            Ok(_) => bail!(
+                "rename: cannot rename to `{}`: file already exists",
+                target_name
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => bail!("rename: stat {}: {}", target_path.display(), e),
+        }
+        let mut renamed_old = old_agent;
+        renamed_old.name = target_name.clone();
+        let new_bytes = if renamed_old == material {
+            source_bytes.clone()
+        } else {
+            material.render().into_bytes()
+        };
+        write_new_canonical(paths, &target_name, &new_bytes)
+            .map_err(|e| anyhow!("rename: {}", e))?;
+        remove_source_after_rename_validation(
+            &source_path,
+            &source_bytes,
+            &target_path,
+            &new_bytes,
+        )
+        .map_err(|e| anyhow!("rename: {}", e))?;
+        return Ok(target_name);
     }
+    material.validate().map_err(|e| anyhow!("save: {}", e))?;
     save_canonical(paths, &material, prior_hash.as_deref()).map_err(|e| anyhow!("save: {}", e))?;
     Ok(target_name)
 }
@@ -576,6 +1187,14 @@ mod tests {
         }
     }
 
+    fn opencode_destination(paths: &Paths) -> Destination {
+        Destination::new("OpenCode", paths.target_dir.to_string_lossy().into_owned())
+    }
+
+    fn pi_destination(paths: &Paths) -> Destination {
+        Destination::new("Pi", paths.pi_target_dir.to_string_lossy().into_owned())
+    }
+
     /// Write `settings.json` for `paths` with `checkout_path`
     /// pointing at `checkout`. The parent directory is created
     /// on demand so tests don't have to call `Paths::ensure_dirs`
@@ -585,6 +1204,16 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         let settings = Settings::new(checkout.to_string_lossy().into_owned());
+        save_settings(&paths.settings_file, &settings).unwrap();
+    }
+
+    fn register_test_destinations(paths: &Paths, destinations: &[Destination]) {
+        if let Some(parent) = paths.settings_file.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let checkout = paths.canonical_dir.parent().unwrap();
+        let mut settings = Settings::new(checkout.to_string_lossy().into_owned());
+        settings.destinations = destinations.to_vec();
         save_settings(&paths.settings_file, &settings).unwrap();
     }
 
@@ -784,6 +1413,69 @@ mod tests {
         assert_eq!(paths, before, "failed apply must not mutate paths");
         let on_disk = load_settings(&paths.settings_file).unwrap().unwrap();
         assert_eq!(on_disk, Settings::new(prior.to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn apply_checkout_preserves_legacy_active_profile_without_effect() {
+        let dir = TempDir::new().unwrap();
+        let mut paths = setup_paths(&dir);
+        let first = dir.path().join("first-checkout");
+        std::fs::create_dir_all(first.join("agents")).unwrap();
+        let second = dir.path().join("second-checkout");
+        std::fs::create_dir_all(second.join("agents")).unwrap();
+        std::fs::create_dir_all(paths.settings_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &paths.settings_file,
+            format!(
+                r#"{{"checkout_path":{},"activeProfile":"fast"}}"#,
+                serde_json::to_string(&first.to_string_lossy()).unwrap()
+            ),
+        )
+        .unwrap();
+
+        apply_checkout(&mut paths, &first.to_string_lossy()).unwrap();
+        let on_disk = load_settings(&paths.settings_file).unwrap().unwrap();
+        assert_eq!(
+            on_disk.legacy_active_profile.as_ref(),
+            Some(&serde_json::json!("fast"))
+        );
+        assert!(!first.join("profiles").exists());
+
+        apply_checkout(&mut paths, &second.to_string_lossy()).unwrap();
+        let on_disk = load_settings(&paths.settings_file).unwrap().unwrap();
+        assert_eq!(on_disk.checkout_path, second.to_string_lossy());
+        assert_eq!(
+            on_disk.legacy_active_profile.as_ref(),
+            Some(&serde_json::json!("fast")),
+            "legacy activeProfile must be preserved without destructive migration"
+        );
+    }
+
+    #[test]
+    fn apply_checkout_propagates_settings_read_error_without_overwriting() {
+        let dir = TempDir::new().unwrap();
+        let mut paths = setup_paths(&dir);
+        let checkout = dir.path().join("checkout");
+        std::fs::create_dir_all(checkout.join("agents")).unwrap();
+        std::fs::create_dir_all(paths.settings_file.parent().unwrap()).unwrap();
+        let malformed = b"{not-json";
+        std::fs::write(&paths.settings_file, malformed).unwrap();
+        let before = paths.clone();
+
+        let err = apply_checkout(&mut paths, &checkout.to_string_lossy()).unwrap_err();
+        match &err {
+            ApplyError::Read(msg) => {
+                assert!(msg.contains("read settings"), "got: {msg}");
+                assert!(msg.contains("malformed"), "got: {msg}");
+            }
+            other => panic!("expected Read error, got: {other:?}"),
+        }
+        assert_eq!(paths, before, "failed settings read must not mutate paths");
+        assert_eq!(
+            std::fs::read(&paths.settings_file).unwrap(),
+            malformed,
+            "malformed settings must not be overwritten"
+        );
     }
 
     // ---------- list_canonical_agents ----------
@@ -1091,7 +1783,9 @@ mod tests {
             fs::read(&paths.state_file).unwrap()
         };
 
-        let result = plan_then_apply_agents_safe(&paths, state, SyncTarget::OpenCode).unwrap();
+        let destination = opencode_destination(&paths);
+        register_test_destinations(&paths, std::slice::from_ref(&destination));
+        let result = plan_then_apply_agents_safe(&paths, state, &destination).unwrap();
         assert!(result.is_none(), "empty plan must return Ok(None)");
 
         // No agent file landed under the OpenCode target dir. The
@@ -1146,7 +1840,9 @@ mod tests {
         // workflow must replan from disk and install it.
         write_canonical_agent(&paths.canonical_dir, "foo", "source body");
 
-        let result = plan_then_apply_agents_safe(&paths, stale_state, SyncTarget::OpenCode)
+        let destination = opencode_destination(&paths);
+        register_test_destinations(&paths, std::slice::from_ref(&destination));
+        let result = plan_then_apply_agents_safe(&paths, stale_state, &destination)
             .expect("replan + apply must succeed");
         let (new_state, outcomes) =
             result.expect("non-empty plan must produce Some((state, outcomes))");
@@ -1165,7 +1861,9 @@ mod tests {
         // keys the ownership map by the full filename (with
         // `.md` extension), not the bare agent name.
         assert!(
-            new_state.installed.contains_key("foo.md"),
+            new_state
+                .installed_for_destination(&paths, &paths.target_dir)
+                .contains_key("foo.md"),
             "post-apply state must record `foo.md` for OpenCode"
         );
 
@@ -1176,7 +1874,7 @@ mod tests {
         );
     }
 
-    /// Per-target scope: a plan computed for `SyncTarget::OpenCode`
+    /// Per-target scope: a plan computed for `&opencode_destination(&paths)`
     /// must NOT touch the Pi target directory or the Pi
     /// ownership map, even when the Pi target is empty. The
     /// mirror property holds in reverse. This pins the
@@ -1196,7 +1894,9 @@ mod tests {
 
         // Both target dirs are missing — the planner must still
         // produce a `NotInstalled` row for the bound target only.
-        let result = plan_then_apply_agents_safe(&paths, State::default(), SyncTarget::OpenCode)
+        let destination = opencode_destination(&paths);
+        register_test_destinations(&paths, &[destination.clone(), pi_destination(&paths)]);
+        let result = plan_then_apply_agents_safe(&paths, State::default(), &destination)
             .expect("replan + apply must succeed");
         let (new_state, outcomes) =
             result.expect("non-empty plan must produce Some((state, outcomes))");
@@ -1215,12 +1915,16 @@ mod tests {
         );
         // OpenCode manifest gains ownership, Pi manifest stays empty.
         assert!(
-            new_state.installed.contains_key("foo.md"),
+            new_state
+                .installed_for_destination(&paths, &paths.target_dir)
+                .contains_key("foo.md"),
             "bound target manifest must record ownership"
         );
         assert!(
-            !new_state.pi_installed.contains_key("foo.md"),
-            "other target manifest must not be touched"
+            !new_state
+                .installed_for_destination(&paths, &paths.pi_target_dir)
+                .contains_key("foo.md"),
+            "other destination manifest must not be touched"
         );
     }
 
@@ -1237,9 +1941,10 @@ mod tests {
         // A `Paths` whose canonical_dir parent is missing must
         // surface an error before the planner runs.
         paths.canonical_dir = dir.path().join("nope").join("agents");
-        let err = plan_then_apply_agents_safe(&paths, State::default(), SyncTarget::OpenCode)
-            .unwrap_err()
-            .to_string();
+        let err =
+            plan_then_apply_agents_safe(&paths, State::default(), &opencode_destination(&paths))
+                .unwrap_err()
+                .to_string();
         assert!(
             err.contains("does not exist"),
             "expected missing-source error from safe-install workflow, got: {err}"
@@ -1457,6 +2162,144 @@ mod tests {
         );
     }
 
+    #[test]
+    fn save_agent_rename_only_preserves_exact_bytes_and_does_not_clobber() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let mut existing = material("helper");
+        existing
+            .permissions
+            .insert("bash".to_string(), crate::agent::PermissionAction::Deny);
+        let old_path = paths.canonical_dir.join("helper.md");
+        let original_bytes = existing.render().into_bytes();
+        std::fs::write(&old_path, &original_bytes).unwrap();
+        let prior_hash = crate::store::hash_file(&old_path).unwrap();
+
+        let mut renamed = existing.clone();
+        renamed.name = "assistant".to_string();
+        assert_eq!(
+            save_agent(&paths, Some("helper".to_string()), prior_hash, renamed).unwrap(),
+            "assistant"
+        );
+        assert!(!old_path.exists());
+        assert_eq!(
+            std::fs::read(paths.canonical_dir.join("assistant.md")).unwrap(),
+            original_bytes,
+            "name-only rename must preserve canonical bytes verbatim"
+        );
+    }
+
+    #[test]
+    fn save_agent_rename_rejects_invalid_material_without_moving_source() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let existing = material("helper");
+        let old_path = paths.canonical_dir.join("helper.md");
+        let bytes = existing.render().into_bytes();
+        std::fs::write(&old_path, &bytes).unwrap();
+        let prior_hash = crate::store::hash_file(&old_path).unwrap();
+
+        let mut invalid = material("assistant");
+        invalid.description.clear();
+        let err = save_agent(&paths, Some("helper".to_string()), prior_hash, invalid)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("description must not be empty"), "got: {err}");
+        assert_eq!(std::fs::read(&old_path).unwrap(), bytes);
+        assert!(!paths.canonical_dir.join("assistant.md").exists());
+    }
+
+    #[test]
+    fn save_agent_cleanup_helpers_refuse_foreign_bytes_and_source_drift() {
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        let source = paths.canonical_dir.join("helper.md");
+        let own = b"own bytes";
+        std::fs::write(&source, b"changed bytes").unwrap();
+        let err = verify_source_bytes_unchanged(&source, own).unwrap_err();
+        assert!(err.contains("changed on disk"), "got: {err}");
+
+        let destination = paths.canonical_dir.join("assistant.md");
+        std::fs::write(&destination, b"external bytes").unwrap();
+        let err = remove_own_destination(&destination, own).unwrap_err();
+        assert!(err.contains("refusing to delete"), "got: {err}");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"external bytes");
+
+        std::fs::write(&destination, own).unwrap();
+        remove_own_destination(&destination, own).unwrap();
+        assert!(!destination.exists());
+    }
+
+    fn setup_applied_rename(
+        dir: &TempDir,
+    ) -> (
+        std::path::PathBuf,
+        Vec<u8>,
+        Vec<u8>,
+        std::path::PathBuf,
+    ) {
+        let (paths, _checkout) = setup_paths_with_checkout(dir);
+        let original = material("helper");
+        let source = paths.canonical_dir.join("helper.md");
+        let source_bytes = original.render().into_bytes();
+        std::fs::write(&source, &source_bytes).unwrap();
+        let new_bytes = source_bytes.clone();
+        let destination = paths.canonical_dir.join("assistant.md");
+        std::fs::write(&destination, &new_bytes).unwrap();
+        (source, source_bytes, new_bytes, destination)
+    }
+
+    #[test]
+    fn rename_preserves_source_and_rolls_back_when_destination_disappears() {
+        let dir = TempDir::new().unwrap();
+        let (source, source_bytes, new_bytes, destination) = setup_applied_rename(&dir);
+        std::fs::remove_file(&destination).unwrap();
+
+        let err = remove_source_after_rename_validation(
+            &source,
+            &source_bytes,
+            &destination,
+            &new_bytes,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("disappeared"), "got: {err}");
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            source_bytes,
+            "source must be preserved when destination disappeared"
+        );
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn rename_preserves_source_and_foreign_destination_when_destination_changes() {
+        let dir = TempDir::new().unwrap();
+        let (source, source_bytes, new_bytes, destination) = setup_applied_rename(&dir);
+        let foreign = b"foreign destination bytes".to_vec();
+        std::fs::write(&destination, &foreign).unwrap();
+
+        let err = remove_source_after_rename_validation(
+            &source,
+            &source_bytes,
+            &destination,
+            &new_bytes,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("changed after migration"), "got: {err}");
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            source_bytes,
+            "source must be preserved when destination changed"
+        );
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            foreign,
+            "foreign destination must not be touched"
+        );
+    }
+
     // ---------- save_agent helpers ----------
 
     /// `setup_paths_with_checkout` lives in the app-level test
@@ -1531,7 +2374,7 @@ mod tests {
         let report = plan_then_apply_agents_safe_controlled(
             &paths,
             state,
-            SyncTarget::OpenCode,
+            &opencode_destination(&paths),
             &token,
             &mut sink,
         );
@@ -1561,13 +2404,10 @@ mod tests {
         let state = State::default();
         let token = CancelToken::default();
         let (_captured, mut sink) = capture_progress();
-        let report = plan_then_apply_agents_safe_controlled(
-            &paths,
-            state,
-            SyncTarget::OpenCode,
-            &token,
-            &mut sink,
-        );
+        let destination = opencode_destination(&paths);
+        register_test_destinations(&paths, std::slice::from_ref(&destination));
+        let report =
+            plan_then_apply_agents_safe_controlled(&paths, state, &destination, &token, &mut sink);
         assert_eq!(report.finish, Finish::Completed);
         let (state_after, outcomes) = report.partial;
         assert!(outcomes.is_empty());
@@ -1589,13 +2429,10 @@ mod tests {
         let state = State::default();
         let token = CancelToken::default();
         let (_captured, mut sink) = capture_progress();
-        let report = plan_then_apply_agents_safe_controlled(
-            &paths,
-            state,
-            SyncTarget::OpenCode,
-            &token,
-            &mut sink,
-        );
+        let destination = opencode_destination(&paths);
+        register_test_destinations(&paths, std::slice::from_ref(&destination));
+        let report =
+            plan_then_apply_agents_safe_controlled(&paths, state, &destination, &token, &mut sink);
         assert_eq!(report.finish, Finish::Completed);
         let (_state_after, outcomes) = report.partial;
         assert!(!outcomes.is_empty());
@@ -1684,5 +2521,757 @@ mod tests {
             outcomes[0].detail
         );
         assert!(paths.skills_dir.join("alpha").join("SKILL.md").is_file());
+    }
+
+    fn write_workflow_skill(root: &Path, name: &str, body: &str) {
+        use std::fs;
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: test\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn plan_then_apply_skills_controlled_scoped_installs_selected_tree_and_preserves_others() {
+        use std::fs;
+        let dir = TempDir::new().unwrap();
+        let (paths, checkout) = setup_paths_with_checkout(&dir);
+        let skills_src = checkout.join("skills");
+        fs::create_dir_all(&skills_src).unwrap();
+        let alpha = skills_src.join("alpha");
+        fs::create_dir_all(alpha.join("references")).unwrap();
+        fs::write(
+            alpha.join("SKILL.md"),
+            b"---\nname: alpha\ndescription: test\n---\nalpha v1\n",
+        )
+        .unwrap();
+        fs::write(alpha.join("references/guide.md"), b"guide v1\n").unwrap();
+        fs::write(alpha.join("scripts.sh"), b"#!/bin/sh\necho alpha\n").unwrap();
+        write_workflow_skill(&skills_src, "beta", "beta v1");
+        write_workflow_skill(&skills_src, "orphan", "orphan v1");
+        let token = CancelToken::default();
+        let (_captured, mut sink) = capture_progress();
+        let report = plan_then_apply_skills_controlled_scoped(
+            &paths,
+            State::default(),
+            None,
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Completed);
+        let (state_after_all, outcomes) = report.partial;
+        assert_eq!(outcomes.len(), 3);
+        assert!(outcomes.iter().all(|outcome| outcome.ok));
+        let beta_before = fs::read(paths.skills_dir.join("beta/SKILL.md")).unwrap();
+        let orphan_before = fs::read(paths.skills_dir.join("orphan/SKILL.md")).unwrap();
+        let owned_beta_before = state_after_all.installed_skills.get("beta").cloned();
+        let owned_orphan_before = state_after_all.installed_skills.get("orphan").cloned();
+
+        fs::write(
+            alpha.join("SKILL.md"),
+            b"---\nname: alpha\ndescription: test\n---\nalpha v2\n",
+        )
+        .unwrap();
+        fs::write(alpha.join("references/guide.md"), b"guide v2\n").unwrap();
+        fs::create_dir_all(alpha.join("references/deep")).unwrap();
+        fs::write(alpha.join("references/deep/new.md"), b"new v2\n").unwrap();
+        write_workflow_skill(&skills_src, "beta", "beta v2");
+        fs::remove_dir_all(skills_src.join("orphan")).unwrap();
+        fs::create_dir_all(paths.skills_dir.join("pi-psql")).unwrap();
+        fs::write(paths.skills_dir.join("pi-psql/SKILL.md"), b"foreign").unwrap();
+
+        let report = plan_then_apply_skills_controlled_scoped(
+            &paths,
+            state_after_all.clone(),
+            Some("alpha"),
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Completed);
+        let (state_after, outcomes) = report.partial;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].name, "alpha");
+        assert_eq!(outcomes[0].action, "updated");
+        assert!(outcomes[0].ok);
+        assert!(fs::read_to_string(paths.skills_dir.join("alpha/SKILL.md"))
+            .unwrap()
+            .contains("alpha v2"));
+        assert_eq!(
+            fs::read(paths.skills_dir.join("alpha/references/guide.md")).unwrap(),
+            b"guide v2\n"
+        );
+        assert_eq!(
+            fs::read(paths.skills_dir.join("alpha/references/deep/new.md")).unwrap(),
+            b"new v2\n"
+        );
+        assert_eq!(
+            fs::read(paths.skills_dir.join("alpha/scripts.sh")).unwrap(),
+            b"#!/bin/sh\necho alpha\n"
+        );
+        assert_eq!(
+            fs::read(paths.skills_dir.join("beta/SKILL.md")).unwrap(),
+            beta_before,
+            "scoped skill install must not update another skill"
+        );
+        assert_eq!(
+            fs::read(paths.skills_dir.join("orphan/SKILL.md")).unwrap(),
+            orphan_before,
+            "scoped skill install must not remove a source-absent owned skill"
+        );
+        assert_eq!(
+            fs::read(paths.skills_dir.join("pi-psql/SKILL.md")).unwrap(),
+            b"foreign"
+        );
+        assert_eq!(
+            state_after.installed_skills.get("beta"),
+            owned_beta_before.as_ref()
+        );
+        assert_eq!(
+            state_after.installed_skills.get("orphan"),
+            owned_orphan_before.as_ref()
+        );
+        assert!(!state_after.installed_skills.contains_key("pi-psql"));
+        assert!(state_after.installed_skills.contains_key("alpha"));
+        let persisted = State::load(&paths.state_file).unwrap();
+        assert_eq!(
+            persisted.installed_skills.get("orphan"),
+            owned_orphan_before.as_ref()
+        );
+    }
+
+    #[test]
+    fn plan_then_apply_skills_controlled_scoped_rejects_invalid_and_non_source_names() {
+        use std::fs;
+        let dir = TempDir::new().unwrap();
+        let (paths, checkout) = setup_paths_with_checkout(&dir);
+        let skills_src = checkout.join("skills");
+        fs::create_dir_all(&skills_src).unwrap();
+        write_workflow_skill(&skills_src, "alpha", "alpha v1");
+        let token = CancelToken::default();
+        let (_captured, mut sink) = capture_progress();
+        let report = plan_then_apply_skills_controlled_scoped(
+            &paths,
+            State::default(),
+            None,
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Completed);
+        let state = report.partial.0;
+        let target = paths.skills_dir.join("alpha/SKILL.md");
+        let target_before = fs::read(&target).unwrap();
+        fs::remove_dir_all(skills_src.join("alpha")).unwrap();
+
+        for (bad, expected) in [
+            ("../alpha", "exactly one directory component"),
+            ("sub/alpha", "exactly one directory component"),
+            ("", "empty skill name"),
+            ("missing", "not in the canonical skills plan"),
+            (
+                "alpha",
+                "not present in the configured checkout's skills source",
+            ),
+        ] {
+            let report = plan_then_apply_skills_controlled_scoped(
+                &paths,
+                state.clone(),
+                Some(bad),
+                &token,
+                &mut sink,
+            );
+            assert_eq!(report.finish, Finish::Failed, "{bad:?}");
+            assert!(report.partial.1.is_empty(), "{bad:?}");
+            assert_eq!(report.partial.0, state, "{bad:?}");
+            assert!(
+                report
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(expected)),
+                "{bad:?}: {:?}",
+                report.error
+            );
+        }
+        assert_eq!(fs::read(&target).unwrap(), target_before);
+    }
+
+    #[test]
+    fn plan_then_apply_skills_controlled_scoped_preserves_conflict_refusal() {
+        use std::fs;
+        let dir = TempDir::new().unwrap();
+        let (paths, checkout) = setup_paths_with_checkout(&dir);
+        let skills_src = checkout.join("skills");
+        fs::create_dir_all(&skills_src).unwrap();
+        write_workflow_skill(&skills_src, "alpha", "source body");
+        let target = paths.skills_dir.join("alpha");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(
+            target.join("SKILL.md"),
+            b"---\nname: alpha\ndescription: test\n---\nforeign body\n",
+        )
+        .unwrap();
+        let foreign_before = fs::read(target.join("SKILL.md")).unwrap();
+        let token = CancelToken::default();
+        let (_captured, mut sink) = capture_progress();
+        let report = plan_then_apply_skills_controlled_scoped(
+            &paths,
+            State::default(),
+            Some("alpha"),
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Completed);
+        let (state_after, outcomes) = report.partial;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].name, "alpha");
+        assert_eq!(outcomes[0].action, "skipped");
+        assert!(outcomes[0].ok);
+        assert!(outcomes[0].detail.contains("refusing to overwrite"));
+        assert_eq!(fs::read(target.join("SKILL.md")).unwrap(), foreign_before);
+        assert!(!state_after.installed_skills.contains_key("alpha"));
+    }
+
+    #[test]
+    fn plan_then_apply_skills_controlled_scoped_none_installs_all_skills() {
+        use std::fs;
+        let dir = TempDir::new().unwrap();
+        let (paths, checkout) = setup_paths_with_checkout(&dir);
+        let skills_src = checkout.join("skills");
+        fs::create_dir_all(&skills_src).unwrap();
+        write_workflow_skill(&skills_src, "alpha", "alpha body");
+        write_workflow_skill(&skills_src, "beta", "beta body");
+        let token = CancelToken::default();
+        let (_captured, mut sink) = capture_progress();
+        let report = plan_then_apply_skills_controlled_scoped(
+            &paths,
+            State::default(),
+            None,
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Completed);
+        let (state_after, outcomes) = report.partial;
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().all(|outcome| outcome.ok));
+        assert!(paths.skills_dir.join("alpha/SKILL.md").is_file());
+        assert!(paths.skills_dir.join("beta/SKILL.md").is_file());
+        assert_eq!(state_after.installed_skills.len(), 2);
+    }
+
+    #[test]
+    fn plan_then_apply_rejects_unregistered_destination_without_writes() {
+        let dir = TempDir::new().unwrap();
+        let mut paths = setup_paths(&dir);
+        let checkout = dir.path().join("checkout");
+        std::fs::create_dir_all(checkout.join("agents")).unwrap();
+        paths.canonical_dir = checkout.join("agents");
+        write_canonical_agent(&paths.canonical_dir, "foo", "source body");
+        let destination = opencode_destination(&paths);
+
+        let err = plan_then_apply_agents_safe(&paths, State::default(), &destination)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not currently registered"), "got: {err}");
+        assert!(!paths.target_dir.exists());
+        assert!(!paths.state_file.exists());
+
+        let token = CancelToken::default();
+        let (_captured, mut sink) = capture_progress();
+        let report = plan_then_apply_agents_safe_controlled(
+            &paths,
+            State::default(),
+            &destination,
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Failed);
+        let (state_after, outcomes) = report.partial;
+        assert!(outcomes.is_empty());
+        assert_eq!(state_after, State::default());
+        assert!(!paths.target_dir.exists());
+        assert!(!paths.state_file.exists());
+    }
+
+    /// GUI-safe sync never deletes `Remove` rows: it reports them as
+    /// skipped for explicit confirmation and leaves the target and
+    /// ownership entry intact.
+    #[test]
+    fn plan_then_apply_agents_safe_controlled_scoped_skips_removals_for_confirmation() {
+        use std::fs;
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        write_canonical_agent(&paths.canonical_dir, "scout", "scout body");
+        let destination = opencode_destination(&paths);
+        register_test_destinations(&paths, std::slice::from_ref(&destination));
+        let token = CancelToken::default();
+        let (_captured, mut sink) = capture_progress();
+        let report = plan_then_apply_agents_safe_controlled_scoped(
+            &paths,
+            State::default(),
+            &destination,
+            None,
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Completed);
+        let state = report.partial.0;
+        assert!(paths.target_dir.join("scout.md").is_file());
+
+        fs::remove_file(paths.canonical_dir.join("scout.md")).unwrap();
+        for scope in [None, Some("scout.md")] {
+            let report = plan_then_apply_agents_safe_controlled_scoped(
+                &paths,
+                state.clone(),
+                &destination,
+                scope,
+                &token,
+                &mut sink,
+            );
+            assert_eq!(report.finish, Finish::Completed);
+            let (_state_after, outcomes) = report.partial;
+            assert!(
+                paths.target_dir.join("scout.md").is_file(),
+                "safe sync must not delete a Remove target ({scope:?})"
+            );
+            assert!(outcomes.iter().any(|outcome| outcome.filename == "scout.md"
+                && outcome.action == "skipped"
+                && outcome
+                    .detail
+                    .contains("removal requires explicit confirmation")));
+        }
+        let owned = state.installed_for_destination(&paths, &paths.target_dir);
+        assert!(owned.contains_key("scout.md"));
+    }
+
+    /// A scoped Sync applies only the named `.md` row and preserves other
+    /// targets and their ownership; manipulated names fail closed.
+    #[test]
+    fn plan_then_apply_agents_safe_controlled_scoped_leaves_other_agents_untouched() {
+        use std::fs;
+        let dir = TempDir::new().unwrap();
+        let (paths, _checkout) = setup_paths_with_checkout(&dir);
+        write_canonical_agent(&paths.canonical_dir, "scout", "scout v1");
+        write_canonical_agent(&paths.canonical_dir, "worker", "worker v1");
+        let destination = opencode_destination(&paths);
+        register_test_destinations(&paths, std::slice::from_ref(&destination));
+        let token = CancelToken::default();
+        let (_captured, mut sink) = capture_progress();
+        let report = plan_then_apply_agents_safe_controlled_scoped(
+            &paths,
+            State::default(),
+            &destination,
+            None,
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Completed);
+        let state = report.partial.0;
+        let worker_before = fs::read(paths.target_dir.join("worker.md")).unwrap();
+        write_canonical_agent(&paths.canonical_dir, "scout", "scout v2");
+
+        let report = plan_then_apply_agents_safe_controlled_scoped(
+            &paths,
+            state.clone(),
+            &destination,
+            Some("scout.md"),
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Completed);
+        let (state_after, outcomes) = report.partial;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].filename, "scout.md");
+        assert_eq!(outcomes[0].action, "updated");
+        assert!(fs::read_to_string(paths.target_dir.join("scout.md"))
+            .unwrap()
+            .contains("scout v2"));
+        assert_eq!(
+            fs::read(paths.target_dir.join("worker.md")).unwrap(),
+            worker_before,
+            "scoped sync must not rewrite another agent"
+        );
+        let owned_before = state.installed_for_destination(&paths, &paths.target_dir);
+        let owned_after = state_after.installed_for_destination(&paths, &paths.target_dir);
+        assert_eq!(owned_after.get("worker.md"), owned_before.get("worker.md"));
+
+        for bad in ["../scout.md", "sub/scout.md", "scout", "scout.txt"] {
+            let report = plan_then_apply_agents_safe_controlled_scoped(
+                &paths,
+                state_after.clone(),
+                &destination,
+                Some(bad),
+                &token,
+                &mut sink,
+            );
+            assert_eq!(report.finish, Finish::Failed, "{bad}");
+            assert_eq!(report.partial.1.len(), 0, "{bad}");
+        }
+    }
+
+    #[test]
+    fn plan_then_apply_skills_for_destination_isolates_same_name_and_preserves_other_destinations() {
+        use crate::store::register_skill_destination;
+        use std::fs;
+        let dir = TempDir::new().unwrap();
+        let (paths, checkout) = setup_paths_with_checkout(&dir);
+        write_settings(&paths, &checkout);
+        let skills_src = checkout.join("skills");
+        fs::create_dir_all(&skills_src).unwrap();
+        write_workflow_skill(&skills_src, "alpha", "alpha v1");
+        write_workflow_skill(&skills_src, "beta", "beta v1");
+
+        let dest_a_dir = dir.path().join("dest-a/skills");
+        let dest_b_dir = dir.path().join("dest-b/skills");
+        let dest_a = SkillDestination::new(
+            "A",
+            dest_a_dir.to_string_lossy().into_owned(),
+        );
+        let dest_b = SkillDestination::new(
+            "B",
+            dest_b_dir.to_string_lossy().into_owned(),
+        );
+        register_skill_destination(&paths, dest_a.clone()).unwrap();
+        register_skill_destination(&paths, dest_b.clone()).unwrap();
+
+        let token = CancelToken::default();
+        let (_captured, mut sink) = capture_progress();
+        let report = plan_then_apply_skills_for_destination_controlled_scoped(
+            &paths,
+            State::default(),
+            &dest_a,
+            Some("alpha"),
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Completed);
+        let (state, outcomes) = report.partial;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].destination, dest_a);
+        assert_eq!(outcomes[0].outcome.name, "alpha");
+        assert!(outcomes[0].outcome.ok);
+        assert!(dest_a_dir.join("alpha/SKILL.md").is_file());
+        assert!(!dest_a_dir.join("beta").exists());
+        assert!(!dest_b_dir.join("alpha").exists());
+        assert!(state.installed_skills.is_empty());
+
+        let report = plan_then_apply_skills_for_destination_controlled_scoped(
+            &paths,
+            state,
+            &dest_b,
+            Some("alpha"),
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Completed);
+        let (state, outcomes) = report.partial;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].destination, dest_b);
+        assert!(outcomes[0].outcome.ok);
+        assert!(dest_b_dir.join("alpha/SKILL.md").is_file());
+        assert!(dest_a_dir.join("alpha/SKILL.md").is_file());
+        assert!(fs::read_to_string(dest_a_dir.join("alpha/SKILL.md"))
+            .unwrap()
+            .contains("alpha v1"));
+
+        // Plain orchestration for one destination installs only that
+        // destination and returns destination-paired outcomes.
+        let outcome = plan_then_apply_skill_destination(&paths, state, &dest_a)
+            .unwrap()
+            .expect("beta is still pending for destination A");
+        assert!(outcome.1.iter().all(|entry| entry.outcome.ok));
+        assert!(dest_a_dir.join("beta/SKILL.md").is_file());
+        assert!(!dest_b_dir.join("beta").exists());
+
+        // Unregistered or stale destination identity fails closed
+        // before any write.
+        let missing = SkillDestination::new(
+            "Missing",
+            dir.path().join("missing/skills").to_string_lossy().into_owned(),
+        );
+        let report = plan_then_apply_skills_for_destination_controlled_scoped(
+            &paths,
+            outcome.0,
+            &missing,
+            None,
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Failed);
+        assert!(report.partial.1.is_empty());
+        assert!(!dir.path().join("missing/skills").exists());
+    }
+
+    #[test]
+    fn plan_then_apply_all_skill_destinations_scopes_same_name_per_destination() {
+        use crate::store::{register_skill_destination, unregister_skill_destination};
+        use std::fs;
+        let dir = TempDir::new().unwrap();
+        let (paths, checkout) = setup_paths_with_checkout(&dir);
+        write_settings(&paths, &checkout);
+        let skills_src = checkout.join("skills");
+        fs::create_dir_all(&skills_src).unwrap();
+        write_workflow_skill(&skills_src, "alpha", "alpha v1");
+        let dest_a_dir = dir.path().join("dest-a/skills");
+        let dest_b_dir = dir.path().join("dest-b/skills");
+        let dest_a = SkillDestination::new(
+            "A",
+            dest_a_dir.to_string_lossy().into_owned(),
+        );
+        let dest_b = SkillDestination::new(
+            "B",
+            dest_b_dir.to_string_lossy().into_owned(),
+        );
+        let opencode = crate::store::default_skill_destination(&paths);
+        register_skill_destination(&paths, opencode.clone()).unwrap();
+        register_skill_destination(&paths, dest_a.clone()).unwrap();
+        register_skill_destination(&paths, dest_b.clone()).unwrap();
+
+        let token = CancelToken::default();
+        let (_captured, mut sink) = capture_progress();
+        let report = plan_then_apply_skill_destinations_controlled_scoped(
+            &paths,
+            State::default(),
+            None,
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Completed);
+        let (state, outcomes) = report.partial;
+        assert_eq!(outcomes.len(), 3, "OpenCode default plus A and B");
+        assert!(outcomes.iter().all(|entry| entry.outcome.ok));
+        assert!(paths.skills_dir.join("alpha/SKILL.md").is_file());
+        assert!(dest_a_dir.join("alpha/SKILL.md").is_file());
+        assert!(dest_b_dir.join("alpha/SKILL.md").is_file());
+        assert!(state.installed_skills.contains_key("alpha"));
+        assert!(state
+            .installed_skills_for_destination(&paths, &dest_a_dir)
+            .contains_key("alpha"));
+        assert!(state
+            .installed_skills_for_destination(&paths, &dest_b_dir)
+            .contains_key("alpha"));
+
+        // Remove one destination; subsequent global runs must not
+        // touch or revive it.
+        assert!(unregister_skill_destination(&paths, "B").unwrap());
+        write_workflow_skill(&skills_src, "alpha", "alpha v2");
+        let report = plan_then_apply_skill_destinations_controlled_scoped(
+            &paths,
+            state,
+            Some("alpha"),
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Completed);
+        let (_state, outcomes) = report.partial;
+        assert_eq!(outcomes.len(), 2, "removed destination B must not be revived");
+        assert!(outcomes.iter().all(|entry| entry.destination != dest_b));
+        assert!(fs::read_to_string(dest_a_dir.join("alpha/SKILL.md"))
+            .unwrap()
+            .contains("alpha v2"));
+        assert!(
+            fs::read_to_string(dest_b_dir.join("alpha/SKILL.md"))
+                .unwrap()
+                .contains("alpha v1"),
+            "removed destination B must remain untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(paths.skills_dir.join("alpha/SKILL.md"))
+                .unwrap()
+                .contains("alpha v2"),
+            true
+        );
+    }
+
+    #[test]
+    fn empty_skill_destinations_with_selected_skill_never_touch_invalid_legacy_opencode() {
+        use std::fs;
+        let dir = TempDir::new().unwrap();
+        let (paths, checkout) = setup_paths_with_checkout(&dir);
+        let skills_src = checkout.join("skills");
+        fs::create_dir_all(&skills_src).unwrap();
+        write_workflow_skill(&skills_src, "alpha", "alpha body");
+        write_settings(&paths, &checkout);
+        let settings = load_settings(&paths.settings_file).unwrap().unwrap();
+        assert!(
+            settings.skill_destinations.is_empty(),
+            "fixture must start with an explicit empty skills destination list"
+        );
+        fs::create_dir_all(paths.skills_dir.parent().unwrap()).unwrap();
+        fs::write(&paths.skills_dir, b"not a directory").unwrap();
+        let settings_before = fs::read(&paths.settings_file).unwrap();
+        let opencode_before = fs::read(&paths.skills_dir).unwrap();
+
+        let token = CancelToken::default();
+        let (_captured, mut sink) = capture_progress();
+        let report = plan_then_apply_skill_destinations_controlled_scoped(
+            &paths,
+            State::default(),
+            Some("alpha"),
+            &token,
+            &mut sink,
+        );
+        assert_eq!(
+            report.finish,
+            Finish::Completed,
+            "empty destination list must produce an empty plan, not inspect legacy OpenCode: {:?}",
+            report.error
+        );
+        let (_state, outcomes) = report.partial;
+        assert!(outcomes.is_empty());
+        assert_eq!(fs::read(&paths.settings_file).unwrap(), settings_before);
+        assert_eq!(fs::read(&paths.skills_dir).unwrap(), opencode_before);
+        assert!(!paths.state_file.exists());
+    }
+
+    #[test]
+    fn apply_checkout_rejects_skill_destination_overlap_before_overwriting_settings() {
+        let dir = TempDir::new().unwrap();
+        let mut paths = setup_paths(&dir);
+        let prior = dir.path().join("prior-checkout");
+        std::fs::create_dir_all(prior.join("agents")).unwrap();
+        let next = dir.path().join("next-checkout");
+        std::fs::create_dir_all(next.join("agents")).unwrap();
+        write_settings(&paths, &prior);
+        paths.canonical_dir = prior.join("agents");
+        let mut settings = Settings::new(prior.to_string_lossy().into_owned());
+        settings.skill_destinations = vec![SkillDestination::new(
+            "Overlap",
+            next.to_string_lossy().into_owned(),
+        )];
+        save_settings(&paths.settings_file, &settings).unwrap();
+        let before_settings = std::fs::read(&paths.settings_file).unwrap();
+        let before_paths = paths.clone();
+
+        let err = apply_checkout(&mut paths, &next.to_string_lossy()).unwrap_err();
+        match err {
+            ApplyError::Invalid(msg) => {
+                assert!(
+                    msg.contains("overlap"),
+                    "expected skill destination overlap error, got: {msg}"
+                );
+            }
+            other => panic!("expected Invalid overlap error, got: {other:?}"),
+        }
+        assert_eq!(paths, before_paths);
+        assert_eq!(
+            std::fs::read(&paths.settings_file).unwrap(),
+            before_settings,
+            "failed checkout change must not overwrite settings"
+        );
+    }
+
+    #[test]
+    fn safe_skill_destination_sync_skips_removals_and_keeps_targets() {
+        use crate::store::register_skill_destination;
+        use std::fs;
+        let dir = TempDir::new().unwrap();
+        let (paths, checkout) = setup_paths_with_checkout(&dir);
+        write_settings(&paths, &checkout);
+        let skills_src = checkout.join("skills");
+        fs::create_dir_all(&skills_src).unwrap();
+        write_workflow_skill(&skills_src, "alpha", "alpha v1");
+        write_workflow_skill(&skills_src, "beta", "beta v1");
+        let dest_dir = dir.path().join("dest-a/skills");
+        let dest = SkillDestination::new("A", dest_dir.to_string_lossy().into_owned());
+        register_skill_destination(&paths, dest.clone()).unwrap();
+        let token = CancelToken::default();
+        let (_captured, mut sink) = capture_progress();
+        let report = plan_then_apply_skills_safe_for_destination_controlled_scoped(
+            &paths,
+            State::default(),
+            &dest,
+            None,
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Completed);
+        let (state, outcomes) = report.partial;
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().all(|entry| entry.outcome.ok));
+        assert!(dest_dir.join("alpha/SKILL.md").is_file());
+        assert!(dest_dir.join("beta/SKILL.md").is_file());
+
+        fs::remove_dir_all(skills_src.join("alpha")).unwrap();
+        write_workflow_skill(&skills_src, "gamma", "gamma v1");
+        let report = plan_then_apply_skills_safe_for_destination_controlled_scoped(
+            &paths,
+            state,
+            &dest,
+            None,
+            &token,
+            &mut sink,
+        );
+        assert_eq!(report.finish, Finish::Completed);
+        let (state_after, outcomes) = report.partial;
+        assert!(outcomes.iter().all(|entry| entry.outcome.ok));
+        let alpha = outcomes
+            .iter()
+            .find(|entry| entry.outcome.name == "alpha")
+            .expect("alpha removal row outcome");
+        assert_eq!(alpha.outcome.action, "skipped");
+        assert!(alpha
+            .outcome
+            .detail
+            .contains("removal requires explicit confirmation"));
+        assert!(outcomes
+            .iter()
+            .any(|entry| entry.outcome.name == "gamma" && entry.outcome.action == "installed"));
+        assert!(dest_dir.join("alpha/SKILL.md").is_file());
+        assert!(dest_dir.join("beta/SKILL.md").is_file());
+        assert!(dest_dir.join("gamma/SKILL.md").is_file());
+        let owned = state_after.installed_skills_for_destination(&paths, &dest_dir);
+        assert!(owned.contains_key("alpha"));
+        assert!(owned.contains_key("beta"));
+        assert!(owned.contains_key("gamma"));
+        let persisted = State::load(&paths.state_file).unwrap();
+        assert!(persisted
+            .installed_skills_for_destination(&paths, &dest_dir)
+            .contains_key("alpha"));
+    }
+
+    #[test]
+    fn save_agent_updates_base_with_invalid_legacy_active_profile_and_keeps_profile_backup() {
+        let dir = TempDir::new().unwrap();
+        let (paths, checkout) = setup_paths_with_checkout(&dir);
+        let profiles_dir = checkout.join("profiles");
+        std::fs::create_dir_all(&profiles_dir).unwrap();
+        let profile_path = profiles_dir.join("broken.json");
+        std::fs::write(&profile_path, b"{not-json").unwrap();
+        let profile_before = std::fs::read(&profile_path).unwrap();
+        std::fs::create_dir_all(paths.settings_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &paths.settings_file,
+            format!(
+                r#"{{"checkout_path":{},"activeProfile":"broken"}}"#,
+                serde_json::to_string(&checkout.to_string_lossy()).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let existing = material("helper");
+        let path = paths.canonical_dir.join("helper.md");
+        std::fs::write(&path, existing.render()).unwrap();
+        let prior_hash = crate::store::hash_file(&path).unwrap();
+        let mut updated = material("helper");
+        updated.prompt = "base prompt updated".to_string();
+        updated.model = Some("openai/base-updated".to_string());
+        assert_eq!(
+            save_agent(&paths, Some("helper".to_string()), prior_hash, updated).unwrap(),
+            "helper"
+        );
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("base prompt updated"));
+        assert!(saved.contains("openai/base-updated"));
+        assert_eq!(std::fs::read(&profile_path).unwrap(), profile_before);
+        assert_eq!(
+            load_settings(&paths.settings_file)
+                .unwrap()
+                .unwrap()
+                .legacy_active_profile
+                .as_ref(),
+            Some(&serde_json::json!("broken"))
+        );
     }
 }

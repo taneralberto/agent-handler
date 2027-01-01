@@ -1,21 +1,21 @@
 //! Install/Update screen: render / open / refresh / handle key / safe-install
 //! and force-overwrite.
 //!
-//! Two-phase UI driven by `Screen::InstallUpdate.target`:
-//! - `target = None`: the OpenCode/Pi/Skills selector is on screen.
-//!   `Enter` on OpenCode or Pi plans that harness via `plan_for` and
-//!   switches to the list view. `Enter` on Skills routes to the
-//!   separate `Screen::Skills` list (different safety contract, no
-//!   force-overwrite path). `Esc` returns to the main menu.
-//! - `target = Some(t)`: the per-file list for that harness is on
-//!   screen. `i` / `o` / `r` all operate on `t` only — they call
-//!   `plan_for` and `apply_safe` scoped to that harness and cannot
-//!   reach the other target's files or ownership map.
+//! Two-phase UI driven by `Screen::InstallUpdate.destination`:
+//! - `destination = None`: the configured destinations + Skills selector
+//!   is on screen. `Enter` on a destination plans it via `plan_for` and
+//!   switches to the list view. `Enter` on Skills routes to the separate
+//!   `Screen::Skills` list (different safety contract, no force-overwrite
+//!   path). `Esc` returns to the main menu.
+//! - `destination = Some(d)`: the per-file list for that destination is
+//!   on screen. `i` / `o` / `r` all operate on `d` only — they call
+//!   `plan_for` and `apply_safe` scoped to that destination and cannot
+//!   reach another destination's files or ownership map.
 //!
 //! The screen is driven by `crate::store::plan_for`, which returns the
-//! per-file `SyncItem` rows for one target. `force_overwrite` accepts a
-//! `SyncTarget` and asserts it matches the current screen target before
-//! touching disk, so a force-install cannot accidentally cross harnesses.
+//! per-file `SyncItem` rows for one destination. `force_overwrite` accepts
+//! a `Destination` and asserts it matches the current screen destination
+//! before touching disk, so a force-install cannot cross destinations.
 //! Every method on `App` declared here is `pub(super)` so the parent `app`
 //! module (and its test submodule) can call them while keeping the
 //! visibility footprint minimal. `Screen::InstallUpdate` stays in the
@@ -24,66 +24,27 @@
 
 use super::{panel, render_popup, selected_style, truncate, App, Screen, DANGER, SUCCESS};
 use crate::store::{
-    force_install, load_canonical, plan_for, ApplyOutcome, State, SyncItem, SyncStatus, SyncTarget,
+    force_install, load_canonical, load_destinations, plan_for, ApplyOutcome, Destination, State,
+    SyncItem, SyncStatus,
 };
 use crate::workflows::plan_then_apply_agents_safe;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::Line;
-use ratatui::widgets::{List, ListItem, Paragraph};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
-/// Static list of selector entries shown on the Install/Update
-/// harness picker. Kept in source order so the default selection
-/// (`OpenCode`) matches the previous combined-view behavior. The
-/// third entry routes to the Skills list screen (separate
-/// `Screen::Skills` variant) rather than into the agent sync flow
-/// — Skills uses a different safety contract (whole-tree hash, no
-/// force overwrite, third-party tools like `pi-psql` are never
-/// touched).
-const HARNESSES: &[Harness] = &[Harness::OpenCode, Harness::Pi, Harness::Skills];
-
-/// Harness selector entry. `OpenCode` and `Pi` flow into the
-/// existing per-file agent sync; `Skills` is a third entry that
-/// routes into the separate `Screen::Skills` list view. Modeling
-/// this as a flat enum (rather than reusing `SyncTarget`) keeps
-/// the agent-sync types untouched and prevents the Skills flow
-/// from being conflated with the per-target agent ownership map.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Harness {
-    OpenCode,
-    Pi,
-    Skills,
+/// Selector detail line for a registered destination.
+fn destination_detail(destination: &Destination) -> String {
+    format!("Sync agents into {}", destination.path)
 }
 
-impl Harness {
-    fn label(self) -> &'static str {
-        match self {
-            Harness::OpenCode => "OpenCode",
-            Harness::Pi => "Pi",
-            Harness::Skills => "Skills",
-        }
-    }
-    fn detail(self) -> &'static str {
-        match self {
-            Harness::OpenCode => "Sync agents into the OpenCode targets directory",
-            Harness::Pi => "Sync agents into the Pi targets directory",
-            Harness::Skills => {
-                "Sync configured-checkout `skills/` into the OpenCode global skills directory"
-            }
-        }
-    }
-    fn as_sync_target(self) -> Option<SyncTarget> {
-        match self {
-            Harness::OpenCode => Some(SyncTarget::OpenCode),
-            Harness::Pi => Some(SyncTarget::Pi),
-            Harness::Skills => None,
-        }
-    }
-}
+const SKILLS_DETAIL: &str =
+    "Sync configured-checkout `skills/` into the OpenCode global skills directory";
 
 impl App {
+    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_install_update(
         &self,
@@ -93,8 +54,9 @@ impl App {
         selected: usize,
         last_outcomes: &[ApplyOutcome],
         status: Option<&str>,
-        confirm_overwrite: Option<&(SyncTarget, String)>,
-        target: Option<SyncTarget>,
+        confirm_overwrite: Option<&(Destination, String)>,
+        destination: Option<&Destination>,
+        destinations: &[Destination],
     ) {
         // The confirm-overwrite popup is the highest-priority overlay:
         // it always wins over the selector, the list, and any transient
@@ -109,9 +71,9 @@ impl App {
             render_popup(frame, area, "Overwrite?", &body);
             return;
         }
-        match target {
-            None => self.render_install_update_selector(frame, area, selected),
-            Some(target) => {
+        match destination {
+            None => self.render_install_update_selector(frame, area, selected, destinations),
+            Some(destination) => {
                 self.render_install_update_list(
                     frame,
                     area,
@@ -119,34 +81,61 @@ impl App {
                     selected,
                     last_outcomes,
                     status,
-                    target,
+                    destination,
                 );
             }
         }
     }
 
-    fn render_install_update_selector(&self, frame: &mut Frame, area: Rect, selected: usize) {
-        let rows: Vec<ListItem> = HARNESSES
+    fn render_install_update_selector(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        selected: usize,
+        destinations: &[Destination],
+    ) {
+        let (guidance_area, list_area) = if destinations.is_empty() {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(3), Constraint::Min(1)])
+                .split(area);
+            (Some(chunks[0]), chunks[1])
+        } else {
+            (None, area)
+        };
+        if let Some(guidance_area) = guidance_area {
+            frame.render_widget(
+                Paragraph::new("No destinations configured. Add a name and absolute directory in Settings to sync agents.")
+                    .block(panel("Install / Update — pick destination")),
+                guidance_area,
+            );
+        }
+        let mut rows: Vec<ListItem> = destinations
             .iter()
-            .enumerate()
-            .map(|(idx, harness)| {
-                let style = if idx == selected {
-                    selected_style()
-                } else {
-                    Style::default()
-                };
+            .map(|destination| {
                 ListItem::new(vec![
-                    Line::from(harness.label()),
-                    Line::from(harness.detail()),
+                    Line::from(destination.name.clone()),
+                    Line::from(destination_detail(destination)),
                 ])
-                .style(style)
             })
             .collect();
+        rows.push(ListItem::new(vec![
+            Line::from("Skills"),
+            Line::from(SKILLS_DETAIL),
+        ]));
+        let title = if guidance_area.is_some() {
+            "Skills"
+        } else {
+            "Install / Update — pick destination"
+        };
         let list = List::new(rows)
-            .block(panel("Install / Update — pick harness"))
+            .block(panel(title))
             .highlight_style(selected_style())
             .highlight_symbol("▌ ");
-        frame.render_widget(list, area);
+        let mut state = ListState::default();
+        let selectable = destinations.len().saturating_add(1);
+        state.select(Some(selected.min(selectable.saturating_sub(1))));
+        frame.render_stateful_widget(list, list_area, &mut state);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -158,7 +147,7 @@ impl App {
         selected: usize,
         last_outcomes: &[ApplyOutcome],
         status: Option<&str>,
-        target: SyncTarget,
+        destination: &Destination,
     ) {
         let outcome_height = if last_outcomes.is_empty() { 0 } else { 8 };
         let chunks = Layout::default()
@@ -186,7 +175,7 @@ impl App {
             };
             list_items.push(ListItem::new(line).style(style));
         }
-        let title = format!("Install / Update — {}", target.label());
+        let title = format!("Install / Update — {}", destination.label());
         let list = List::new(list_items).block(panel(&title));
         frame.render_widget(list, chunks[0]);
 
@@ -216,6 +205,13 @@ impl App {
         // Land on the harness selector with no items loaded. Items are
         // computed only after the user picks a target so we never touch
         // a directory we don't need to read this session.
+        let destinations = match load_destinations(&self.paths) {
+            Ok(destinations) => destinations,
+            Err(e) => {
+                self.status_bar = Some(format!("error: {}", e));
+                Vec::new()
+            }
+        };
         self.status_bar = None;
         self.screen = Screen::InstallUpdate {
             items: Vec::new(),
@@ -223,7 +219,8 @@ impl App {
             last_outcomes: Vec::new(),
             status: None,
             confirm_overwrite: None,
-            target: None,
+            destination: None,
+            destinations,
         };
     }
 
@@ -240,27 +237,29 @@ impl App {
             }
         };
         self.state = state;
-        let target = match &self.screen {
+        let destination = match &self.screen {
             Screen::InstallUpdate {
-                target: Some(t), ..
-            } => *t,
-            // Refresh only makes sense once a target is picked; ignore
-            // stray refreshes that arrive while the selector is on
-            // screen. The selector has its own navigation keys.
+                destination: Some(destination),
+                ..
+            } => destination.clone(),
+            // Refresh only makes sense once a destination is picked;
+            // ignore stray refreshes that arrive while the selector is
+            // on screen. The selector has its own navigation keys.
             _ => return,
         };
-        match plan_for(&self.paths, &self.state, target) {
+        match plan_for(&self.paths, &self.state, &destination) {
             Ok(items) => {
                 let len = items.len();
-                let (selected, outcomes) = if let Screen::InstallUpdate {
+                let (selected, outcomes, destinations) = if let Screen::InstallUpdate {
                     selected,
                     last_outcomes,
+                    destinations,
                     ..
                 } = &self.screen
                 {
-                    (*selected, last_outcomes.clone())
+                    (*selected, last_outcomes.clone(), destinations.clone())
                 } else {
-                    (0, Vec::new())
+                    (0, Vec::new(), Vec::new())
                 };
                 self.status_bar = None;
                 self.screen = Screen::InstallUpdate {
@@ -269,7 +268,8 @@ impl App {
                     last_outcomes: outcomes,
                     status: None,
                     confirm_overwrite: None,
-                    target: Some(target),
+                    destination: Some(destination),
+                    destinations,
                 };
             }
             Err(e) => self.status_bar = Some(format!("error: {}", e)),
@@ -278,14 +278,15 @@ impl App {
 
     pub(super) fn handle_install_update_key(&mut self, key: KeyEvent) {
         enum Op {
-            ConfirmForce(SyncTarget, String),
+            ConfirmForce(Destination, String),
             CancelConfirm,
             Refresh,
             Install,
             BeginForce(SyncItem),
             MoveSelection(i32),
             MoveSelector(i32),
-            PickHarness(Harness),
+            PickDestination(Destination),
+            PickSkills,
             PopToSelector,
             PopToMain,
             MarkNonConflict(String),
@@ -295,7 +296,8 @@ impl App {
             items,
             selected,
             confirm_overwrite,
-            target,
+            destination,
+            destinations,
             ..
         } = &mut self.screen
         {
@@ -311,12 +313,18 @@ impl App {
                     }
                     _ => return,
                 }
-            } else if target.is_none() {
+            } else if destination.is_none() {
                 op = match key.code {
                     KeyCode::Esc => Op::PopToMain,
                     KeyCode::Up | KeyCode::Char('k') => Op::MoveSelector(-1),
                     KeyCode::Down | KeyCode::Char('j') => Op::MoveSelector(1),
-                    KeyCode::Enter => Op::PickHarness(HARNESSES[*selected]),
+                    KeyCode::Enter => {
+                        if let Some(picked) = destinations.get(*selected) {
+                            Op::PickDestination(picked.clone())
+                        } else {
+                            Op::PickSkills
+                        }
+                    }
                     _ => return,
                 };
             } else {
@@ -353,7 +361,7 @@ impl App {
                     confirm_overwrite, ..
                 } = &mut self.screen
                 {
-                    *confirm_overwrite = Some((item.target, item.filename));
+                    *confirm_overwrite = Some((item.destination.clone(), item.filename.clone()));
                 }
             }
             Op::MoveSelection(delta) => {
@@ -372,49 +380,58 @@ impl App {
                 }
             }
             Op::MoveSelector(delta) => {
-                if let Screen::InstallUpdate { selected, .. } = &mut self.screen {
+                if let Screen::InstallUpdate {
+                    selected,
+                    destinations,
+                    ..
+                } = &mut self.screen
+                {
                     if delta < 0 {
                         *selected = selected.saturating_sub(1);
-                    } else if *selected + 1 < HARNESSES.len() {
+                    } else if *selected + 1 < destinations.len() + 1 {
                         *selected += 1;
                     }
                 }
             }
-            Op::PickHarness(harness) => {
-                // Bind the session to the chosen harness and plan it.
-                // The list view, every safe-install action, and every
-                // force-overwrite will be scoped to this target until
-                // the user backs out to the selector. Skills uses a
-                // separate `Screen::Skills` because its safety contract
-                // (whole-tree hash, no force-overwrite) is not the
-                // agent sync contract.
-                match harness.as_sync_target() {
-                    Some(target) => {
-                        self.screen = Screen::InstallUpdate {
-                            items: Vec::new(),
-                            selected: 0,
-                            last_outcomes: Vec::new(),
-                            status: None,
-                            confirm_overwrite: None,
-                            target: Some(target),
-                        };
-                        self.refresh_install_update();
-                    }
-                    None => self.open_skills(),
-                }
-            }
-            Op::PopToSelector => {
-                // Drop the target binding so the next Enter on the
-                // selector picks again. Items, last_outcomes, and the
-                // selection are cleared because the user explicitly
-                // backed out of the list.
+            Op::PickDestination(destination) => {
+                let destinations = match &self.screen {
+                    Screen::InstallUpdate { destinations, .. } => destinations.clone(),
+                    _ => Vec::new(),
+                };
                 self.screen = Screen::InstallUpdate {
                     items: Vec::new(),
                     selected: 0,
                     last_outcomes: Vec::new(),
                     status: None,
                     confirm_overwrite: None,
-                    target: None,
+                    destination: Some(destination),
+                    destinations,
+                };
+                self.refresh_install_update();
+            }
+            Op::PickSkills => {
+                // Skills uses a separate `Screen::Skills` because its
+                // safety contract (whole-tree hash, no force-overwrite)
+                // is not the agent sync contract.
+                self.open_skills();
+            }
+            Op::PopToSelector => {
+                // Drop the target binding so the next Enter on the
+                // selector picks again. Items, last_outcomes, and the
+                // selection are cleared because the user explicitly
+                // backed out of the list.
+                let destinations = match &self.screen {
+                    Screen::InstallUpdate { destinations, .. } => destinations.clone(),
+                    _ => Vec::new(),
+                };
+                self.screen = Screen::InstallUpdate {
+                    items: Vec::new(),
+                    selected: 0,
+                    last_outcomes: Vec::new(),
+                    status: None,
+                    confirm_overwrite: None,
+                    destination: None,
+                    destinations,
                 };
                 self.status_bar = None;
             }
@@ -471,11 +488,12 @@ impl App {
         // future caller that forgets the screen guard still
         // degrades to the same status the inline version
         // produced.
-        let target = if let Screen::InstallUpdate {
-            target: Some(t), ..
+        let destination = if let Screen::InstallUpdate {
+            destination: Some(d),
+            ..
         } = &self.screen
         {
-            *t
+            d.clone()
         } else {
             // No harness bound: run `load_canonical` once to
             // preserve the original ordering (source-load
@@ -491,13 +509,13 @@ impl App {
             self.status_bar = Some("pick a harness first".to_string());
             return;
         };
-        match plan_then_apply_agents_safe(&self.paths, self.state.clone(), target) {
+        match plan_then_apply_agents_safe(&self.paths, self.state.clone(), &destination) {
             Ok(None) => {
                 // Empty plan is the safe no-op path: the workflow
                 // did not call `apply_safe` (which would still walk
-                // cleanup, even though no targets would qualify),
+                // cleanup, even though no destinations would qualify),
                 // and the TUI surfaces a clear message to the user.
-                self.status_bar = Some(format!("nothing to install for {}", target.label()));
+                self.status_bar = Some(format!("nothing to install for {}", destination.label()));
             }
             Ok(Some((state, outcomes))) => {
                 self.state = state;
@@ -512,14 +530,14 @@ impl App {
                     *last_outcomes = outcomes;
                     *status = Some(format!(
                         "safe install {}: {} ok, {} failed",
-                        target.label(),
+                        destination.label(),
                         succeeded,
                         failed
                     ));
                 }
                 self.status_bar = Some(format!(
                     "safe install {}: {} ok, {} failed",
-                    target.label(),
+                    destination.label(),
                     succeeded,
                     failed
                 ));
@@ -534,21 +552,22 @@ impl App {
     /// session relies on, so a stale UI call (e.g. from a queued key event
     /// after the user backed out to the selector) cannot accidentally
     /// write the other harness.
-    pub(super) fn force_overwrite(&mut self, target: SyncTarget, filename: &str) {
+    pub(super) fn force_overwrite(&mut self, destination: Destination, filename: &str) {
         let current = match &self.screen {
             Screen::InstallUpdate {
-                target: Some(t), ..
-            } => *t,
+                destination: Some(current),
+                ..
+            } => current.clone(),
             _ => {
-                self.status_bar = Some("overwrite refused: no harness is selected".to_string());
+                self.status_bar = Some("overwrite refused: no destination is selected".to_string());
                 return;
             }
         };
-        if current != target {
+        if current != destination {
             self.status_bar = Some(format!(
                 "overwrite refused: bound to {}, cannot overwrite {}",
                 current.label(),
-                target.label()
+                destination.label()
             ));
             return;
         }
@@ -560,7 +579,7 @@ impl App {
             }
         };
         self.state = state;
-        match force_install(&self.paths, self.state.clone(), target, filename) {
+        match force_install(&self.paths, self.state.clone(), &destination, filename) {
             Ok((state, outcome)) => {
                 self.state = state;
                 if let Screen::InstallUpdate {
@@ -572,8 +591,11 @@ impl App {
                     last_outcomes.push(outcome.clone());
                     *status = Some(format!("{}: {}", outcome.filename, outcome.action));
                 }
-                self.status_bar =
-                    Some(format!("force installed {} `{}`", target.label(), filename));
+                self.status_bar = Some(format!(
+                    "force installed {} `{}`",
+                    destination.label(),
+                    filename
+                ));
                 self.refresh_install_update();
             }
             Err(e) => self.status_bar = Some(format!("error: {}", e)),
